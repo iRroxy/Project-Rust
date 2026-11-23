@@ -1,5 +1,6 @@
 pub mod embedding;
 pub mod embedding_pipeline;
+pub mod hybrid_search;
 pub mod llm;
 pub mod provider;
 pub mod report;
@@ -10,6 +11,11 @@ pub use embedding::{
 };
 pub use embedding_pipeline::{
     BatchEmbeddingConfig, BatchEmbeddingPipeline, EmbeddingPipelineStats,
+};
+pub use hybrid_search::{
+    DEFAULT_CHANNEL_LIMIT, HybridRecallResult, HybridSearchError, HybridSearchRequest,
+    HybridSearchService, KeywordRetriever, KeywordSearchParams, RetrievedChunk, VectorRetriever,
+    VectorSearchParams,
 };
 pub use llm::LlmClient;
 pub use provider::{

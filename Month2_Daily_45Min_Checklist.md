@@ -191,7 +191,7 @@
     3. 在 `ChunkRepository` 中实现 `search_keyword_chunks(pool, query_text, limit)`。
   - **验收 Commit**：`git commit -m "feat(db): add full-text tsvector and GIN index for BM25 keyword search"`
 
-- [ ] **Day 53：利用 `tokio::join!` 实现向量与关键词双路并发召回**
+- [x] **Day 53：利用 `tokio::join!` 实现向量与关键词双路并发召回**
   - **10 min 速览**：掌握 Tokio 多 Future 并发执行机制，两路检索耗时取决于最慢的一路而非串行累加。
   - **30 min 实战**：
     1. 编写 `HybridSearchService`。
