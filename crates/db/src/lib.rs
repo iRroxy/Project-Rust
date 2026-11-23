@@ -5,8 +5,9 @@ pub mod models;
 
 pub use chunks::{
     BatchUpsertSummary, ChunkRepoError, ChunkRepository, DEFAULT_UPSERT_BATCH_SIZE,
-    EMBEDDING_DIMENSIONS, MAX_SEARCH_LIMIT, NewDocumentChunk, SimilarChunk, StoredDocumentChunk,
-    cosine_similarity, format_pgvector,
+    EMBEDDING_DIMENSIONS, KeywordChunk, MAX_KEYWORD_QUERY_BYTES, MAX_SEARCH_LIMIT,
+    NewDocumentChunk, SimilarChunk, StoredDocumentChunk, cosine_similarity, format_pgvector,
+    normalize_keyword_query,
 };
 pub use sqlx::PgPool;
 use sqlx::postgres::PgPoolOptions;
@@ -37,36 +38,53 @@ mod tests {
     use super::*;
 
     #[test]
-    fn embedded_migrations_include_pgvector_document_chunks() {
-        let migration = MIGRATOR
+    fn embedded_migrations_include_pgvector_and_fulltext_gin() {
+        let pgvector_migration = MIGRATOR
             .iter()
             .find(|m| m.description.contains("pgvector"))
             .expect("pgvector migration must be embedded in MIGRATOR");
 
         assert!(
-            migration
+            pgvector_migration
                 .sql
                 .contains("CREATE EXTENSION IF NOT EXISTS vector"),
             "migration must enable pgvector extension"
         );
         assert!(
-            migration.sql.contains("CREATE TABLE document_chunks"),
+            pgvector_migration
+                .sql
+                .contains("CREATE TABLE document_chunks"),
             "migration must create document_chunks table"
         );
         assert!(
-            migration.sql.contains("vector(1536)"),
+            pgvector_migration.sql.contains("vector(1536)"),
             "migration must declare 1536-dim vector column"
         );
         assert!(
-            migration
+            pgvector_migration
                 .sql
                 .contains("USING hnsw (embedding vector_cosine_ops)"),
             "migration must create cosine HNSW index"
         );
+
+        let fulltext_migration = MIGRATOR
+            .iter()
+            .find(|m| m.description.contains("fulltext"))
+            .expect("full-text tsvector migration must be embedded in MIGRATOR");
+        assert!(
+            fulltext_migration
+                .sql
+                .contains("GENERATED ALWAYS AS (to_tsvector('simple', content)) STORED"),
+            "migration must declare stored generated tsv_content column"
+        );
+        assert!(
+            fulltext_migration.sql.contains("USING gin (tsv_content)"),
+            "migration must create GIN index on tsv_content"
+        );
     }
 
     #[sqlx::test(migrations = "../../migrations")]
-    async fn pgvector_extension_and_hnsw_index_are_installed(pool: PgPool) {
+    async fn pgvector_hnsw_and_fulltext_gin_indexes_are_installed(pool: PgPool) {
         let has_vector: bool = sqlx::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'vector')",
         )
@@ -88,5 +106,22 @@ mod tests {
         .await
         .unwrap();
         assert!(has_hnsw_index, "HNSW index on document_chunks must exist");
+
+        let has_gin_index: bool = sqlx::query_scalar(
+            "SELECT EXISTS (
+                SELECT 1
+                FROM pg_indexes
+                WHERE tablename = 'document_chunks'
+                  AND indexname = 'idx_document_chunks_tsv_content_gin'
+                  AND indexdef ILIKE '%USING gin%'
+            )",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert!(
+            has_gin_index,
+            "GIN full-text index on tsv_content must exist"
+        );
     }
 }

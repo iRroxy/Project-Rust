@@ -183,7 +183,7 @@
 
 **本周目标**：融合关键词全文检索与语义向量检索（双路召回），用 Rust 实现 RRF 融合重排算法，并在前后端打通带段落精准高亮的流式引用溯源。
 
-- [ ] **Day 52：在 PostgreSQL 中配置全文检索 (`tsvector` + GIN 索引)**
+- [x] **Day 52：在 PostgreSQL 中配置全文检索 (`tsvector` + GIN 索引)**
   - **10 min 速览**：了解全文检索 BM25 变体与语义向量检索的互补性（专有名词、错误码、精准符号靠全文检索，泛语义靠向量）。
   - **30 min 实战**：
     1. 数据库迁移为 `document_chunks` 表增加 `tsv_content tsvector GENERATED ALWAYS AS (to_tsvector('simple', content)) STORED;`。

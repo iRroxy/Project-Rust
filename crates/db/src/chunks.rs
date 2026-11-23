@@ -13,8 +13,11 @@ pub const EMBEDDING_DIMENSIONS: usize = 1536;
 /// query parameters and transaction working memory bounded.
 pub const DEFAULT_UPSERT_BATCH_SIZE: usize = 250;
 
-/// Maximum Top-K neighbors returned by a single vector similarity search.
+/// Maximum Top-K neighbors returned by a single vector or keyword search.
 pub const MAX_SEARCH_LIMIT: usize = 100;
+
+/// Maximum byte length accepted for a full-text keyword search query.
+pub const MAX_KEYWORD_QUERY_BYTES: usize = 2048;
 
 /// Errors returned by [`ChunkRepository`].
 #[derive(Debug, Error)]
@@ -22,7 +25,7 @@ pub enum ChunkRepoError {
     #[error("invalid chunk at index {index}: {reason}")]
     InvalidChunk { index: usize, reason: String },
 
-    #[error("invalid vector search query: {0}")]
+    #[error("invalid search query: {0}")]
     InvalidQuery(String),
 
     #[error(
@@ -83,6 +86,22 @@ pub struct SimilarChunk {
     pub cosine_distance: f64,
     /// Cosine similarity (`1.0 - cosine_distance`), in `[-1.0, 1.0]`.
     pub similarity: f64,
+}
+
+/// Ranked full-text keyword hit returned by [`ChunkRepository::search_keyword_chunks`].
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
+pub struct KeywordChunk {
+    pub id: Uuid,
+    pub document_id: String,
+    pub chunk_index: i32,
+    pub content: String,
+    pub metadata: serde_json::Value,
+    pub content_hash: String,
+    pub token_count: i32,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+    /// Length-normalized PostgreSQL full-text cover-density rank (`ts_rank_cd`).
+    pub keyword_score: f64,
 }
 
 /// Summary returned by [`ChunkRepository::batch_insert_chunks`].
@@ -188,6 +207,25 @@ fn validate_search_query(
 
     let max_distance = (1.0_f64 - f64::from(min_similarity)).clamp(0.0, 2.0);
     Ok((literal, max_distance))
+}
+
+/// Normalize and validate a raw keyword query string before sending it to PostgreSQL `tsquery`.
+pub fn normalize_keyword_query(query_text: &str) -> Result<String, ChunkRepoError> {
+    let trimmed = query_text.trim();
+    if trimmed.is_empty() {
+        return Err(ChunkRepoError::InvalidQuery(
+            "keyword query cannot be empty".to_string(),
+        ));
+    }
+    if trimmed.len() > MAX_KEYWORD_QUERY_BYTES {
+        return Err(ChunkRepoError::InvalidQuery(format!(
+            "keyword query exceeds maximum length of {MAX_KEYWORD_QUERY_BYTES} bytes"
+        )));
+    }
+
+    // Collapse runs of whitespace so PostgreSQL receives clean, predictable text.
+    let collapsed: String = trimmed.split_whitespace().collect::<Vec<_>>().join(" ");
+    Ok(collapsed)
 }
 
 fn validate_chunk(index: usize, chunk: &NewDocumentChunk) -> Result<(), ChunkRepoError> {
@@ -465,6 +503,82 @@ impl ChunkRepository {
         Ok(rows)
     }
 
+    /// Perform Top-K full-text keyword search backed by PostgreSQL `tsv_content` (`tsvector`)
+    /// and its GIN inverted index.
+    ///
+    /// Uses `to_tsvector('simple', content)` so exact error codes, identifiers, and technical
+    /// terms are matched without aggressive stemming, combining relaxed OR-recall with a
+    /// strict `websearch_to_tsquery` boost via length-normalized `ts_rank_cd(..., 32)`.
+    pub async fn search_keyword_chunks(
+        pool: &PgPool,
+        query_text: &str,
+        limit: usize,
+    ) -> Result<Vec<KeywordChunk>, ChunkRepoError> {
+        Self::search_keyword_chunks_filtered(pool, query_text, limit, None).await
+    }
+
+    /// Perform Top-K full-text keyword search with an optional `document_id` scope filter.
+    pub async fn search_keyword_chunks_filtered(
+        pool: &PgPool,
+        query_text: &str,
+        limit: usize,
+        document_id: Option<&str>,
+    ) -> Result<Vec<KeywordChunk>, ChunkRepoError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+
+        let normalized = normalize_keyword_query(query_text)?;
+        let clamped_limit =
+            i64::try_from(limit.min(MAX_SEARCH_LIMIT)).unwrap_or(MAX_SEARCH_LIMIT as i64);
+        let doc_filter = document_id.map(str::trim).filter(|s| !s.is_empty());
+
+        let rows: Vec<KeywordChunk> = sqlx::query_as(
+            r#"
+            WITH q AS (
+                SELECT
+                    websearch_to_tsquery('simple', $1) AS strict_q,
+                    CASE
+                        WHEN numnode(plainto_tsquery('simple', $1)) > 0
+                        THEN replace(plainto_tsquery('simple', $1)::text, ' & ', ' | ')::tsquery
+                        ELSE plainto_tsquery('simple', $1)
+                    END AS relaxed_q
+            )
+            SELECT
+                c.id,
+                c.document_id,
+                c.chunk_index,
+                c.content,
+                c.metadata,
+                c.content_hash,
+                c.token_count,
+                c.created_at,
+                c.updated_at,
+                (
+                    ts_rank_cd(c.tsv_content, q.relaxed_q, 32)::float8
+                    + CASE
+                        WHEN c.tsv_content @@ q.strict_q
+                        THEN ts_rank_cd(c.tsv_content, q.strict_q, 32)::float8
+                        ELSE 0.0::float8
+                    END
+                ) AS keyword_score
+            FROM document_chunks c
+            CROSS JOIN q
+            WHERE c.tsv_content @@ q.relaxed_q
+              AND ($3::text IS NULL OR c.document_id = $3)
+            ORDER BY keyword_score DESC, c.id ASC
+            LIMIT $2
+            "#,
+        )
+        .bind(&normalized)
+        .bind(clamped_limit)
+        .bind(doc_filter)
+        .fetch_all(pool)
+        .await?;
+
+        Ok(rows)
+    }
+
     /// List all stored chunks belonging to a single document, ordered by `chunk_index`.
     pub async fn list_chunks_by_document(
         pool: &PgPool,
@@ -594,6 +708,23 @@ mod tests {
     }
 
     #[test]
+    fn normalize_keyword_query_trims_collapses_and_enforces_bounds() {
+        assert_eq!(
+            normalize_keyword_query("   E0599   SQLSTATE   21000 \n ").unwrap(),
+            "E0599 SQLSTATE 21000"
+        );
+        assert!(matches!(
+            normalize_keyword_query("   \t\n  "),
+            Err(ChunkRepoError::InvalidQuery(_))
+        ));
+        let oversized = "a".repeat(MAX_KEYWORD_QUERY_BYTES + 1);
+        assert!(matches!(
+            normalize_keyword_query(&oversized),
+            Err(ChunkRepoError::InvalidQuery(_))
+        ));
+    }
+
+    #[test]
     fn deduplicate_chunks_keeps_latest_entry_per_doc_hash() {
         let chunks = vec![
             sample_chunk("doc-a", 0, "hash-1", "old version"),
@@ -666,12 +797,23 @@ mod tests {
             }
         ));
 
-        // limit = 0 short-circuits cleanly.
+        // limit = 0 short-circuits cleanly for both vector and keyword search.
         let zero_limit =
             ChunkRepository::search_similar_chunks(&lazy_pool, &sample_embedding(1.0, 0.0), 0, 0.5)
                 .await
                 .unwrap();
         assert!(zero_limit.is_empty());
+
+        let zero_kw = ChunkRepository::search_keyword_chunks(&lazy_pool, "E0599", 0)
+            .await
+            .unwrap();
+        assert!(zero_kw.is_empty());
+
+        // Blank keyword query fails before touching PostgreSQL.
+        let kw_err = ChunkRepository::search_keyword_chunks(&lazy_pool, "   ", 5)
+            .await
+            .expect_err("empty keyword query must fail before DB");
+        assert!(matches!(kw_err, ChunkRepoError::InvalidQuery(_)));
 
         // Zero-norm query vector fails before touching PostgreSQL.
         let zero_vec = vec![0.0_f32; EMBEDDING_DIMENSIONS];
@@ -773,5 +915,61 @@ mod tests {
         assert_eq!(scoped.len(), 1);
         assert_eq!(scoped[0].document_id, "doc-b");
         assert_eq!(scoped[0].content, "close match");
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn search_keyword_chunks_hits_exact_codes_symbols_and_document_scope(pool: PgPool) {
+        let chunks = vec![
+            sample_chunk(
+                "docs/errors.md",
+                0,
+                "h-err-21000",
+                "PostgreSQL SQLSTATE 21000 occurs when ON CONFLICT DO UPDATE hits duplicate keys in one batch.",
+            ),
+            sample_chunk(
+                "crates/core/src/rrf.rs",
+                0,
+                "h-rrf-fn",
+                "pub fn reciprocal_rank_fusion(rank: usize, k: f32) -> f32 fuses vector and BM25 keyword rankings.",
+            ),
+            sample_chunk(
+                "docs/errors.md",
+                1,
+                "h-partial",
+                "PostgreSQL connection pool tuning guide for high-concurrency Axum servers.",
+            ),
+        ];
+
+        ChunkRepository::batch_insert_chunks(&pool, &chunks)
+            .await
+            .unwrap();
+
+        // Exact error code query ranks the exact-match chunk first.
+        let code_hits = ChunkRepository::search_keyword_chunks(&pool, "SQLSTATE 21000", 5)
+            .await
+            .unwrap();
+        assert_eq!(code_hits.len(), 1);
+        assert_eq!(code_hits[0].content_hash, "h-err-21000");
+        assert!(code_hits[0].keyword_score > 0.0);
+
+        // Multi-term query boosts full match above partial match.
+        let multi_hits = ChunkRepository::search_keyword_chunks(&pool, "PostgreSQL 21000", 5)
+            .await
+            .unwrap();
+        assert_eq!(multi_hits.len(), 2);
+        assert_eq!(multi_hits[0].content_hash, "h-err-21000");
+        assert!(multi_hits[0].keyword_score > multi_hits[1].keyword_score);
+
+        // Scoped document filter isolates Rust file symbol match.
+        let scoped = ChunkRepository::search_keyword_chunks_filtered(
+            &pool,
+            "reciprocal_rank_fusion",
+            5,
+            Some("crates/core/src/rrf.rs"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(scoped.len(), 1);
+        assert_eq!(scoped[0].document_id, "crates/core/src/rrf.rs");
     }
 }
