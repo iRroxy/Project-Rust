@@ -1,5 +1,6 @@
 use crate::embedding::{EmbeddingError, EmbeddingProvider};
 use crate::provider::BoxFuture;
+use crate::rrf::{FusedChunk, rrf_merge};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use std::time::Instant;
@@ -131,6 +132,24 @@ pub struct HybridRecallResult {
     /// Wall-clock milliseconds spent on full-text keyword search.
     pub keyword_channel_ms: f64,
     /// Total end-to-end wall-clock milliseconds (`≈ max(vector_channel_ms, keyword_channel_ms)`).
+    pub total_time_ms: f64,
+}
+
+/// End-to-end hybrid search output after dual-channel recall and Reciprocal Rank Fusion (RRF).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HybridSearchResult {
+    pub query: String,
+    pub rrf_k: usize,
+    pub vector_candidate_count: usize,
+    pub keyword_candidate_count: usize,
+    pub hits: Vec<FusedChunk>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vector_error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub keyword_error: Option<String>,
+    pub vector_channel_ms: f64,
+    pub keyword_channel_ms: f64,
+    pub rrf_time_ms: f64,
     pub total_time_ms: f64,
 }
 
@@ -314,6 +333,33 @@ impl HybridSearchService {
             vector_channel_ms,
             keyword_channel_ms,
             total_time_ms,
+        })
+    }
+
+    /// Execute concurrent dual-channel recall and fuse both candidate lists via RRF.
+    pub async fn search_rrf(
+        &self,
+        request: HybridSearchRequest,
+        rrf_k: usize,
+        top_n: usize,
+    ) -> Result<HybridSearchResult, HybridSearchError> {
+        let recall = self.recall(request).await?;
+        let rrf_started = Instant::now();
+        let hits = rrf_merge(&recall.vector_hits, &recall.keyword_hits, rrf_k, top_n);
+        let rrf_time_ms = rrf_started.elapsed().as_secs_f64() * 1000.0;
+
+        Ok(HybridSearchResult {
+            query: recall.query,
+            rrf_k,
+            vector_candidate_count: recall.vector_hits.len(),
+            keyword_candidate_count: recall.keyword_hits.len(),
+            hits,
+            vector_error: recall.vector_error,
+            keyword_error: recall.keyword_error,
+            vector_channel_ms: recall.vector_channel_ms,
+            keyword_channel_ms: recall.keyword_channel_ms,
+            rrf_time_ms,
+            total_time_ms: recall.total_time_ms + rrf_time_ms,
         })
     }
 }
@@ -504,5 +550,37 @@ mod tests {
                 .await,
             Err(HybridSearchError::InvalidQuery(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn search_rrf_ranks_dual_hit_chunk_first() {
+        let service = HybridSearchService::new(
+            Arc::new(MockEmbeddingProvider::new(16)),
+            Arc::new(DelayedVectorRetriever {
+                delay: Duration::from_millis(5),
+                fail: false,
+            }),
+            Arc::new(DelayedKeywordRetriever {
+                delay: Duration::from_millis(5),
+                fail: false,
+            }),
+        );
+
+        let res = service
+            .search_rrf(
+                HybridSearchRequest::new("hybrid rag"),
+                crate::rrf::DEFAULT_RRF_K,
+                3,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(res.vector_candidate_count, 2);
+        assert_eq!(res.keyword_candidate_count, 2);
+        assert_eq!(res.hits.len(), 3);
+        // "shared-1" appears at rank 2 in both channels -> highest RRF score.
+        assert_eq!(res.hits[0].chunk.id, "shared-1");
+        assert_eq!(res.hits[0].vector_rank, Some(2));
+        assert_eq!(res.hits[0].keyword_rank, Some(2));
     }
 }

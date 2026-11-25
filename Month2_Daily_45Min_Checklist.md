@@ -198,7 +198,7 @@
     2. 使用 `tokio::join!(search_vector, search_keyword)` 零等待并发获得双路候选集。
   - **验收 Commit**：`git commit -m "feat(core): implement dual-channel concurrent search with tokio::join"`
 
-- [ ] **Day 54：纯 Rust 实现倒数排名融合算法（Reciprocal Rank Fusion, RRF）**
+- [x] **Day 54：纯 Rust 实现倒数排名融合算法（Reciprocal Rank Fusion, RRF）**
   - **10 min 速览**：学习工业级 RAG 标配融合算法 RRF：$RRF(d) = \sum_{m \in M} \frac{1}{k + r_m(d)}$（通常 $k=60$）。
   - **30 min 实战**：
     1. 在 `crates/core` 中实现纯 Rust 的 `rrf_merge(vector_results, keyword_results, k, top_n)`。

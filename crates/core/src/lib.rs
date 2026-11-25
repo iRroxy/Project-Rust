@@ -4,6 +4,7 @@ pub mod hybrid_search;
 pub mod llm;
 pub mod provider;
 pub mod report;
+pub mod rrf;
 
 pub use embedding::{
     EmbeddingError, EmbeddingProvider, MockEmbeddingProvider, OllamaEmbeddingProvider,
@@ -14,14 +15,15 @@ pub use embedding_pipeline::{
 };
 pub use hybrid_search::{
     DEFAULT_CHANNEL_LIMIT, HybridRecallResult, HybridSearchError, HybridSearchRequest,
-    HybridSearchService, KeywordRetriever, KeywordSearchParams, RetrievedChunk, VectorRetriever,
-    VectorSearchParams,
+    HybridSearchResult, HybridSearchService, KeywordRetriever, KeywordSearchParams, RetrievedChunk,
+    VectorRetriever, VectorSearchParams,
 };
 pub use llm::LlmClient;
 pub use provider::{
     ModelProvider, ModelProviderExt, ModelRouter, ModelSelection, ModelSelectionError, ModelTier,
     TokenStream,
 };
+pub use rrf::{DEFAULT_RRF_K, FusedChunk, rrf_contribution, rrf_merge};
 use serde::Serialize;
 
 #[derive(Debug, Serialize)]
