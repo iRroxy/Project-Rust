@@ -227,7 +227,7 @@
     2. 点击角标在右侧滑出抽屉，显示被引用 Chunk 的原始文本、文件路径、代码行号与相似度得分。
   - **验收 Commit**：`git commit -m "feat(web): add interactive citation badges and source preview drawer"`
 
-- [ ] **Day 58：基于 Blake3 哈希的文档增量同步与失效 Chunk 自动清理 (GC)**
+- [x] **Day 58：基于 Blake3 哈希的文档增量同步与失效 Chunk 自动清理 (GC)**
   - **10 min 速览**：理解生产级知识库防脏数据机制（当文件更新时自动下线旧 Chunk，保持向量库纯净）。
   - **30 min 实战**：
     1. 编写垃圾回收逻辑 `clean_stale_chunks(pool, document_id, valid_hashes)`。

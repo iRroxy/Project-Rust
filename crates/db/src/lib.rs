@@ -5,9 +5,10 @@ pub mod models;
 
 pub use chunks::{
     BatchUpsertSummary, ChunkRepoError, ChunkRepository, DEFAULT_UPSERT_BATCH_SIZE,
-    EMBEDDING_DIMENSIONS, KeywordChunk, MAX_KEYWORD_QUERY_BYTES, MAX_SEARCH_LIMIT,
-    NewDocumentChunk, SimilarChunk, StoredDocumentChunk, cosine_similarity, format_pgvector,
-    normalize_keyword_query,
+    EMBEDDING_DIMENSIONS, IncrementalSyncPlan, IncrementalSyncSummary, KeywordChunk,
+    MAX_KEYWORD_QUERY_BYTES, MAX_SEARCH_LIMIT, NewDocumentChunk, SimilarChunk, StoredDocumentChunk,
+    UnchangedChunkMetadata, cosine_similarity, format_pgvector, normalize_keyword_query,
+    normalize_valid_hashes, plan_incremental_sync,
 };
 pub use sqlx::PgPool;
 use sqlx::postgres::PgPoolOptions;

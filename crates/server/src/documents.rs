@@ -1,7 +1,10 @@
-use std::{sync::OnceLock, time::Instant};
+use std::{collections::HashSet, sync::OnceLock, time::Instant};
 use tokio::sync::Semaphore;
 
-use ai_db::{ChunkRepository, EMBEDDING_DIMENSIONS, NewDocumentChunk, StoredDocumentChunk};
+use ai_db::{
+    ChunkRepository, EMBEDDING_DIMENSIONS, NewDocumentChunk, StoredDocumentChunk,
+    UnchangedChunkMetadata, plan_incremental_sync,
+};
 use ai_parser::{
     DiffCalculator, DocumentChunk, DocumentChunker, DocumentChunkerConfig, DocumentFingerprint,
     ParseError, ParsedDocument, RepositoryScanner, TokenizerEncoding, hash_text,
@@ -134,6 +137,12 @@ pub struct IngestDocumentResponse {
     pub total_chunks: usize,
     pub deduplicated_count: usize,
     pub upserted_rows: usize,
+    #[serde(default)]
+    pub embedded_chunks: usize,
+    #[serde(default)]
+    pub skipped_unchanged_chunks: usize,
+    #[serde(default)]
+    pub stale_chunks_deleted: u64,
     pub total_tokens: usize,
     pub chunk_time_ms: f64,
     pub embed_time_ms: f64,
@@ -433,9 +442,46 @@ pub async fn ingest_document(
     let total_chunks = chunks.len();
     let total_tokens: usize = chunks.iter().map(|c| c.token_count).sum();
 
+    // Blake3 incremental sync: compare latest chunk hashes against persisted hashes in DB
+    // so unchanged chunks skip redundant embedding calls and obsolete chunks are GC'd atomically.
+    let valid_hashes: Vec<String> = chunks.iter().map(|c| c.content_hash.clone()).collect();
+    let existing_hashes =
+        ChunkRepository::list_chunk_hashes_by_document(&state.db, &document_id).await?;
+    let sync_plan = plan_incremental_sync(&existing_hashes, &valid_hashes);
+    let unchanged_set: HashSet<&str> = sync_plan
+        .unchanged_hashes
+        .iter()
+        .map(String::as_str)
+        .collect();
+
+    let mut chunks_to_embed = Vec::new();
+    let mut unchanged_updates = Vec::new();
+    let mut seen_to_embed = HashSet::new();
+    let mut intra_batch_skipped_dups = 0_usize;
+
+    for chunk in chunks {
+        if unchanged_set.contains(chunk.content_hash.as_str()) {
+            let metadata = serde_json::to_value(&chunk.metadata)
+                .map_err(|err| AppError::Internal(err.into()))?;
+            let chunk_index = i32::try_from(chunk.chunk_index).unwrap_or(i32::MAX);
+            unchanged_updates.push(UnchangedChunkMetadata {
+                content_hash: chunk.content_hash,
+                chunk_index,
+                metadata,
+            });
+        } else if seen_to_embed.insert(chunk.content_hash.clone()) {
+            chunks_to_embed.push(chunk);
+        } else {
+            intra_batch_skipped_dups += 1;
+        }
+    }
+
+    let skipped_unchanged_chunks = unchanged_updates.len();
+    let embedded_chunks = chunks_to_embed.len();
+
     let (paired, embed_stats) = state
         .embedding_pipeline
-        .embed_items(chunks, |c| c.content.as_str())
+        .embed_items(chunks_to_embed, |c| c.content.as_str())
         .await?;
 
     let mut new_chunks = Vec::with_capacity(paired.len());
@@ -456,20 +502,32 @@ pub async fn ingest_document(
     }
 
     let upsert_started = Instant::now();
-    let summary = ChunkRepository::batch_insert_chunks(&state.db, &new_chunks).await?;
+    let summary = ChunkRepository::sync_document_chunks(
+        &state.db,
+        &document_id,
+        &new_chunks,
+        &unchanged_updates,
+        &valid_hashes,
+    )
+    .await?;
     let upsert_time_ms = upsert_started.elapsed().as_secs_f64() * 1000.0;
     let total_time_ms = total_started.elapsed().as_secs_f64() * 1000.0;
+    let deduplicated_count = summary.deduplicated_count + intra_batch_skipped_dups;
 
     tracing::info!(
         document_id = %document_id,
         filename = %filename,
         total_chunks,
+        embedded_chunks,
+        skipped_unchanged_chunks,
         upserted_rows = summary.upserted_rows,
-        deduplicated_count = summary.deduplicated_count,
+        metadata_refreshed_rows = summary.metadata_refreshed_rows,
+        stale_chunks_deleted = summary.stale_deleted_rows,
+        deduplicated_count,
         chunk_time_ms,
         embed_time_ms = embed_stats.elapsed_ms,
         upsert_time_ms,
-        "Completed document ingestion pipeline"
+        "Completed incremental document ingestion pipeline"
     );
 
     Ok(Json(IngestDocumentResponse {
@@ -479,8 +537,11 @@ pub async fn ingest_document(
         model: state.embeddings.model_name().to_string(),
         dimensions: provider_dims,
         total_chunks,
-        deduplicated_count: summary.deduplicated_count,
+        deduplicated_count,
         upserted_rows: summary.upserted_rows,
+        embedded_chunks,
+        skipped_unchanged_chunks,
+        stale_chunks_deleted: summary.stale_deleted_rows,
         total_tokens,
         chunk_time_ms,
         embed_time_ms: embed_stats.elapsed_ms,
@@ -985,5 +1046,93 @@ pub fn normalize_unit_vector(values: &mut [f32]) {
         assert_eq!(hits_rs.hits[0].document_id, "crates/core/src/backoff.rs");
         assert!(hits_rs.hits[0].content.contains("compute_backoff_ms"));
         assert_eq!(hits_rs.hits[0].metadata["language"], "rust");
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn test_incremental_ingest_skips_unchanged_chunks_and_gcs_stale_vectors(
+        pool: ai_db::PgPool,
+    ) {
+        let provider = Arc::new(MockEmbeddingProvider::new(EMBEDDING_DIMENSIONS));
+        let state = AppState::new(test_config(), pool.clone()).with_embedding_provider(provider);
+        let app = build_app(state);
+
+        let v1_doc = concat!(
+            "# Knowledge Sync Guide\n\n",
+            "## Stable Section\n",
+            "Blake3 content hashing guarantees deterministic chunk fingerprints across updates.\n\n",
+            "## Deprecated Legacy Section\n",
+            "Legacy_Obsolete_Token_XYZ_999 describes the old deprecated polling mechanism.\n"
+        );
+
+        let req_v1 = Request::builder()
+            .method(Method::POST)
+            .uri("/api/documents/ingest")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                serde_json::json!({
+                    "filename": "docs/sync_guide.md",
+                    "content": v1_doc,
+                    "max_tokens": 96,
+                    "overlap_tokens": 0,
+                    "min_chunk_tokens": 8
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let resp_v1 = app.clone().oneshot(req_v1).await.unwrap();
+        assert_eq!(resp_v1.status(), StatusCode::OK);
+        let v1: IngestDocumentResponse =
+            serde_json::from_slice(&resp_v1.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert!(v1.embedded_chunks >= 2);
+        assert_eq!(v1.skipped_unchanged_chunks, 0);
+        assert_eq!(v1.stale_chunks_deleted, 0);
+
+        // Update file: keep Stable Section unchanged, replace Deprecated Legacy Section with Fresh Section.
+        let v2_doc = concat!(
+            "# Knowledge Sync Guide\n\n",
+            "## Stable Section\n",
+            "Blake3 content hashing guarantees deterministic chunk fingerprints across updates.\n\n",
+            "## Fresh GC Section\n",
+            "Atomic PostgreSQL transactions remove stale vectors immediately on re-ingest.\n"
+        );
+
+        let req_v2 = Request::builder()
+            .method(Method::POST)
+            .uri("/api/documents/ingest")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                serde_json::json!({
+                    "filename": "docs/sync_guide.md",
+                    "content": v2_doc,
+                    "max_tokens": 96,
+                    "overlap_tokens": 0,
+                    "min_chunk_tokens": 8
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let resp_v2 = app.clone().oneshot(req_v2).await.unwrap();
+        assert_eq!(resp_v2.status(), StatusCode::OK);
+        let v2: IngestDocumentResponse =
+            serde_json::from_slice(&resp_v2.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+
+        assert!(v2.skipped_unchanged_chunks >= 1, "unchanged section must skip re-embedding");
+        assert!(v2.embedded_chunks >= 1, "new section must be embedded");
+        assert!(v2.stale_chunks_deleted >= 1, "obsolete section must be garbage collected");
+        assert!(
+            v2.chunks
+                .iter()
+                .all(|c| !c.content.contains("Legacy_Obsolete_Token_XYZ_999")),
+            "stale chunk content must not remain in document_chunks"
+        );
+
+        // Confirm keyword search for the deleted legacy token returns zero hits.
+        let stale_hits =
+            ChunkRepository::search_keyword_chunks(&pool, "Legacy_Obsolete_Token_XYZ_999", 5)
+                .await
+                .unwrap();
+        assert!(stale_hits.is_empty());
     }
 }
