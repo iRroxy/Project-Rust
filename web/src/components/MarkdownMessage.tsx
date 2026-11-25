@@ -1,13 +1,18 @@
 "use client";
 
-import React, { useState } from "react";
+import React, { useMemo, useState } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { Check, Copy } from "lucide-react";
 import { Button } from "./ui/button";
+import { cn } from "@/lib/utils";
+import type { CitationMeta } from "@/types/api";
 
 interface MarkdownMessageProps {
   content: string;
+  citations?: CitationMeta[];
+  activeCitationIndex?: number | null;
+  onSelectCitation?: (citation: CitationMeta, triggerEl?: HTMLElement | null) => void;
 }
 
 function safeUrlTransform(url: string): string {
@@ -18,7 +23,105 @@ function safeUrlTransform(url: string): string {
   return "";
 }
 
-export function MarkdownMessage({ content }: MarkdownMessageProps) {
+/**
+ * Rewrites inline `[^N]` citation markers into internal `#cite-N` markdown links
+ * outside fenced code blocks and inline code spans, only for indices present in `validIndices`.
+ */
+function injectCitationLinks(markdown: string, validIndices: Set<number>): string {
+  if (validIndices.size === 0 || !markdown.includes("[^")) {
+    return markdown;
+  }
+
+  const lines = markdown.split("\n");
+  let inFence = false;
+  let fenceChar = "";
+  let fenceLen = 0;
+
+  const replaceOutsideInlineCode = (line: string): string => {
+    let out = "";
+    let i = 0;
+
+    while (i < line.length) {
+      if (line[i] === "`") {
+        let tickCount = 0;
+        while (i + tickCount < line.length && line[i + tickCount] === "`") {
+          tickCount += 1;
+        }
+        const delimiter = "`".repeat(tickCount);
+        const closeIdx = line.indexOf(delimiter, i + tickCount);
+        if (closeIdx !== -1) {
+          out += line.slice(i, closeIdx + tickCount);
+          i = closeIdx + tickCount;
+          continue;
+        }
+        out += delimiter;
+        i += tickCount;
+        continue;
+      }
+
+      const nextTick = line.indexOf("`", i);
+      const segment = nextTick === -1 ? line.slice(i) : line.slice(i, nextTick);
+      out += segment.replace(/\[\^(\d+)\]/g, (full, digits: string) => {
+        const num = Number.parseInt(digits, 10);
+        if (Number.isInteger(num) && validIndices.has(num)) {
+          return `[${num}](#cite-${num})`;
+        }
+        return full;
+      });
+
+      if (nextTick === -1) break;
+      i = nextTick;
+    }
+
+    return out;
+  };
+
+  const processed = lines.map((line) => {
+    const fenceMatch = /^\s*(`{3,}|~{3,})/.exec(line);
+    if (fenceMatch) {
+      const marker = fenceMatch[1];
+      if (!inFence) {
+        inFence = true;
+        fenceChar = marker[0];
+        fenceLen = marker.length;
+      } else if (marker[0] === fenceChar && marker.length >= fenceLen) {
+        inFence = false;
+        fenceChar = "";
+        fenceLen = 0;
+      }
+      return line;
+    }
+
+    if (inFence) {
+      return line;
+    }
+    return replaceOutsideInlineCode(line);
+  });
+
+  return processed.join("\n");
+}
+
+export function MarkdownMessage({
+  content,
+  citations,
+  activeCitationIndex,
+  onSelectCitation,
+}: MarkdownMessageProps) {
+  const citationMap = useMemo(() => {
+    const map = new Map<number, CitationMeta>();
+    if (citations) {
+      for (const item of citations) {
+        map.set(item.index, item);
+      }
+    }
+    return map;
+  }, [citations]);
+
+  const renderedContent = useMemo(() => {
+    if (citationMap.size === 0) return content;
+    return injectCitationLinks(content, new Set(citationMap.keys()));
+  }, [content, citationMap]);
+
   return (
     <div className="max-w-none space-y-2 break-words leading-relaxed">
       <ReactMarkdown
@@ -30,6 +133,34 @@ export function MarkdownMessage({ content }: MarkdownMessageProps) {
             return <>{children}</>;
           },
           a({ href, children }) {
+            if (href?.startsWith("#cite-")) {
+              const idx = Number.parseInt(href.slice(6), 10);
+              const citation = Number.isInteger(idx) ? citationMap.get(idx) : undefined;
+              if (citation) {
+                const isSelected = activeCitationIndex === citation.index;
+                return (
+                  <button
+                    type="button"
+                    onClick={(e) => onSelectCitation?.(citation, e.currentTarget)}
+                    title={`${citation.title}${
+                      citation.line_start != null && citation.line_end != null
+                        ? ` (L${citation.line_start}-${citation.line_end})`
+                        : ""
+                    }`}
+                    aria-label={`查看引用 [${citation.index}]: ${citation.title}`}
+                    className={cn(
+                      "mx-0.5 inline-flex h-[18px] min-w-[18px] -translate-y-[1px] items-center justify-center rounded-full border px-1 align-middle font-mono text-[10px] font-semibold leading-none transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                      isSelected
+                        ? "border-primary bg-primary text-primary-foreground shadow-xs"
+                        : "border-primary/30 bg-primary/10 text-primary hover:border-primary hover:bg-primary hover:text-primary-foreground"
+                    )}
+                  >
+                    {citation.index}
+                  </button>
+                );
+              }
+            }
+
             return (
               <a
                 href={href}
@@ -75,7 +206,7 @@ export function MarkdownMessage({ content }: MarkdownMessageProps) {
           },
         }}
       >
-        {content}
+        {renderedContent}
       </ReactMarkdown>
     </div>
   );

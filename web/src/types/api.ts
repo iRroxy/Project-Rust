@@ -6,6 +6,45 @@ export interface Conversation {
   created_at: string;
 }
 
+export interface CitationMeta {
+  index: number;
+  chunk_id: string;
+  document_id: string;
+  title: string;
+  file_path: string;
+  chunk_index: number;
+  content: string;
+  line_start?: number;
+  line_end?: number;
+  language?: string;
+  rrf_score: number;
+  vector_score?: number;
+  keyword_score?: number;
+  truncated: boolean;
+}
+
+export interface RagRetrievalMeta {
+  total_context_tokens: number;
+  available_context_budget: number;
+  dropped_chunks: number;
+  truncated_chunks: number;
+  vector_candidates: number;
+  keyword_candidates: number;
+  retrieval_time_ms: number;
+}
+
+export interface StreamCitationsPayload extends RagRetrievalMeta {
+  citations: CitationMeta[];
+}
+
+export interface RagOptions {
+  top_k?: number;
+  min_similarity?: number;
+  document_id?: string;
+  max_context_tokens?: number;
+  rrf_k?: number;
+}
+
 export interface Message {
   id: string;
   conversation_id: string;
@@ -13,6 +52,9 @@ export interface Message {
   content: string;
   token_count: number | null;
   created_at: string;
+  citations?: CitationMeta[];
+  referenced_citations?: number[];
+  retrieval_meta?: RagRetrievalMeta;
 }
 
 export interface ModelTiersInfo {
@@ -35,6 +77,8 @@ export interface TechReport {
 
 export interface StreamDonePayload {
   message_id: string;
+  citations?: CitationMeta[];
+  referenced_citations?: number[];
 }
 
 export interface ApiErrorResponse {

@@ -220,7 +220,7 @@
     2. 大模型回答正文中生成的 `[^1]`、`[^2]` 能与引用元数据精准对应。
   - **验收 Commit**：`git commit -m "feat(server): stream citations metadata via SSE protocol"`
 
-- [ ] **Day 57：前端 Next.js 渲染引用角标与原文溯源侧边抽屉**
+- [x] **Day 57：前端 Next.js 渲染引用角标与原文溯源侧边抽屉**
   - **10 min 速览**：学习交互式 Citation Pill 与侧边抽屉（Sheet/Drawer）高亮设计。
   - **30 min 实战**：
     1. 前端解析回答中的引用标签，渲染为可点击的数字角标。

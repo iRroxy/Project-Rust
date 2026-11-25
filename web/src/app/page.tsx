@@ -15,6 +15,7 @@ import {
   MessageSquare,
   AlertCircle,
   FileCode2,
+  BookOpen,
 } from "lucide-react";
 import { Button, buttonVariants } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
@@ -22,15 +23,25 @@ import { Badge } from "@/components/ui/badge";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { MarkdownMessage } from "@/components/MarkdownMessage";
 import { TechReportCard } from "@/components/TechReportCard";
+import { CitationDrawer } from "@/components/CitationDrawer";
 import { api, streamConversationChat } from "@/lib/api";
 import { cn } from "@/lib/utils";
 import type {
+  CitationMeta,
   Conversation,
   Message,
   ModelsInfo,
   ModelTier,
+  RagRetrievalMeta,
   TechReport,
 } from "@/types/api";
+
+interface CitationDrawerState {
+  messageId: string;
+  citations: CitationMeta[];
+  activeIndex: number;
+  retrievalMeta?: RagRetrievalMeta;
+}
 
 export default function WorkspacePage() {
   const [conversations, setConversations] = useState<Conversation[]>([]);
@@ -40,11 +51,13 @@ export default function WorkspacePage() {
   const [modelsInfo, setModelsInfo] = useState<ModelsInfo | null>(null);
   const [selectedTier, setSelectedTier] = useState<ModelTier>("fast");
   const [deepAnalysisMode, setDeepAnalysisMode] = useState(false);
+  const [ragMode, setRagMode] = useState(false);
 
   const [isStreaming, setIsStreaming] = useState(false);
   const [isAnalyzing, setIsAnalyzing] = useState(false);
   const [structuredReport, setStructuredReport] = useState<TechReport | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [drawerState, setDrawerState] = useState<CitationDrawerState | null>(null);
 
   const streamAbortRef = useRef<AbortController | null>(null);
   const messagesAbortRef = useRef<AbortController | null>(null);
@@ -52,10 +65,38 @@ export default function WorkspacePage() {
   const skipNextLoadIdRef = useRef<string | null>(null);
   const activeIdRef = useRef<string | null>(null);
   const messagesEndRef = useRef<HTMLDivElement>(null);
+  const drawerTriggerRef = useRef<HTMLElement | null>(null);
 
   useEffect(() => {
     activeIdRef.current = activeId;
   }, [activeId]);
+
+  const openCitationDrawer = useCallback(
+    (
+      message: Message,
+      citation: CitationMeta,
+      triggerEl?: HTMLElement | null
+    ) => {
+      if (!message.citations || message.citations.length === 0) return;
+      drawerTriggerRef.current = triggerEl ?? (document.activeElement as HTMLElement | null);
+      setDrawerState({
+        messageId: message.id,
+        citations: message.citations,
+        activeIndex: citation.index,
+        retrievalMeta: message.retrieval_meta,
+      });
+    },
+    []
+  );
+
+  const closeCitationDrawer = useCallback(() => {
+    setDrawerState(null);
+    const trigger = drawerTriggerRef.current;
+    drawerTriggerRef.current = null;
+    if (trigger && trigger.isConnected) {
+      requestAnimationFrame(() => trigger.focus());
+    }
+  }, []);
 
   const abortActiveRequests = useCallback(() => {
     if (streamAbortRef.current) {
@@ -114,6 +155,7 @@ export default function WorkspacePage() {
       if (controller.signal.aborted) return;
       setMessages(history);
       setStructuredReport(null);
+      setDrawerState(null);
     } catch (err: unknown) {
       if (controller.signal.aborted) return;
       const msg = err instanceof Error ? err.message : String(err);
@@ -154,6 +196,7 @@ export default function WorkspacePage() {
   const handleSelectConversation = (convId: string) => {
     if (convId === activeId) return;
     abortActiveRequests();
+    setDrawerState(null);
     setActiveId(convId);
   };
 
@@ -167,6 +210,7 @@ export default function WorkspacePage() {
       setActiveId(conv.id);
       setMessages([]);
       setStructuredReport(null);
+      setDrawerState(null);
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);
       setErrorMsg(`创建新会话失败: ${msg}`);
@@ -190,6 +234,7 @@ export default function WorkspacePage() {
       });
       if (nextActive !== undefined) {
         setActiveId(nextActive);
+        setDrawerState(null);
         if (nextActive === null) {
           setMessages([]);
           setStructuredReport(null);
@@ -207,6 +252,22 @@ export default function WorkspacePage() {
       streamAbortRef.current = null;
     }
     setIsStreaming(false);
+  };
+
+  const toggleDeepAnalysisMode = () => {
+    setDeepAnalysisMode((prev) => {
+      const next = !prev;
+      if (next) setRagMode(false);
+      return next;
+    });
+  };
+
+  const toggleRagMode = () => {
+    setRagMode((prev) => {
+      const next = !prev;
+      if (next) setDeepAnalysisMode(false);
+      return next;
+    });
   };
 
   const handleSend = async () => {
@@ -246,7 +307,7 @@ export default function WorkspacePage() {
       return;
     }
 
-    // Standard Multi-turn Streaming Conversation
+    // Standard or RAG Multi-turn Streaming Conversation
     let currentConvId = activeId;
     if (!currentConvId) {
       try {
@@ -301,8 +362,21 @@ export default function WorkspacePage() {
         {
           tier: selectedTier,
           signal: controller.signal,
+          useRag: ragMode,
+          ...(ragMode ? { rag: { top_k: 6 } } : {}),
         },
         {
+          onCitations: (payload) => {
+            if (activeIdRef.current !== currentConvId) return;
+            const { citations, ...retrievalMeta } = payload;
+            setMessages((prev) =>
+              prev.map((m) =>
+                m.id === assistantMsgId
+                  ? { ...m, citations, retrieval_meta: retrievalMeta }
+                  : m
+              )
+            );
+          },
           onDelta: (chunk) => {
             if (activeIdRef.current !== currentConvId) return;
             receivedAnyDelta = true;
@@ -312,13 +386,31 @@ export default function WorkspacePage() {
               )
             );
           },
-          onDone: (messageId) => {
+          onDone: (donePayload) => {
             if (activeIdRef.current !== currentConvId) return;
-            if (messageId) {
-              setMessages((prev) =>
-                prev.map((m) => (m.id === assistantMsgId ? { ...m, id: messageId } : m))
-              );
-            }
+            const resolvedId = donePayload.message_id || assistantMsgId;
+            setMessages((prev) =>
+              prev.map((m) =>
+                m.id === assistantMsgId
+                  ? {
+                      ...m,
+                      id: resolvedId,
+                      citations: donePayload.citations ?? m.citations,
+                      referenced_citations:
+                        donePayload.referenced_citations ?? m.referenced_citations,
+                    }
+                  : m
+              )
+            );
+            setDrawerState((prev) =>
+              prev && prev.messageId === assistantMsgId
+                ? {
+                    ...prev,
+                    messageId: resolvedId,
+                    citations: donePayload.citations ?? prev.citations,
+                  }
+                : prev
+            );
           },
           onError: (err) => {
             if (activeIdRef.current !== currentConvId) return;
@@ -444,9 +536,9 @@ export default function WorkspacePage() {
       {/* 2. Main Workspace */}
       <main className="flex flex-1 flex-col overflow-hidden">
         {/* Header / Model Toolbar */}
-        <header className="flex h-12 items-center justify-between border-b px-4">
+        <header className="flex h-12 items-center justify-between gap-2 border-b px-4">
           <div className="flex items-center gap-2">
-            <span className="text-xs font-medium text-muted-foreground">
+            <span className="hidden text-xs font-medium text-muted-foreground sm:inline">
               当前模型路由：
             </span>
             <div className="flex items-center gap-1.5">
@@ -477,17 +569,33 @@ export default function WorkspacePage() {
             </div>
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-1.5">
+            <Button
+              size="sm"
+              variant={ragMode ? "secondary" : "ghost"}
+              aria-pressed={ragMode}
+              className={cn(
+                "h-7 gap-1 px-2.5 text-xs",
+                ragMode && "border border-emerald-500/40 bg-emerald-500/10 font-semibold text-emerald-700 dark:text-emerald-300"
+              )}
+              onClick={toggleRagMode}
+            >
+              <BookOpen className="h-3 w-3" />
+              <span>{ragMode ? "知识库 RAG [开]" : "知识库 RAG"}</span>
+            </Button>
+
             <Button
               size="sm"
               variant={deepAnalysisMode ? "secondary" : "ghost"}
-              className={`h-7 gap-1 px-2.5 text-xs ${
-                deepAnalysisMode ? "border border-primary/30 font-semibold" : ""
-              }`}
-              onClick={() => setDeepAnalysisMode((prev) => !prev)}
+              aria-pressed={deepAnalysisMode}
+              className={cn(
+                "h-7 gap-1 px-2.5 text-xs",
+                deepAnalysisMode && "border border-primary/30 font-semibold"
+              )}
+              onClick={toggleDeepAnalysisMode}
             >
               <Sparkles className="h-3 w-3 text-amber-500" />
-              <span>{deepAnalysisMode ? "深度分析卡片模式 [开]" : "深度分析模式"}</span>
+              <span>{deepAnalysisMode ? "深度分析卡片 [开]" : "深度分析模式"}</span>
             </Button>
           </div>
         </header>
@@ -511,8 +619,8 @@ export default function WorkspacePage() {
                 <h3 className="text-sm font-semibold text-foreground">
                   欢迎使用 Rust + Next.js 全栈 AI 工作台
                 </h3>
-                <p className="mt-1 max-w-sm text-xs text-muted-foreground">
-                  支持毫秒级 SSE Token 流式打字机输出、即时断开与中止保护，以及强类型 JSON Schema 结构化卡片分析。
+                <p className="mt-1 max-w-md text-xs text-muted-foreground">
+                  支持毫秒级 SSE Token 流式打字机输出、混合检索（pgvector + BM25 + RRF）与可点击引用溯源抽屉，以及强类型 JSON Schema 结构化卡片分析。
                 </p>
               </div>
             ) : null}
@@ -520,6 +628,13 @@ export default function WorkspacePage() {
             {messages.map((msg, idx) => {
               const isUser = msg.role === "user";
               const isLatestAssistant = !isUser && idx === messages.length - 1;
+              const citations = msg.citations ?? [];
+              const referencedSet = new Set(msg.referenced_citations ?? []);
+              const activeDrawerIndex =
+                drawerState && drawerState.messageId === msg.id
+                  ? drawerState.activeIndex
+                  : null;
+
               return (
                 <div
                   key={msg.id}
@@ -540,9 +655,75 @@ export default function WorkspacePage() {
                     {isUser ? (
                       <div className="whitespace-pre-wrap">{msg.content}</div>
                     ) : (
-                      <MarkdownMessage
-                        content={msg.content || (isStreaming && isLatestAssistant ? "▍" : "")}
-                      />
+                      <>
+                        <MarkdownMessage
+                          content={msg.content || (isStreaming && isLatestAssistant ? "▍" : "")}
+                          citations={citations}
+                          activeCitationIndex={activeDrawerIndex}
+                          onSelectCitation={(citation, triggerEl) =>
+                            openCitationDrawer(msg, citation, triggerEl)
+                          }
+                        />
+
+                        {citations.length > 0 && (
+                          <div className="mt-3 border-t pt-2.5">
+                            <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2 text-[10px] text-muted-foreground">
+                              <span className="inline-flex items-center gap-1 font-medium text-foreground/80">
+                                <BookOpen className="h-3 w-3 text-primary" />
+                                引用来源（点击角标或卡片查看原文）
+                              </span>
+                              {msg.retrieval_meta && (
+                                <span className="font-mono">
+                                  {msg.retrieval_meta.retrieval_time_ms.toFixed(1)} ms ·{" "}
+                                  {msg.retrieval_meta.total_context_tokens} tokens
+                                </span>
+                              )}
+                            </div>
+                            <div className="flex flex-wrap gap-1.5">
+                              {citations.map((citation) => {
+                                const isCitedInBody = referencedSet.has(citation.index);
+                                const isDrawerActive = activeDrawerIndex === citation.index;
+                                const shortName =
+                                  citation.file_path.split("/").pop() || citation.file_path;
+                                return (
+                                  <button
+                                    key={`${citation.chunk_id}-${citation.index}`}
+                                    type="button"
+                                    onClick={(e) =>
+                                      openCitationDrawer(msg, citation, e.currentTarget)
+                                    }
+                                    className={cn(
+                                      "inline-flex max-w-[240px] items-center gap-1.5 rounded-md border px-2 py-1 text-left text-[11px] transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
+                                      isDrawerActive
+                                        ? "border-primary bg-primary text-primary-foreground"
+                                        : isCitedInBody
+                                          ? "border-primary/40 bg-primary/5 text-foreground hover:border-primary hover:bg-primary/10"
+                                          : "border-border bg-muted/40 text-muted-foreground hover:border-primary/40 hover:text-foreground"
+                                    )}
+                                  >
+                                    <span
+                                      className={cn(
+                                        "inline-flex h-4 min-w-4 shrink-0 items-center justify-center rounded-full px-1 font-mono text-[10px] font-semibold",
+                                        isDrawerActive
+                                          ? "bg-primary-foreground/20 text-primary-foreground"
+                                          : "bg-primary/15 text-primary"
+                                      )}
+                                    >
+                                      {citation.index}
+                                    </span>
+                                    <span className="truncate font-medium">{shortName}</span>
+                                    {citation.line_start != null && citation.line_end != null && (
+                                      <span className="shrink-0 font-mono text-[10px] opacity-75">
+                                        L{citation.line_start}-{citation.line_end}
+                                      </span>
+                                    )}
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          </div>
+                        )}
+                      </>
                     )}
                   </div>
                   {isUser && (
@@ -577,7 +758,9 @@ export default function WorkspacePage() {
                 placeholder={
                   deepAnalysisMode
                     ? "输入需分析的技术栈或主题（将直接渲染为强类型可视化卡片）..."
-                    : "向 Rust 流式后端发送消息... (Enter 发送，Shift+Enter 换行)"
+                    : ragMode
+                      ? "基于已入库文档与代码库提问（将自动双路召回并输出可点击 [^1] 引用角标）..."
+                      : "向 Rust 流式后端发送消息... (Enter 发送，Shift+Enter 换行)"
                 }
                 className="min-h-[50px] max-h-36 resize-none border-0 bg-transparent p-3 text-xs shadow-none focus-visible:ring-0"
                 rows={1}
@@ -585,7 +768,11 @@ export default function WorkspacePage() {
               <div className="flex items-center justify-between border-t px-3 py-2 text-xs">
                 <div className="flex items-center gap-1.5 text-muted-foreground">
                   <span className="text-[11px]">
-                    {deepAnalysisMode ? "模式：结构化 JSON 评估" : "模式：SSE 实时打字机"}
+                    {deepAnalysisMode
+                      ? "模式：结构化 JSON 评估"
+                      : ragMode
+                        ? "模式：RAG 混合检索 + 原文溯源"
+                        : "模式：SSE 实时打字机"}
                   </span>
                 </div>
                 <div className="flex items-center gap-2">
@@ -616,6 +803,18 @@ export default function WorkspacePage() {
           </div>
         </div>
       </main>
+
+      {/* 3. Slide-over Citation Source Preview Drawer */}
+      <CitationDrawer
+        open={drawerState !== null}
+        citations={drawerState?.citations ?? []}
+        activeIndex={drawerState?.activeIndex ?? 1}
+        retrievalMeta={drawerState?.retrievalMeta}
+        onSelectIndex={(nextIndex) =>
+          setDrawerState((prev) => (prev ? { ...prev, activeIndex: nextIndex } : null))
+        }
+        onClose={closeCitationDrawer}
+      />
     </div>
   );
 }

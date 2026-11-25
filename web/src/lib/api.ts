@@ -8,6 +8,8 @@ import type {
   ModelTier,
   ParseBatchResponse,
   ParseDocumentResponse,
+  RagOptions,
+  StreamCitationsPayload,
   StreamDonePayload,
   TechReport,
 } from "@/types/api";
@@ -112,13 +114,16 @@ export const api = {
 };
 
 export interface StreamChatCallbacks {
+  onCitations?: (payload: StreamCitationsPayload) => void;
   onDelta: (delta: string) => void;
-  onDone: (messageId: string) => void;
+  onDone: (payload: StreamDonePayload) => void;
   onError: (error: Error) => void;
 }
 
 export type StreamChatOptions = ModelRoutingOption & {
   signal?: AbortSignal;
+  useRag?: boolean;
+  rag?: RagOptions;
 };
 
 function parseSseBlock(eventBlock: string): { eventType: string; data: string } | null {
@@ -161,6 +166,8 @@ export async function streamConversationChat(
         prompt,
         ...(options.tier ? { tier: options.tier } : {}),
         ...(options.model ? { model: options.model } : {}),
+        ...(options.useRag ? { use_rag: true } : {}),
+        ...(options.rag ? { rag: options.rag } : {}),
       }),
       signal: options.signal,
     });
@@ -200,6 +207,18 @@ export async function streamConversationChat(
     if (!parsed) return false;
 
     const { eventType, data } = parsed;
+    if (eventType === "citations") {
+      try {
+        const payload = JSON.parse(data) as StreamCitationsPayload;
+        if (Array.isArray(payload.citations)) {
+          callbacks.onCitations?.(payload);
+        }
+      } catch {
+        // ignore malformed citations frame
+      }
+      return false;
+    }
+
     if (eventType === "delta") {
       try {
         const chunk = JSON.parse(data);
@@ -214,9 +233,15 @@ export async function streamConversationChat(
       receivedTerminalEvent = true;
       try {
         const payload = JSON.parse(data) as Partial<StreamDonePayload>;
-        callbacks.onDone(payload.message_id ?? "");
+        callbacks.onDone({
+          message_id: payload.message_id ?? "",
+          citations: Array.isArray(payload.citations) ? payload.citations : undefined,
+          referenced_citations: Array.isArray(payload.referenced_citations)
+            ? payload.referenced_citations
+            : undefined,
+        });
       } catch {
-        callbacks.onDone("");
+        callbacks.onDone({ message_id: "" });
       }
       return true;
     }
