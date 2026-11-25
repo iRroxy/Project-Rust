@@ -29,6 +29,7 @@ dependencies = [
 name = "ai-core"
 version = "0.1.0"
 dependencies = [
+ "ai-parser",
  "anyhow",
  "async-stream",
  "axum",

@@ -1,3 +1,4 @@
+pub mod context;
 pub mod embedding;
 pub mod embedding_pipeline;
 pub mod hybrid_search;
@@ -6,6 +7,11 @@ pub mod provider;
 pub mod report;
 pub mod rrf;
 
+pub use context::{
+    AssembledContext, CHAT_MESSAGE_FRAMING_TOKENS, CitationMeta, ContextAssembler,
+    ContextBudgetConfig, DEFAULT_CONTEXT_WINDOW_TOKENS, DEFAULT_MIN_PARTIAL_CHUNK_TOKENS,
+    DEFAULT_RESERVED_RESPONSE_TOKENS,
+};
 pub use embedding::{
     EmbeddingError, EmbeddingProvider, MockEmbeddingProvider, OllamaEmbeddingProvider,
     OpenAiEmbeddingProvider,

@@ -206,7 +206,7 @@
     3. 编写严密的属性测试与单元测试。
   - **验收 Commit**：`git commit -m "feat(core): implement pure rust Reciprocal Rank Fusion (RRF) reranker"`
 
-- [ ] **Day 55：RAG 上下文动态组装与 Token 预算感知提示词注入**
+- [x] **Day 55：RAG 上下文动态组装与 Token 预算感知提示词注入**
   - **10 min 速览**：学习上下文组装防爆 Token 策略（按 RRF 排序优先填充最重要 Chunk，超出预算自动截断）。
   - **30 min 实战**：
     1. 实现 `ContextAssembler`：根据 Top-N Chunks 格式化为带有引用标签 `[Doc N: Title]` 的上下文提示词。
