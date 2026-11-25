@@ -1,8 +1,11 @@
-use crate::error::{AppError, AppResult};
+use crate::{
+    error::{AppError, AppResult},
+    rag::build_pg_hybrid_search,
+};
 use ai_core::{
-    BatchEmbeddingConfig, BatchEmbeddingPipeline, EmbeddingProvider, LlmClient,
-    MockEmbeddingProvider, ModelProvider, ModelRouter, ModelSelection, ModelTier,
-    OllamaEmbeddingProvider, OpenAiEmbeddingProvider,
+    BatchEmbeddingConfig, BatchEmbeddingPipeline, ContextAssembler, EmbeddingProvider,
+    HybridSearchService, LlmClient, MockEmbeddingProvider, ModelProvider, ModelRouter,
+    ModelSelection, ModelTier, OllamaEmbeddingProvider, OpenAiEmbeddingProvider,
     embedding::{
         DEFAULT_OLLAMA_BASE, DEFAULT_OLLAMA_EMBEDDING_DIMENSIONS, DEFAULT_OLLAMA_EMBEDDING_MODEL,
         DEFAULT_OPENAI_EMBEDDING_BASE, DEFAULT_OPENAI_EMBEDDING_DIMENSIONS,
@@ -244,6 +247,8 @@ pub struct AppState {
     pub llm: Arc<dyn ModelProvider>,
     pub embeddings: Arc<dyn EmbeddingProvider>,
     pub embedding_pipeline: BatchEmbeddingPipeline,
+    pub hybrid_search: HybridSearchService,
+    pub context_assembler: ContextAssembler,
     pub db: PgPool,
     models: Arc<ModelsInfo>,
 }
@@ -403,12 +408,16 @@ impl AppState {
         let embeddings = build_embedding_provider(&config);
         let embedding_pipeline =
             build_embedding_pipeline(Arc::clone(&embeddings), &config.embedding);
+        let hybrid_search = build_pg_hybrid_search(db.clone(), Arc::clone(&embeddings));
+        let context_assembler = ContextAssembler::with_defaults();
 
         Self {
             config: Arc::new(config),
             llm: Arc::new(router),
             embeddings,
             embedding_pipeline,
+            hybrid_search,
+            context_assembler,
             db,
             models: Arc::new(models),
         }
@@ -435,11 +444,15 @@ impl AppState {
         let embeddings = build_embedding_provider(&config);
         let embedding_pipeline =
             build_embedding_pipeline(Arc::clone(&embeddings), &config.embedding);
+        let hybrid_search = build_pg_hybrid_search(db.clone(), Arc::clone(&embeddings));
+        let context_assembler = ContextAssembler::with_defaults();
         Self {
             config: Arc::new(config),
             llm,
             embeddings,
             embedding_pipeline,
+            hybrid_search,
+            context_assembler,
             db,
             models: Arc::new(models_info),
         }
@@ -449,7 +462,14 @@ impl AppState {
     pub fn with_embedding_provider(mut self, embeddings: Arc<dyn EmbeddingProvider>) -> Self {
         self.embedding_pipeline =
             build_embedding_pipeline(Arc::clone(&embeddings), &self.config.embedding);
+        self.hybrid_search = build_pg_hybrid_search(self.db.clone(), Arc::clone(&embeddings));
         self.embeddings = embeddings;
+        self
+    }
+
+    #[cfg(test)]
+    pub fn with_hybrid_search(mut self, hybrid_search: HybridSearchService) -> Self {
+        self.hybrid_search = hybrid_search;
         self
     }
 

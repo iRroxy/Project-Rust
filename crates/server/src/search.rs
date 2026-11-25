@@ -2,6 +2,7 @@ use crate::{
     error::{AppError, AppResult},
     state::AppState,
 };
+use ai_core::{DEFAULT_RRF_K, HybridSearchRequest, HybridSearchResult};
 use ai_db::{ChunkRepository, EMBEDDING_DIMENSIONS, MAX_SEARCH_LIMIT, SimilarChunk};
 use axum::{Json, extract::State};
 use serde::{Deserialize, Serialize};
@@ -125,6 +126,97 @@ pub async fn vector_search(
     }))
 }
 
+fn default_rrf_k() -> usize {
+    DEFAULT_RRF_K
+}
+
+#[derive(Debug, Deserialize)]
+pub struct HybridSearchApiRequest {
+    pub query: String,
+    #[serde(default = "default_top_k")]
+    pub top_k: usize,
+    #[serde(default)]
+    pub vector_limit: Option<usize>,
+    #[serde(default)]
+    pub keyword_limit: Option<usize>,
+    #[serde(default = "default_min_similarity")]
+    pub min_similarity: f32,
+    #[serde(default = "default_rrf_k")]
+    pub rrf_k: usize,
+    #[serde(default)]
+    pub document_id: Option<String>,
+}
+
+/// POST /api/search/hybrid
+///
+/// Runs concurrent dual-channel recall (pgvector semantic + tsvector/GIN keyword)
+/// and fuses candidates using Reciprocal Rank Fusion (RRF).
+pub async fn hybrid_search(
+    State(state): State<AppState>,
+    Json(payload): Json<HybridSearchApiRequest>,
+) -> AppResult<Json<HybridSearchResult>> {
+    let query = payload.query.trim();
+    if query.is_empty() {
+        return Err(AppError::BadRequest("query cannot be empty".to_string()));
+    }
+    if query.len() > MAX_QUERY_BYTES {
+        return Err(AppError::BadRequest(format!(
+            "query exceeds maximum length of {MAX_QUERY_BYTES} bytes"
+        )));
+    }
+    if payload.top_k == 0 || payload.top_k > MAX_SEARCH_LIMIT {
+        return Err(AppError::BadRequest(format!(
+            "top_k must be between 1 and {MAX_SEARCH_LIMIT}"
+        )));
+    }
+    if payload.rrf_k == 0 {
+        return Err(AppError::BadRequest(
+            "rrf_k must be greater than 0".to_string(),
+        ));
+    }
+    if !payload.min_similarity.is_finite() || !(-1.0..=1.0).contains(&payload.min_similarity) {
+        return Err(AppError::BadRequest(
+            "min_similarity must be finite and within [-1.0, 1.0]".to_string(),
+        ));
+    }
+
+    let default_channel = payload
+        .top_k
+        .saturating_mul(2)
+        .clamp(ai_core::DEFAULT_CHANNEL_LIMIT, MAX_SEARCH_LIMIT);
+    let vector_limit = payload.vector_limit.unwrap_or(default_channel);
+    let keyword_limit = payload.keyword_limit.unwrap_or(default_channel);
+    if vector_limit == 0 || vector_limit > MAX_SEARCH_LIMIT {
+        return Err(AppError::BadRequest(format!(
+            "vector_limit must be between 1 and {MAX_SEARCH_LIMIT}"
+        )));
+    }
+    if keyword_limit == 0 || keyword_limit > MAX_SEARCH_LIMIT {
+        return Err(AppError::BadRequest(format!(
+            "keyword_limit must be between 1 and {MAX_SEARCH_LIMIT}"
+        )));
+    }
+
+    let mut req = HybridSearchRequest::new(query)
+        .with_limits(vector_limit, keyword_limit)
+        .with_min_similarity(payload.min_similarity);
+    if let Some(doc_id) = payload
+        .document_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        req = req.with_document_id(doc_id);
+    }
+
+    let result = state
+        .hybrid_search
+        .search_rrf(req, payload.rrf_k, payload.top_k)
+        .await?;
+
+    Ok(Json(result))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -164,6 +256,7 @@ mod tests {
     fn search_router(state: AppState) -> Router {
         Router::new()
             .route("/api/search/vector", post(vector_search))
+            .route("/api/search/hybrid", post(hybrid_search))
             .with_state(state)
     }
 
@@ -290,5 +383,89 @@ mod tests {
         assert!(parsed.total_hits >= 1);
         assert_eq!(parsed.hits[0].document_id, "docs/pgvector.md");
         assert!(parsed.hits[0].similarity > 0.5);
+    }
+
+    #[tokio::test]
+    async fn hybrid_search_validates_inputs_and_returns_rrf_fused_hits() {
+        use ai_core::{
+            HybridSearchError, HybridSearchService, KeywordRetriever, KeywordSearchParams,
+            RetrievedChunk, VectorRetriever, VectorSearchParams, provider::BoxFuture,
+        };
+
+        struct StubVector(Vec<RetrievedChunk>);
+        impl VectorRetriever for StubVector {
+            fn search_vectors<'a>(
+                &'a self,
+                _params: VectorSearchParams,
+            ) -> BoxFuture<'a, Result<Vec<RetrievedChunk>, HybridSearchError>> {
+                let hits = self.0.clone();
+                Box::pin(async move { Ok(hits) })
+            }
+        }
+        struct StubKeyword(Vec<RetrievedChunk>);
+        impl KeywordRetriever for StubKeyword {
+            fn search_keywords<'a>(
+                &'a self,
+                _params: KeywordSearchParams,
+            ) -> BoxFuture<'a, Result<Vec<RetrievedChunk>, HybridSearchError>> {
+                let hits = self.0.clone();
+                Box::pin(async move { Ok(hits) })
+            }
+        }
+
+        let both = RetrievedChunk {
+            id: "c-both".to_string(),
+            document_id: "docs/rag.md".to_string(),
+            chunk_index: 0,
+            content: "RRF merges pgvector and tsvector hits.".to_string(),
+            metadata: json!({}),
+            content_hash: "h-both".to_string(),
+            token_count: 10,
+            score: 0.9,
+        };
+        let vec_only = RetrievedChunk {
+            id: "c-vec".to_string(),
+            document_id: "docs/vec.md".to_string(),
+            chunk_index: 0,
+            content: "Dense embedding vector index.".to_string(),
+            metadata: json!({}),
+            content_hash: "h-vec".to_string(),
+            token_count: 8,
+            score: 0.95,
+        };
+
+        let db = ai_db::connect_lazy("postgres://test:test@localhost:5432/test").unwrap();
+        let hybrid = HybridSearchService::new(
+            Arc::new(MockEmbeddingProvider::new(EMBEDDING_DIMENSIONS)),
+            Arc::new(StubVector(vec![vec_only, both.clone()])),
+            Arc::new(StubKeyword(vec![both])),
+        );
+        let app = search_router(AppState::new(test_config(), db).with_hybrid_search(hybrid));
+
+        let bad_req = Request::builder()
+            .method(Method::POST)
+            .uri("/api/search/hybrid")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(r#"{"query": "rrf", "rrf_k": 0}"#))
+            .unwrap();
+        assert_eq!(
+            app.clone().oneshot(bad_req).await.unwrap().status(),
+            StatusCode::BAD_REQUEST
+        );
+
+        let ok_req = Request::builder()
+            .method(Method::POST)
+            .uri("/api/search/hybrid")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(r#"{"query": "RRF pgvector", "top_k": 2}"#))
+            .unwrap();
+        let resp = app.oneshot(ok_req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let parsed: HybridSearchResult = serde_json::from_slice(&body).unwrap();
+        assert_eq!(parsed.hits.len(), 2);
+        assert_eq!(parsed.hits[0].chunk.id, "c-both");
+        assert!(parsed.hits[0].vector_score.is_some());
+        assert!(parsed.hits[0].keyword_score.is_some());
     }
 }

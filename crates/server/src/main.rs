@@ -1,6 +1,7 @@
 mod conversations;
 mod documents;
 mod error;
+mod rag;
 mod search;
 mod state;
 mod stream;
@@ -187,6 +188,7 @@ pub fn build_app(state: AppState) -> Router {
     let llm_routes = Router::new()
         .route("/api/analyze", post(analyze))
         .route("/api/chat", post(chat))
+        .route("/api/chat/rag/stream", post(rag::rag_chat_stream))
         .route(
             "/api/documents/ingest",
             post(documents::ingest_document).layer(DefaultBodyLimit::max(4 * 1024 * 1024)),
@@ -230,6 +232,7 @@ pub fn build_app(state: AppState) -> Router {
             post(documents::parse_documents_batch).layer(DefaultBodyLimit::max(10 * 1024 * 1024)),
         )
         .route("/api/search/vector", post(search::vector_search))
+        .route("/api/search/hybrid", post(search::hybrid_search))
         .route("/api/stream-demo", get(stream::demo))
         .layer(TimeoutLayer::with_status_code(
             StatusCode::REQUEST_TIMEOUT,

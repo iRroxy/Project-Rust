@@ -1,4 +1,4 @@
-use ai_core::EmbeddingError;
+use ai_core::{EmbeddingError, HybridSearchError};
 use ai_db::ChunkRepoError;
 use axum::{
     Json,
@@ -71,6 +71,33 @@ impl From<ChunkRepoError> for AppError {
             | ChunkRepoError::DimensionMismatch { .. }
             | ChunkRepoError::NonFiniteEmbedding { .. } => Self::BadRequest(err.to_string()),
             ChunkRepoError::Database(db_err) => Self::Database(db_err),
+        }
+    }
+}
+
+impl From<HybridSearchError> for AppError {
+    fn from(err: HybridSearchError) -> Self {
+        match err {
+            HybridSearchError::InvalidQuery(msg) => Self::BadRequest(msg),
+            HybridSearchError::Embedding(emb_err) => Self::from(emb_err),
+            HybridSearchError::VectorChannel(detail) => {
+                tracing::error!(error = %detail, "Hybrid search vector channel failed");
+                Self::ServiceUnavailable("vector search channel failed; please retry".to_string())
+            }
+            HybridSearchError::KeywordChannel(detail) => {
+                tracing::error!(error = %detail, "Hybrid search keyword channel failed");
+                Self::ServiceUnavailable("keyword search channel failed; please retry".to_string())
+            }
+            HybridSearchError::BothChannelsFailed { vector, keyword } => {
+                tracing::error!(
+                    vector_error = %vector,
+                    keyword_error = %keyword,
+                    "Both hybrid search channels failed"
+                );
+                Self::ServiceUnavailable(
+                    "hybrid search is temporarily unavailable; please retry".to_string(),
+                )
+            }
         }
     }
 }

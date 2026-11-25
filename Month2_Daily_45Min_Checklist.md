@@ -213,7 +213,7 @@
     2. 结合 Day 38 的 Token 计数器，严格保证注入上下文不超出当前模型的 Context Window 上限。
   - **验收 Commit**：`git commit -m "feat(core): build token-budget aware RAG prompt context assembler"`
 
-- [ ] **Day 56：扩展 SSE 流式协议输出带引用标记的回答**
+- [x] **Day 56：扩展 SSE 流式协议输出带引用标记的回答**
   - **10 min 速览**：设计流式传输中的引用结构体与前端解析协议。
   - **30 min 实战**：
     1. 修改 SSE 协议：在首包或者尾包中附带本次回答引用的 `citations: Vec<CitationMeta>` 结构。
