@@ -37,6 +37,7 @@ dependencies = [
  "eventsource-stream",
  "futures-util",
  "jsonschema",
+ "rayon",
  "reqwest",
  "schemars",
  "serde",

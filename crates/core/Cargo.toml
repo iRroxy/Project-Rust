@@ -21,3 +21,4 @@ jsonschema.workspace = true
 [dev-dependencies]
 dotenvy.workspace = true
 axum.workspace = true
+rayon.workspace = true

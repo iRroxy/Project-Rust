@@ -234,7 +234,7 @@
     2. 验证更新文件后，旧向量被彻底清除，避免重复和过时答案。
   - **验收 Commit**：`git commit -m "feat(db): implement incremental sync and stale chunk garbage collection"`
 
-- [ ] **Day 59：长文档与大型代码库端到端 RAG 延迟与内存全链路压测**
+- [x] **Day 59：长文档与大型代码库端到端 RAG 延迟与内存全链路压测**
   - **45 min 实战**：
     1. 准备真实的开源项目代码库（如 100 个文件），进行全流程摄入、切块、向量化与并发问答。
     2. 测量端到端首字延迟（TTFT）、向量检索延迟、RRF 排序耗时与服务内存曲线。
