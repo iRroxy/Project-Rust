@@ -212,7 +212,10 @@ impl ChunkPipeline {
 
                         for chunk in chunks {
                             let tokens = chunk.token_count;
-                            if tx.blocking_send(PipelineItem::Chunk(Box::new(chunk))).is_err() {
+                            if tx
+                                .blocking_send(PipelineItem::Chunk(Box::new(chunk)))
+                                .is_err()
+                            {
                                 stats.aborted_early = true;
                                 stats.elapsed_ms = start.elapsed().as_millis() as u64;
                                 return stats;
@@ -364,7 +367,10 @@ impl ChunkPipeline {
 
                         for chunk in chunks {
                             let tokens = chunk.token_count;
-                            if tx.blocking_send(PipelineItem::Chunk(Box::new(chunk))).is_err() {
+                            if tx
+                                .blocking_send(PipelineItem::Chunk(Box::new(chunk)))
+                                .is_err()
+                            {
                                 stats.aborted_early = true;
                                 stats.elapsed_ms = start.elapsed().as_millis() as u64;
                                 return stats;

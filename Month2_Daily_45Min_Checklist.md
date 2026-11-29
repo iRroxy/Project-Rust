@@ -240,7 +240,7 @@
     2. 测量端到端首字延迟（TTFT）、向量检索延迟、RRF 排序耗时与服务内存曲线。
   - **验收 Commit**：`git commit -m "test(benchmark): full-pipeline RAG throughput, latency and memory profiling"`
 
-- [ ] **Day 60（满双月里程碑）：完善中英文架构文档，发布 Git Tag `v0.2.0`**
+- [x] **Day 60（满双月里程碑）：完善中英文架构文档，发布 Git Tag `v0.2.0`**
   - **45 min 实战**：
     1. 更新根目录 `README.md` 与架构图，详细补充 Rust 高性能 RAG 引擎的设计与 benchmark 表现。
     2. 进行全库编译检查与代码格式化：`cargo clippy --workspace --all-targets -- -D warnings` 与 `cargo fmt --all`。

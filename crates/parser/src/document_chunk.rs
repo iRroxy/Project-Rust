@@ -458,10 +458,7 @@ impl<'a> OffsetLocator<'a> {
                             .filter(|&b| b == b'\n')
                             .count()
                 } else {
-                    1 + self.source[..start]
-                        .bytes()
-                        .filter(|&b| b == b'\n')
-                        .count()
+                    1 + self.source[..start].bytes().filter(|&b| b == b'\n').count()
                 };
 
                 // Advance cursor by at least one UTF-8 character so consecutive chunks with

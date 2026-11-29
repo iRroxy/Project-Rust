@@ -1118,9 +1118,15 @@ pub fn normalize_unit_vector(values: &mut [f32]) {
             serde_json::from_slice(&resp_v2.into_body().collect().await.unwrap().to_bytes())
                 .unwrap();
 
-        assert!(v2.skipped_unchanged_chunks >= 1, "unchanged section must skip re-embedding");
+        assert!(
+            v2.skipped_unchanged_chunks >= 1,
+            "unchanged section must skip re-embedding"
+        );
         assert!(v2.embedded_chunks >= 1, "new section must be embedded");
-        assert!(v2.stale_chunks_deleted >= 1, "obsolete section must be garbage collected");
+        assert!(
+            v2.stale_chunks_deleted >= 1,
+            "obsolete section must be garbage collected"
+        );
         assert!(
             v2.chunks
                 .iter()

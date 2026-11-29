@@ -163,7 +163,10 @@ mod tests {
         }
 
         fn next_u64(&mut self) -> u64 {
-            self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             self.0
         }
 
@@ -187,8 +190,16 @@ mod tests {
     fn rrf_boosts_dual_channel_consensus_above_single_channel_top1() {
         // Chunk "shared" is rank 2 in both channels:
         // RRF(shared) = 1/62 + 1/62 ≈ 0.032258 > RRF(v-only) = 1/61 ≈ 0.016393
-        let vector = vec![chunk("v-only", 0.99), chunk("shared", 0.85), chunk("v-tail", 0.50)];
-        let keyword = vec![chunk("k-only", 12.5), chunk("shared", 3.1), chunk("k-tail", 0.4)];
+        let vector = vec![
+            chunk("v-only", 0.99),
+            chunk("shared", 0.85),
+            chunk("v-tail", 0.50),
+        ];
+        let keyword = vec![
+            chunk("k-only", 12.5),
+            chunk("shared", 3.1),
+            chunk("k-tail", 0.4),
+        ];
 
         let fused = rrf_merge(&vector, &keyword, DEFAULT_RRF_K, 10);
         assert_eq!(fused.len(), 5);
@@ -238,18 +249,18 @@ mod tests {
 
         // k = 0 does not divide by zero because rank is 1-based.
         let k_zero = rrf_merge(&vec_a, &kw_a, 0, 3);
-        assert!(k_zero.iter().all(|f| f.rrf_score.is_finite() && f.rrf_score > 0.0));
+        assert!(
+            k_zero
+                .iter()
+                .all(|f| f.rrf_score.is_finite() && f.rrf_score > 0.0)
+        );
         assert_eq!(k_zero[0].chunk.id, "b"); // 1/2 + 1/1 = 1.5 > 1.0
     }
 
     #[test]
     fn rrf_deduplicates_repeated_ids_within_same_channel() {
         // Duplicate "dup" inside vector channel must not double-count its vector score.
-        let vector = vec![
-            chunk("dup", 0.95),
-            chunk("dup", 0.90),
-            chunk("other", 0.85),
-        ];
+        let vector = vec![chunk("dup", 0.95), chunk("dup", 0.90), chunk("other", 0.85)];
         let keyword = vec![chunk("other", 2.0)];
 
         let fused = rrf_merge(&vector, &keyword, 60, 10);
@@ -328,12 +339,8 @@ mod tests {
                     item.chunk.id
                 );
 
-                let expected_score = item
-                    .vector_rank
-                    .map_or(0.0, |r| rrf_contribution(r, k))
-                    + item
-                        .keyword_rank
-                        .map_or(0.0, |r| rrf_contribution(r, k));
+                let expected_score = item.vector_rank.map_or(0.0, |r| rrf_contribution(r, k))
+                    + item.keyword_rank.map_or(0.0, |r| rrf_contribution(r, k));
                 assert!(
                     (item.rrf_score - expected_score).abs() < 1e-12,
                     "trial {trial}: score mismatch for {}",

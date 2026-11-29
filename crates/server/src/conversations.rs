@@ -815,9 +815,7 @@ mod tests {
     }
 
     #[sqlx::test(migrations = "../../migrations")]
-    async fn rag_conversation_stream_emits_citations_and_persists_cited_reply(
-        pool: ai_db::PgPool,
-    ) {
+    async fn rag_conversation_stream_emits_citations_and_persists_cited_reply(pool: ai_db::PgPool) {
         use ai_core::{EmbeddingProvider, MockEmbeddingProvider};
         use ai_db::{ChunkRepository, EMBEDDING_DIMENSIONS, NewDocumentChunk};
 
