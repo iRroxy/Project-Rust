@@ -5,6 +5,7 @@ members = [
     "crates/core",
     "crates/db",
     "crates/eval",
+    "crates/mcp",
     "crates/server",
     "crates/parser",
 ]

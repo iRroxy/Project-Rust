@@ -125,7 +125,7 @@
 
 **本周目标**：不依赖厚重 SDK，基于 JSON-RPC 2.0 实现标准 Model Context Protocol (MCP) Server，支持直接被 Claude Desktop / Cursor / 本地客户端接入。
 
-- [ ] **Day 75：初始化 `crates/mcp` 定义 JSON-RPC 2.0 与 MCP 核心协议类型**
+- [x] **Day 75：初始化 `crates/mcp` 定义 JSON-RPC 2.0 与 MCP 核心协议类型**
   - **10 min 速览**：通读 MCP 规范中的握手（`initialize` / `notifications/initialized`）、能力协商与 `tools/*` / `resources/*` 方法。
   - **30 min 实战**：
     1. 新建 `crates/mcp`（`ai-mcp`）并在 Workspace 注册。

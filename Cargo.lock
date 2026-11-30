@@ -93,6 +93,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "ai-mcp"
+version = "0.2.0"
+dependencies = [
+ "ai-agent",
+ "ai-core",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "ai-parser"
 version = "0.2.0"
 dependencies = [
