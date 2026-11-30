@@ -233,7 +233,7 @@
     2. 压测多 Agent 并发挂起/恢复与数据库状态一致性，记录峰值内存与延迟基线。
   - **验收 Commit**：`git commit -m "test(agent): add FSM invariant property tests and end-to-end HITL stress tests"`
 
-- [ ] **Day 90（满季度里程碑）：完善 `v0.3.0` 架构文档，全量验收并发布 Git Tag `v0.3.0`**
+- [x] **Day 90（满季度里程碑）：完善 `v0.3.0` 架构文档，全量验收并发布 Git Tag `v0.3.0`**
   - **45 min 实战**：
     1. 更新根目录 `README.md` 补充 `rag-eval` 评测基线、Tool Calling、Rust MCP Server 与 Agent HITL 状态机架构图。
     2. 全量执行 `cargo fmt --all`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace` 与前端 `npm run build`。

@@ -1,8 +1,8 @@
-# Project Rust — AI Native Full-Stack SaaS & High-Performance RAG Engine
+# Project Rust — AI Native Full-Stack SaaS, Hybrid RAG Engine & Agent Platform
 
 <div align="center">
 
-![Version](https://img.shields.io/badge/Version-v0.2.0-brightgreen)
+![Version](https://img.shields.io/badge/Version-v0.3.0-brightgreen)
 ![Rust](https://img.shields.io/badge/Rust-Edition%202024-orange?logo=rust)
 ![Axum](https://img.shields.io/badge/Axum-0.8-blue?logo=rust)
 ![Next.js](https://img.shields.io/badge/Next.js-16%20(App%20Router)-black?logo=next.js)
@@ -10,7 +10,7 @@
 ![PostgreSQL](https://img.shields.io/badge/PostgreSQL-17%20(pgvector%20%2B%20GIN)-336791?logo=postgresql)
 ![License](https://img.shields.io/badge/License-MIT-green)
 
-**基于 Rust (`Axum` + `Tokio` + `SQLx` + `Tree-sitter` + `Rayon`) 与 Next.js 16 (`App Router` + `shadcn/ui`) 打造的高并发、低内存 AI 原生全栈 SaaS 底座与工业级混合检索 RAG 引擎。**
+**基于 Rust (`Axum` + `Tokio` + `SQLx` + `Tree-sitter` + `Rayon`) 与 Next.js 16 (`App Router` + `shadcn/ui`) 打造的高并发、低内存 AI 原生全栈 SaaS 底座、工业级混合检索 RAG 引擎与确定性 Agent + MCP 平台。**
 
 [中文文档](#中文文档) | [English Documentation](#english-documentation)
 
@@ -21,12 +21,13 @@
 <a name="中文文档"></a>
 ## 中文文档
 
-### 1. 系统与 RAG 引擎架构总览
+### 1. 系统、RAG 与 Agent 架构总览
 
 ```mermaid
 flowchart TD
     subgraph Client ["前端工作台 (Next.js 16 / React 19 / shadcn/ui)"]
         ChatUI["流式对话 & 知识库 RAG 开关"]
+        AgentUI["Agent 模式: Plan 进度条 / Tool Trace / HITL 审批面板"]
         Citations["可点击 [^1][^2] 引用角标 & 溯源抽屉"]
         DocStudio["文档 / 代码 AST 解析 & 分块调参台"]
         GenUI["Generative UI 强类型结构化卡片"]
@@ -41,21 +42,31 @@ flowchart TD
 
     subgraph Core ["RAG 核心与网关层 (ai-server + ai-core)"]
         Gateway["Axum 0.8 路由 / CORS / 超时与限流"]
+        Rewriter["QueryRewriter (查询改写与检索意图路由)"]
         EmbedPipe["BatchEmbeddingPipeline (Semaphore + 退避重试)"]
         Hybrid["HybridSearchService (tokio::join! 双路并发召回)"]
-        RRF["纯 Rust RRF 融合重排 (k=60)"]
+        Rerank["RRF (k=60) + Reranker (HttpReranker / LocalLexicalReranker)"]
         Context["ContextAssembler (BPE 严格防爆窗 + [Doc N] 注入)"]
         Router["ModelRouter (Fast / Reasoning) + tokio::select! 即时取消"]
+    end
+
+    subgraph AgentMCP ["Agent 引擎、MCP 协议与评测 (ai-agent + ai-mcp + ai-eval)"]
+        FSM["确定性 AgentState FSM + PlanAndExecuteEngine + ParallelStepRunner"]
+        Tools["TypedTool Registry (schemars + jsonschema) & 自纠错循环"]
+        Memory["长期记忆提取与按相似度召回 (Blake3 去重)"]
+        MCPServer["纯 Rust MCP Server (ai-mcp-stdio / 鉴权 POST+GET /mcp)"]
+        EvalCLI["rag-eval 离线黄金集多策略评测 CLI"]
     end
 
     subgraph Storage ["持久化与检索底座 (ai-db / PostgreSQL 17)"]
         PgVec[("pgvector HNSW<br/>vector(1536) 余弦检索")]
         PgFTS[("tsvector + GIN<br/>BM25 / ts_rank_cd 全文检索")]
         PgRel[("conversations / messages<br/>Blake3 原子同步 & GC")]
+        PgAgent[("agent_runs / agent_steps / agent_approvals<br/>HITL 检查点 & user_memories")]
     end
 
     subgraph Upstream ["大模型与向量服务商"]
-        LLM["OpenAI / DeepSeek 兼容 Chat SSE"]
+        LLM["OpenAI / DeepSeek 兼容 Chat + Tool Calling SSE"]
         Emb["OpenAI / Ollama Embedding API"]
     end
 
@@ -66,21 +77,55 @@ flowchart TD
     EmbedPipe -->|UNNEST 原子批量 Upsert| PgVec
 
     ChatUI -->|POST /api/conversations/:id/chat/stream| Gateway
-    Gateway --> Hybrid
+    Gateway --> Rewriter --> Hybrid
     Hybrid -->|Dense 向量路| PgVec
     Hybrid -->|BM25 全文路| PgFTS
-    PgVec --> RRF
-    PgFTS --> RRF
-    RRF --> Context --> Router --> LLM
-    Router -.->|1. event: citations 首包| Citations
-    Router -.->|2. event: delta 毫秒流式| ChatUI
-    Router -.->|3. event: done + referenced_citations| Citations
+    PgVec --> Rerank
+    PgFTS --> Rerank
+    Rerank --> Context --> Router --> LLM
+    Router -.->|1. citations 首包| Citations
+    Router -.->|2. delta 毫秒流式| ChatUI
+    Router -.->|3. done + referenced_citations| Citations
     Gateway -->|POST /api/analyze| GenUI
+
+    AgentUI -->|"/api/agent/runs/stream + approve/reject"| Gateway
+    Gateway --> FSM --> Tools
+    FSM <-->|事务型检查点与长期记忆| PgAgent
+    Tools <-->|StdioMcpClient / 知识库检索| MCPServer
+    MCPServer <--> Hybrid
+    Gateway -.->|"plan / step_started / approval_required"| AgentUI
+    EvalCLI -->|离线基准测试| Hybrid
+```
+
+#### Agent Human-in-the-Loop (HITL) 确定性状态机
+
+```mermaid
+stateDiagram-v2
+    [*] --> Idle: "AgentState::idle(goal)"
+    Idle --> Planning: "StartPlanning"
+    Planning --> Completed: "PlanCompletedImmediately"
+    Planning --> Executing: "PlanReady(first_step_id)"
+    Executing --> AwaitingApproval: "RequestApproval(pending)"
+    AwaitingApproval --> Executing: "Approve(matching approval_id)"
+    AwaitingApproval --> Failed: "Reject(matching approval_id)"
+    Executing --> Executing: "StepSucceeded(next_step_id)"
+    Executing --> Completed: "StepSucceeded(None, answer)"
+    Executing --> Reflecting: "StepFailed(reflections < max)"
+    Executing --> Failed: "StepFailed(reflections >= max)"
+    Reflecting --> Executing: "ReflectionRevised(next_step_id)"
+    Reflecting --> Failed: "ReflectionAborted"
+    Planning --> Cancelled: "Cancel"
+    Executing --> Cancelled: "Cancel"
+    AwaitingApproval --> Cancelled: "Cancel"
+    Reflecting --> Cancelled: "Cancel"
+    Completed --> [*]
+    Failed --> [*]
+    Cancelled --> [*]
 ```
 
 ---
 
-### 2. 核心里程碑能力（`v0.1.0` → `v0.2.0`）
+### 2. 核心里程碑能力（`v0.1.0` → `v0.2.0` → `v0.3.0`）
 
 #### Month 1 (`v0.1.0`) — 高并发流式对话与全栈底座
 - **极速双向取消 SSE 流控**：基于 `tokio::select!` 监听客户端断连，用户点击「停止生成」或关闭标签页时毫秒级释放上游 LLM 长连接，并将已生成片段附带 `[Interrupted]` 安全落库。
@@ -106,11 +151,27 @@ flowchart TD
    - 后端在 SSE 首包推送 `event: citations`（携带 `Vec<CitationMeta>`、上下文 Token 预算与检索耗时），随后流式推送带 `[^1]`、`[^2]` 标记的 `event: delta`，尾包 `event: done` 汇总实际被引用的角标索引。会话式 RAG 随助手消息保存引用快照，重新打开会话后仍可查看来源。
    - Next.js 工作台新增「知识库 RAG」模式，将正文内有效 `[^N]` 渲染为可点击数字角标（自动跳过代码块），点击后滑出无障碍侧边抽屉（桌面端右侧抽屉 / 移动端底部 Sheet），展示文件路径、代码行号、RRF/余弦/BM25 得分与带行号的原始片段。
 
+#### Month 3 (`v0.3.0`) — RAG 评测、Tool Calling、纯 Rust MCP Server 与 HITL 确定性 Agent
+1. **RAG 查询路由、重排与黄金评测 CLI (`crates/core` + `crates/eval`)**：
+   - `QueryRewriter` 通过结构化输出识别检索意图（`Factoid` / `CodeLookup` / `Conceptual` / `Chitchat`）并改写稀疏查询；`Reranker` Trait 统一支持外部HTTP重排（`HttpReranker`）与零外部依赖的本地词法重排（`LocalLexicalReranker`）。
+   - `rag-eval` CLI 与 25 条仓库黄金数据集（`crates/eval/datasets/repo_golden_v1.jsonl`）同库落地，支持 `validate` / `schema` / `run` 三类命令输出 `Recall@K`、`Precision@K`、`MRR`、`nDCG@K`、关键词覆盖率及延迟分位。
+2. **强类型 Tool Calling 与自纠错执行循环 (`crates/agent`)**：
+   - `TypedTool<Args>` 自动派生 `schemars` JSON Schema 并运行 `jsonschema` 入参校验，内置只读知识库工具 `search_knowledge_base`、`list_document_chunks` 与 `parse_code_symbols`。
+   - `ToolLoopExecutor` 实现安全的多步 ReAct 循环：校验失败将结构化错误回传模型触发自纠错，并强制实施 `MAX_STEPS`、连续失败上限与单次工具超时守卫。
+3. **纯 Rust Model Context Protocol 服务端与客户端 (`crates/mcp` + `ai-server /mcp`)**：
+   - 零重型 SDK 实现标准 JSON-RPC 2.0 MCP 协议，同时支持 `ai-mcp-stdio`（`stdout` 严格纯净 JSON-RPC 行帧）与 `ai-server` 远程 `/mcp`（`POST` + `GET` SSE 协商，常量时间对比 `MCP_AUTH_TOKEN` 且生产环境默认 Fail-Closed）。
+   - 提供 `StdioMcpClient` 与 `McpToolAdapter` 将 MCP 工具桥接挂载至 `ToolRegistry`，详细配置见 [docs/MCP.md](docs/MCP.md)。
+4. **确定性 Agent 状态机、DAG 并行执行、HITL 检查点与长期记忆 (`crates/agent` + `crates/db` + `crates/server` + `web`)**：
+   - 纯函数确定性状态机 `step(AgentState, AgentEvent) -> Result<AgentTransition, InvalidTransitionError>`，通过 512 组种子随机事件序列属性测试严格守卫终态锁死与审批门禁不变式。
+   - `PlanAndExecuteEngine` 支持 Kahn 拓扑校验的结构化 `ExecutionPlan` DAG、`ReflectionDecision` 失败反思重试与基于 `tokio::task::JoinSet` + `Semaphore` 的独立只读步骤并发调度（`ParallelStepRunner`）。
+   - `ToolRiskLevel::RequiresApproval` 命中敏感工具时原子写入 `agent_runs` / `agent_steps` / `agent_approvals` 检查点，前端展示计划进度条与审批确认卡片，通过 `/approve` 或 `/reject` 精确恢复或终止运行，并在 `approval` 并发冲突下通过 `WHERE status = 'pending'` 保证单次执行不重入。
+   - 基于 `user_memories`（`vector(1536)` + HNSW 索引 + `Blake3` 文本哈希去重）实现显式授权的长期记忆结构化提取与同密钥跨会话向量召回。
+
 ---
 
-### 3. Benchmark 实测表现（`--release`）
+### 3. Benchmark 与评测实测表现（`--release`）
 
-以下数据来自本仓库可复现压测套件（`crates/core/tests/rag_pipeline_benchmark.rs` 与 Month 1 SSE 压测）：
+#### 3.1 Month 2 RAG 核心管道压测（`crates/core/tests/rag_pipeline_benchmark.rs`）
 
 | 压测维度 | 测试规模 / 配置 | 实测指标 |
 | :--- | :--- | :--- |
@@ -123,10 +184,33 @@ flowchart TD
 | **全链路堆内存曲线** | 100 文件索引 + 515 × 1536 维向量 + 32 路并发查询 | 索引后 **22.78 MB** \| 全程峰值 **26.63 MB** |
 | **网关常驻内存（Month 1）** | 生产空载 / 10 路并发 SSE 长连接 | 空载 **~15 MB** \| 10 路并发峰值 **~16.9 MB** |
 
-自行复现全链路压测命令：
+#### 3.2 `v0.3.0` RAG 黄金评测、MCP 与 HITL 并发压测实测
+
+1. **`rag-eval` 离线检索基线**（25 条仓库黄金用例，`crates/` + `README.md` 共 80 文件 / 1,537 Chunks，Top-5，$k=60$）：
+
+| 检索策略 | 用例数 | Recall@5 | Precision@5 | MRR | nDCG@5 | Keyword Cov | p50 (ms) | p99 (ms) |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `vector` | 25 | 0.680 | 0.160 | 0.510 | 0.517 | 0.687 | 1.44 | 1.83 |
+| `keyword` | 25 | 0.900 | 0.216 | 0.785 | 0.794 | 0.827 | 0.11 | 0.22 |
+| `hybrid` | 25 | 0.820 | 0.200 | 0.717 | 0.723 | 0.833 | 1.55 | 2.20 |
+| `hybrid-rerank` | 25 | 0.840 | 0.200 | 0.670 | 0.703 | 0.800 | 1.76 | 2.68 |
+
+2. **纯 Rust MCP 与 128 路并发 HITL 状态机压测（PostgreSQL 17）**：
+
+| 压测维度 | 测试规模 / 配置 | 实测指标 |
+| :--- | :--- | :--- |
+| **MCP 进程内高并发吞吐** | 8 并发 Worker 共 400 次 `tools/call`（`crates/mcp/tests/mcp_benchmark.rs`） | **86,892.3 req/s** \| p50 = **0.009 ms** \| p99 = **0.023 ms** |
+| **MCP Stdio 进程往返与内存** | `ai-mcp-stdio` 子进程 150 次 roundtrip 基准 | **6,373.0 req/s** \| p50 = **0.151 ms** \| p99 = **0.261 ms** \| Idle **8.30 MB** / Active **8.72 MB** |
+| **128 路并发 HITL 挂起与竞争决策** | 128 并发运行（64 approve + 64 reject + 128 并发冲突请求，`pgvector:pg17` 实库事务） | 总耗时 **1,937.32 ms** \| Pause p50 = **284.80 ms** / p99 = **377.69 ms** \| Decision Pair p50 = **737.67 ms** / p99 = **838.98 ms** \| 峰值工作集 **50.93 MiB**（零重复执行） |
+
+自行复现命令：
 ```powershell
 $env:SQLX_OFFLINE="true"
 cargo test -p ai-core --test rag_pipeline_benchmark --release -- --nocapture
+cargo run --release -p ai-eval --bin rag-eval -- run --dataset crates/eval/datasets/repo_golden_v1.jsonl --corpus crates --corpus README.md --top-k 5 --format markdown
+cargo test -p ai-mcp --test mcp_benchmark --release -- --nocapture
+# 需连接 PostgreSQL 17（DATABASE_URL 已配置）
+cargo test -p ai-server --release agent::tests::hitl::hitl_load_baseline -- --ignored --nocapture
 ```
 
 ---
@@ -136,13 +220,16 @@ cargo test -p ai-core --test rag_pipeline_benchmark --release -- --nocapture
 ```text
 Project-Rust/
 ├── crates/
+│   ├── agent/    # TypedTool / ToolRegistry / ToolLoopExecutor / AgentState FSM / DAG Planner / JoinSet 并行步进 / 长期记忆提取
+│   ├── core/     # ModelRouter / QueryRewriter / EmbeddingProvider / BatchEmbeddingPipeline / HybridSearchService / RRF / Reranker / ContextAssembler
+│   ├── db/       # SQLx 连接池 / pgvector HNSW / tsvector GIN / ChunkRepository (Blake3 GC) / AgentRunRepository / UserMemoryRepository
+│   ├── eval/     # rag-eval 离线黄金集评测 CLI、IR 指标计算（Recall@K / MRR / nDCG@K）与基准测试
+│   ├── mcp/      # 纯 Rust JSON-RPC 2.0 MCP Server (ai-mcp-stdio) 与 StdioMcpClient 适配器
 │   ├── parser/   # Markdown (pulldown-cmark SIMD) + Tree-sitter AST + BPE TokenCounter + Blake3 Diff + Rayon 分块
-│   ├── core/     # ModelRouter / EmbeddingProvider / BatchEmbeddingPipeline / HybridSearchService / RRF / ContextAssembler
-│   ├── db/       # SQLx 连接池 + pgvector HNSW + tsvector GIN + ChunkRepository 批量 Upsert & Blake3 GC
-│   └── server/   # Axum 0.8 HTTP/SSE 网关（对话流、RAG Citations SSE、混合检索、文档解析与增量入库）
-├── migrations/   # PostgreSQL 17 迁移脚本（会话/消息表、pgvector HNSW、tsvector GIN）
-├── web/          # Next.js 16 + React 19 + Tailwind CSS v4 + shadcn/ui 前端工作台与 AST/分块调试台
-└── docs/         # 部署文档（docs/DEPLOYMENT.md）
+│   └── server/   # Axum 0.8 HTTP/SSE 网关（对话流、RAG Citations、Agent 工具与 HITL 审批、长期记忆、/mcp、文档解析与入库）
+├── migrations/   # PostgreSQL 17 迁移脚本（会话/消息、pgvector HNSW、tsvector GIN、embedding_identity、agent_runs/approvals、user_memories）
+├── web/          # Next.js 16 + React 19 + Tailwind CSS v4 + shadcn/ui 前端工作台（RAG 溯源抽屉 + Agent Plan/HITL 审批 + AST 调试台）
+└── docs/         # 部署文档（docs/DEPLOYMENT.md）与 MCP 接入指南（docs/MCP.md）
 ```
 
 ---
@@ -177,7 +264,7 @@ npm run dev
 cp .env.production.example .env
 docker compose up -d --build
 ```
-访问 `http://localhost:8080` 即可体验完整流式对话与知识库 RAG 溯源！
+访问 `http://localhost:8080` 即可体验完整流式对话、知识库 RAG 溯源与 Agent Plan/HITL 工作流！
 
 ---
 
@@ -195,9 +282,11 @@ docker compose up -d --build
 | **POST** | `/api/conversations/{id}/chat/stream` | **核心 SSE 流式对话（支持 `use_rag: true` 首包推送 `citations` + 即时取消 + 落库）** |
 | **POST** | `/api/chat/rag/stream` | 无状态 RAG SSE 流式问答（`citations` → `delta` → `done`） |
 | **POST** | `/api/agent/chat/stream` | 流式工具调用，支持按请求启用长期记忆 |
+| **POST** | `/api/agent/runs` | 同步启动 Plan-and-Execute（遇到需审批工具时返回挂起检查点） |
 | **POST** | `/api/agent/runs/stream` | 流式发送执行计划、步骤状态和人工审批请求 |
 | **GET** | `/api/agent/runs/{id}` | 查询运行状态、已执行步骤和待审批请求 |
 | **POST** | `/api/agent/runs/{id}/approve`、`/api/agent/runs/{id}/reject` | 对指定 `approval_id` 批准恢复或拒绝本次运行 |
+| **POST / GET** | `/mcp` | 远程 Streamable HTTP / SSE MCP 协议端点（支持 `MCP_AUTH_TOKEN` Bearer 鉴权） |
 | **POST** | `/api/analyze` | 强类型 JSON Schema 结构化深度分析 |
 | **POST** | `/api/documents/parse` | 单文档 Markdown / Rust / TS / TSX / Python AST 解析与 Blake3 指纹 |
 | **POST** | `/api/documents/parse-batch` | Rayon 并行批量文档解析 |
@@ -217,7 +306,7 @@ docker compose up -d --build
 <a name="english-documentation"></a>
 ## English Documentation
 
-**Project Rust (`v0.2.0`)** is a production-grade, ultra-low-memory **AI Native Full-Stack SaaS & High-Performance Hybrid RAG Engine** built with **Rust (`Axum 0.8` + `Tokio` + `SQLx` + `Tree-sitter` + `Rayon`)**, **PostgreSQL 17 (`pgvector` HNSW + `tsvector` GIN)**, and **Next.js 16 (`App Router` + `Tailwind CSS v4` + `shadcn/ui`)**.
+**Project Rust (`v0.3.0`)** is a production-grade, ultra-low-memory **AI Native Full-Stack SaaS, High-Performance Hybrid RAG Engine & Deterministic Agent/MCP Platform** built with **Rust (`Axum 0.8` + `Tokio` + `SQLx` + `Tree-sitter` + `Rayon`)**, **PostgreSQL 17 (`pgvector` HNSW + `tsvector` GIN)**, and **Next.js 16 (`App Router` + `Tailwind CSS v4` + `shadcn/ui`)**.
 
 ### Key Capabilities
 
@@ -229,26 +318,27 @@ docker compose up -d --build
   - Object-safe `EmbeddingProvider` abstraction supporting OpenAI, local Ollama, and deterministic offline mocks.
   - `BatchEmbeddingPipeline` enforces strict upstream concurrency with `tokio::sync::Semaphore`, permit-free exponential backoff + jitter, and `Retry-After` handling.
   - Atomic PostgreSQL `UNNEST` bulk upserts (`ON CONFLICT (document_id, content_hash) DO UPDATE`) paired with **Blake3 incremental diffing & stale-chunk GC** (`ChunkRepository::sync_document_chunks` / `clean_stale_chunks`)—skipping unchanged chunks and purging obsolete vectors in a single transaction.
-- **Concurrent Dual-Channel Hybrid Search, Pure-Rust RRF & Budget-Aware Context Assembly**:
+- **Query Routing, Concurrent Dual-Channel Hybrid Search, Reranking & RAG Evaluation (`ai-core` + `ai-eval`)**:
+  - `QueryRewriter` classifies retrieval intent (`Factoid`, `CodeLookup`, `Conceptual`, `Chitchat`) and rewrites sparse queries before recall.
   - `HybridSearchService` executes dense `pgvector` HNSW search (scoped to the active embedding identity) and PostgreSQL `tsvector`/GIN BM25-style keyword search concurrently via `tokio::join!` with single-channel graceful degradation.
-  - Pure-Rust Reciprocal Rank Fusion (`rrf_merge`, default `k = 60`) merges heterogeneous ranks without fragile score normalization, verified by 200-trial randomized property tests.
-  - RAG fits recent history and retrieved sources within the configured BPE budget, rejects oversized queries, and adds traceable `[Doc N: Title (Lstart-Lend)]` labels.
-- **Grounded SSE Citations Protocol & Interactive Source Drawer (`ai-server` + `web`)**:
-  - Emits `event: citations` (structured `CitationMeta[]` + token budget & latency telemetry) before `event: delta` tokens stream, and confirms referenced `[^N]` markers in `event: done`.
-  - Instant upstream LLM cancellation via `tokio::select!` on client disconnect/abort, saving token spend while persisting partial output safely with `[Interrupted]`.
-  - Next.js 16 workbench renders clickable inline `[^1]`/`[^2]` citation pills and opens an accessible slide-over source preview drawer (responsive bottom sheet on mobile) displaying file paths, code line numbers, RRF/vector/BM25 scores, and raw snippets.
+  - Pure-Rust Reciprocal Rank Fusion (`rrf_merge`, default `k = 60`) plus pluggable `Reranker` (`HttpReranker` and `LocalLexicalReranker`) and budget-aware `ContextAssembler` generating traceable `[Doc N: Title (Lstart-Lend)]` labels.
+  - Offline `rag-eval` CLI (`crates/eval`) evaluates retrieval strategies against golden datasets (`crates/eval/datasets/repo_golden_v1.jsonl`) reporting Recall@K, Precision@K, MRR, nDCG@K, and latency percentiles.
+- **Pure-Rust MCP Server & Client (`crates/mcp` + `/mcp`)**:
+  - Zero-SDK JSON-RPC 2.0 MCP implementation supporting `ai-mcp-stdio` (`stdout` strictly reserved for protocol frames) and authenticated HTTP/SSE `/mcp` endpoints with constant-time `MCP_AUTH_TOKEN` verification and fail-closed production defaults. See [docs/MCP.md](docs/MCP.md).
+- **Deterministic HITL Agent FSM, Parallel DAG Execution & Long-Term Memory (`crates/agent` + `crates/db` + `web`)**:
+  - Pure deterministic `AgentState` FSM (`step(state, event)`) verified across 512 randomized seeds to uphold terminal-state immutability and approval invariants.
+  - DAG `PlanAndExecuteEngine` with Kahn topological validation, `ReflectionDecision` recovery, `ParallelStepRunner` (`JoinSet` + `Semaphore` waves for independent read-only steps), and PostgreSQL-backed HITL checkpoints (`agent_runs`, `agent_steps`, `agent_approvals`) surfaced in the Next.js Agent Plan & Approval UI.
+  - Explicit opt-in long-term memory extraction & pgvector recall (`user_memories`) deduplicated by Blake3 content hashes.
 
-### Release Benchmark Summary (`v0.2.0`, `--release`)
+### Release Benchmark Summary (`v0.3.0`, `--release`)
 
-Measured via `cargo test -p ai-core --test rag_pipeline_benchmark --release -- --nocapture` on a 100-file mixed repository corpus (50 Rust, 35 Markdown, 10 TypeScript, 5 Python; 4,740 lines → 515 chunks / 64,625 BPE tokens):
-
-| Pipeline Stage | Result |
+| Benchmark / Evaluation Suite | Measured Result |
 | :--- | :--- |
-| **Parallel AST + Markdown Chunking (100 files)** | **73.55 ms** (**7,002 chunks/s**) |
-| **Pure-Rust RRF Fusion (50 + 50 → Top-10, 1,000 runs)** | **p50 = 150.7 µs** \| p95 = 175.7 µs \| p99 = 234.8 µs |
-| **32x Concurrent Dual-Channel Recall + RRF** | Vector p50 = **0.82 ms** \| Keyword p50 = **0.16 ms** \| Hybrid+RRF p50 = **1.23 ms** |
-| **BPE Token-Budget Context Assembly** | **p50 = 1.66 ms** \| p99 = 2.22 ms |
-| **32x Concurrent End-to-End RAG SSE TTFT** | **p50 = 17.45 ms** \| p99 = 29.03 ms \| **1,080.4 QPS** |
-| **Heap Memory Profile (100-file index + 32x queries)** | Indexed **22.78 MB** \| Peak **26.63 MB** |
+| **Parallel AST + Markdown Chunking (100 files, 515 chunks)** | **73.55 ms** (**7,002 chunks/s**) |
+| **Pure-Rust RRF Fusion (50 + 50 → Top-10, 1,000 runs)** | **p50 = 150.7 µs** \| p99 = 234.8 µs |
+| **32x Concurrent Dual-Channel Recall + RRF / RAG SSE TTFT** | Hybrid+RRF **p50 = 1.23 ms** \| E2E TTFT **p50 = 17.45 ms** (**1,080.4 QPS**) |
+| **`rag-eval` 25-Case Golden Baseline (80 files / 1,537 chunks, Top-5)** | `hybrid` Recall@5 = **0.820**, MRR = **0.717** \| `hybrid-rerank` Recall@5 = **0.840**, p50 = **1.76 ms** \| `keyword` Recall@5 = **0.900** |
+| **Pure-Rust MCP (`ai-mcp-stdio` / 8-worker in-process)** | Stdio **6,373.0 req/s**, p50 = **0.151 ms**, RSS **8.30–8.72 MB** \| In-process **86,892.3 req/s** |
+| **128x Concurrent HITL Pause / Decision Stress (`pgvector:pg17`)** | **1,937.32 ms** total (64 approved, 64 rejected, 128 conflicts) \| Pause p50 = **284.80 ms** \| Peak WS **50.93 MiB** |
 
-For production deployment instructions, see [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md).
+For production deployment instructions, see [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) and [docs/MCP.md](docs/MCP.md).
