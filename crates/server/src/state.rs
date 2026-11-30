@@ -174,6 +174,9 @@ pub struct AppConfig {
     pub llm_reasoning_api_base: Option<String>,
     pub llm_reasoning_api_key: Option<String>,
     pub mcp_auth_token: Option<String>,
+    pub jwt_secret: Option<String>,
+    pub jwt_ttl_secs: u64,
+    pub auth_required: bool,
     pub embedding: EmbeddingConfig,
     pub reranker: RerankerConfig,
     pub database_url: String,
@@ -200,12 +203,21 @@ impl fmt::Debug for AppConfig {
                 "mcp_auth_token",
                 &self.mcp_auth_token.as_ref().map(|_| "[REDACTED]"),
             )
+            .field(
+                "jwt_secret",
+                &self.jwt_secret.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("jwt_ttl_secs", &self.jwt_ttl_secs)
+            .field("auth_required", &self.auth_required)
             .field("embedding", &self.embedding)
             .field("reranker", &self.reranker)
             .field("database_url", &"[REDACTED]")
             .finish()
     }
 }
+
+const DEFAULT_JWT_TTL_SECS: u64 = 86_400;
+const DEV_FALLBACK_JWT_SECRET: &str = "dev-only-jwt-secret-change-in-production-32bytes";
 
 impl AppConfig {
     pub fn from_env() -> Self {
@@ -242,6 +254,15 @@ impl AppConfig {
         let llm_reasoning_api_base = env_non_empty("LLM_REASONING_API_BASE");
         let llm_reasoning_api_key = env_non_empty("LLM_REASONING_API_KEY");
         let mcp_auth_token = env_non_empty("MCP_AUTH_TOKEN");
+        let jwt_secret = env_non_empty("JWT_SECRET");
+        let jwt_ttl_secs = env_non_empty("JWT_TTL_SECS")
+            .and_then(|raw| raw.parse::<u64>().ok())
+            .filter(|&secs| secs > 0)
+            .unwrap_or(DEFAULT_JWT_TTL_SECS);
+        let is_prod = app_env.eq_ignore_ascii_case("production");
+        let auth_required = env_non_empty("AUTH_REQUIRED")
+            .map(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+            .unwrap_or(is_prod);
         let embedding = EmbeddingConfig::from_env();
         let reranker = RerankerConfig::from_env();
         let database_url = env_non_empty("DATABASE_URL").expect("DATABASE_URL must be set");
@@ -259,6 +280,9 @@ impl AppConfig {
             llm_reasoning_api_base,
             llm_reasoning_api_key,
             mcp_auth_token,
+            jwt_secret,
+            jwt_ttl_secs,
+            auth_required,
             embedding,
             reranker,
             database_url,
@@ -267,6 +291,19 @@ impl AppConfig {
 
     pub fn is_production(&self) -> bool {
         self.app_env.eq_ignore_ascii_case("production")
+    }
+
+    pub fn effective_jwt_secret(&self) -> AppResult<&str> {
+        match self.jwt_secret.as_deref() {
+            Some(secret) if secret.len() >= 32 => Ok(secret),
+            Some(_) => Err(AppError::ServiceUnavailable(
+                "JWT_SECRET must be at least 32 bytes".to_string(),
+            )),
+            None if self.is_production() => Err(AppError::ServiceUnavailable(
+                "JWT_SECRET is not configured".to_string(),
+            )),
+            None => Ok(DEV_FALLBACK_JWT_SECRET),
+        }
     }
 }
 
@@ -660,6 +697,9 @@ mod tests {
             llm_reasoning_api_base: None,
             llm_reasoning_api_key: Some("sk-reasoning-secret".to_string()),
             mcp_auth_token: Some("mcp-secret-token".to_string()),
+            jwt_secret: Some("super-secret-jwt-key-must-be-32bytes".to_string()),
+            jwt_ttl_secs: 3600,
+            auth_required: true,
             embedding: EmbeddingConfig {
                 api_key: Some("sk-embed-secret".to_string()),
                 ..EmbeddingConfig::default()
@@ -676,6 +716,7 @@ mod tests {
         assert!(!rendered.contains("sk-embed-secret"));
         assert!(!rendered.contains("sk-rerank-secret"));
         assert!(!rendered.contains("mcp-secret-token"));
+        assert!(!rendered.contains("super-secret-jwt-key"));
         assert!(!rendered.contains("dbpass"));
         assert!(rendered.contains("[REDACTED]"));
     }
@@ -718,6 +759,9 @@ mod tests {
                 llm_reasoning_api_base: Some(format!("http://{addr}")),
                 llm_reasoning_api_key: None,
                 mcp_auth_token: None,
+                jwt_secret: None,
+                jwt_ttl_secs: 3600,
+                auth_required: false,
                 embedding: EmbeddingConfig::default(),
                 reranker: RerankerConfig::default(),
                 database_url: String::new(),
@@ -782,6 +826,9 @@ mod tests {
                 llm_reasoning_api_base: Some(format!("http://{addr}")),
                 llm_reasoning_api_key: None,
                 mcp_auth_token: None,
+                jwt_secret: None,
+                jwt_ttl_secs: 3600,
+                auth_required: false,
                 embedding: EmbeddingConfig::default(),
                 reranker: RerankerConfig::default(),
                 database_url: String::new(),

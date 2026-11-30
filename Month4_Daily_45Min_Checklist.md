@@ -20,7 +20,7 @@
     3. 编写 `#[sqlx::test]` 验证注册去重冲突、跨租户吊销隔离与账本记录。
   - **验收 Commit**：`git commit -m "feat(db): add multi-tenant auth, api_keys, and token_ledger schema and repository"`
 
-- [ ] **Day 92：Argon2 密码安全散列、JWT 签发与 API Key 管理端点 (`crates/server`)**
+- [x] **Day 92：Argon2 密码安全散列、JWT 签发与 API Key 管理端点 (`crates/server`)**
   - **10 min 速览**：掌握 `spawn_blocking` 隔离 CPU 密集型 Argon2id 哈希以避免阻塞 Tokio 工作线程，以及 `sk_live_` 前缀 + Blake3 原文单向存储模式。
   - **30 min 实战**：
     1. 在 `AppConfig` 增加 `JWT_SECRET`、`JWT_TTL_SECS`、`AUTH_REQUIRED`（生产默认 `true` Fail-Closed；非生产默认 `false`）及 `Debug` 脱敏。
@@ -28,7 +28,7 @@
     3. 编写单元测试与 PG 17 集成测试覆盖注册登录、重复邮箱 `409`、错误密码 `401` 与跨租户吊销拒绝。
   - **验收 Commit**：`git commit -m "feat(auth): implement Argon2 password hashing, JWT login, and API key management"`
 
-- [ ] **Day 93：Axum `TenantContext` Extractor 与 Tower 统一鉴权中间件**
+- [x] **Day 93：Axum `TenantContext` Extractor 与 Tower 统一鉴权中间件**
   - **10 min 速览**：理解 `FromRequestParts` 请求扩展复用模式，确保单次请求内 `Bearer JWT` / `X-API-Key` 仅解析与查库一次。
   - **30 min 实战**：
     1. 在 `crates/server/src/auth.rs` 实现 `TenantContext`、`AuthenticatedTenant` Extractor 与 `tenant_auth_middleware`。

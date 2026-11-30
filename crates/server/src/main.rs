@@ -1,5 +1,6 @@
 mod agent;
 mod agent_memory;
+mod auth;
 mod conversations;
 mod documents;
 mod error;
@@ -17,7 +18,8 @@ use ai_core::{ModelTier, SystemInfo, llm::ChatMessage, report::TechReport};
 use axum::{
     Json, Router,
     extract::{DefaultBodyLimit, State},
-    http::{HeaderValue, Method, StatusCode, header},
+    http::{HeaderName, HeaderValue, Method, StatusCode, header},
+    middleware,
     routing::{delete, get, post},
 };
 use serde::{Deserialize, Serialize};
@@ -186,9 +188,30 @@ pub fn build_app(state: AppState) -> Router {
     let cors = CorsLayer::new()
         .allow_origin(allowed_origins)
         .allow_methods([Method::GET, Method::POST, Method::DELETE, Method::OPTIONS])
-        .allow_headers([header::CONTENT_TYPE, header::AUTHORIZATION]);
+        .allow_headers([
+            header::CONTENT_TYPE,
+            header::AUTHORIZATION,
+            HeaderName::from_static("x-api-key"),
+        ]);
 
-    let llm_routes = Router::new()
+    let public_routes = Router::new()
+        .route("/api/health", get(health_check))
+        .route("/api/models", get(list_models))
+        .route("/api/auth/register", post(auth::register))
+        .route("/api/auth/login", post(auth::login))
+        .layer(TimeoutLayer::with_status_code(
+            StatusCode::REQUEST_TIMEOUT,
+            Duration::from_secs(30),
+        ));
+
+    let mcp_routes = Router::new()
+        .route("/mcp", post(mcp::mcp_post).get(mcp::mcp_sse))
+        .layer(TimeoutLayer::with_status_code(
+            StatusCode::REQUEST_TIMEOUT,
+            Duration::from_secs(120),
+        ));
+
+    let tenant_llm_routes = Router::new()
         .route("/api/analyze", post(analyze))
         .route("/api/chat", post(chat))
         .route("/api/chat/rag/stream", post(rag::rag_chat_stream))
@@ -202,7 +225,6 @@ pub fn build_app(state: AppState) -> Router {
             "/api/agent/runs/{id}/approve",
             post(agent::approve_agent_run),
         )
-        .route("/mcp", post(mcp::mcp_post).get(mcp::mcp_sse))
         .route(
             "/api/documents/ingest",
             post(documents::ingest_document).layer(DefaultBodyLimit::max(4 * 1024 * 1024)),
@@ -217,9 +239,13 @@ pub fn build_app(state: AppState) -> Router {
             Duration::from_secs(120),
         ));
 
-    let standard_routes = Router::new()
-        .route("/api/health", get(health_check))
-        .route("/api/models", get(list_models))
+    let tenant_standard_routes = Router::new()
+        .route("/api/auth/me", get(auth::me))
+        .route(
+            "/api/auth/api-keys",
+            get(auth::list_api_keys).post(auth::create_api_key),
+        )
+        .route("/api/auth/api-keys/{id}", delete(auth::revoke_api_key))
         .route("/api/echo", post(echo))
         .route(
             "/api/conversations",
@@ -255,9 +281,18 @@ pub fn build_app(state: AppState) -> Router {
             Duration::from_secs(30),
         ));
 
+    let protected_routes = Router::new()
+        .merge(tenant_llm_routes)
+        .merge(tenant_standard_routes)
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            auth::tenant_auth_middleware,
+        ));
+
     Router::new()
-        .merge(llm_routes)
-        .merge(standard_routes)
+        .merge(public_routes)
+        .merge(mcp_routes)
+        .merge(protected_routes)
         .layer(TraceLayer::new_for_http())
         .layer(cors)
         .with_state(state)
@@ -292,6 +327,9 @@ mod tests {
             llm_reasoning_api_base: None,
             llm_reasoning_api_key: None,
             mcp_auth_token: None,
+            jwt_secret: None,
+            jwt_ttl_secs: 3600,
+            auth_required: false,
             embedding: crate::state::EmbeddingConfig::default(),
             reranker: crate::state::RerankerConfig::default(),
             database_url: "postgres://test:test@localhost:5432/test".to_string(),

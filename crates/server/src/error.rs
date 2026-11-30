@@ -1,8 +1,8 @@
 use ai_core::{EmbeddingError, HybridSearchError};
-use ai_db::{AgentRunRepoError, ChunkRepoError};
+use ai_db::{AgentRunRepoError, ChunkRepoError, TenantRepoError};
 use axum::{
     Json,
-    http::StatusCode,
+    http::{HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
 };
 use serde::Serialize;
@@ -17,6 +17,18 @@ pub enum AppError {
 
     #[error("{0}")]
     Unauthorized(String),
+
+    #[error("{0}")]
+    Forbidden(String),
+
+    #[error("{0}")]
+    PaymentRequired(String),
+
+    #[error("{message}")]
+    TooManyRequests {
+        message: String,
+        retry_after_secs: u64,
+    },
 
     #[error("{0}")]
     Conflict(String),
@@ -95,6 +107,18 @@ impl From<AgentRunRepoError> for AppError {
     }
 }
 
+impl From<TenantRepoError> for AppError {
+    fn from(err: TenantRepoError) -> Self {
+        match err {
+            TenantRepoError::InvalidInput(msg) => Self::BadRequest(msg),
+            TenantRepoError::Conflict(msg) => Self::Conflict(msg),
+            TenantRepoError::NotFound(msg) => Self::NotFound(msg),
+            TenantRepoError::InsufficientBalance(msg) => Self::PaymentRequired(msg),
+            TenantRepoError::Database(db_err) => Self::Database(db_err),
+        }
+    }
+}
+
 impl From<HybridSearchError> for AppError {
     fn from(err: HybridSearchError) -> Self {
         match err {
@@ -166,6 +190,17 @@ impl IntoResponse for AppError {
             AppError::NotFound(msg) => (StatusCode::NOT_FOUND, "NOT_FOUND", msg.clone()),
             AppError::BadRequest(msg) => (StatusCode::BAD_REQUEST, "BAD_REQUEST", msg.clone()),
             AppError::Unauthorized(msg) => (StatusCode::UNAUTHORIZED, "UNAUTHORIZED", msg.clone()),
+            AppError::Forbidden(msg) => (StatusCode::FORBIDDEN, "FORBIDDEN", msg.clone()),
+            AppError::PaymentRequired(msg) => (
+                StatusCode::PAYMENT_REQUIRED,
+                "PAYMENT_REQUIRED",
+                msg.clone(),
+            ),
+            AppError::TooManyRequests { message, .. } => (
+                StatusCode::TOO_MANY_REQUESTS,
+                "TOO_MANY_REQUESTS",
+                message.clone(),
+            ),
             AppError::Conflict(msg) => (StatusCode::CONFLICT, "CONFLICT", msg.clone()),
             AppError::ServiceUnavailable(msg) => (
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -186,7 +221,15 @@ impl IntoResponse for AppError {
             error: ErrorDetail { code, message },
         });
 
-        (status, body).into_response()
+        let mut response = (status, body).into_response();
+        if let AppError::TooManyRequests {
+            retry_after_secs, ..
+        } = &self
+            && let Ok(val) = HeaderValue::from_str(&retry_after_secs.to_string())
+        {
+            response.headers_mut().insert(header::RETRY_AFTER, val);
+        }
+        response
     }
 }
 

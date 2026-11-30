@@ -23,6 +23,10 @@ sqlx.workspace = true
 uuid.workspace = true
 tokio-stream.workspace = true
 rayon.workspace = true
+argon2.workspace = true
+blake3.workspace = true
+chrono.workspace = true
+jsonwebtoken.workspace = true
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }
