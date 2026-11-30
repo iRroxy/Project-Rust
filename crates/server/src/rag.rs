@@ -166,6 +166,9 @@ pub struct RagOptions {
     /// When true, classifies retrieval intent and skips knowledge-base search for pure chitchat.
     #[serde(default)]
     pub auto_route: bool,
+    /// When true, executes second-stage reranking on RRF candidates via the configured `Reranker`.
+    #[serde(default)]
+    pub rerank: bool,
 }
 
 impl Default for RagOptions {
@@ -178,6 +181,7 @@ impl Default for RagOptions {
             rrf_k: DEFAULT_RRF_K,
             rewrite_query: false,
             auto_route: false,
+            rerank: false,
         }
     }
 }
@@ -230,6 +234,8 @@ pub struct RagRetrievalMeta {
     pub vector_candidates: usize,
     pub keyword_candidates: usize,
     pub retrieval_time_ms: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rerank_time_ms: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rewritten_query: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -304,6 +310,7 @@ pub async fn retrieve_and_assemble_context<'history, 'text>(
                     vector_candidates: 0,
                     keyword_candidates: 0,
                     retrieval_time_ms: outcome.elapsed_ms,
+                    rerank_time_ms: None,
                     rewritten_query: None,
                     retrieval_skipped: Some(true),
                 },
@@ -336,7 +343,7 @@ pub async fn retrieve_and_assemble_context<'history, 'text>(
 
     let search_result = state
         .hybrid_search
-        .search_rrf(search_req, options.rrf_k, options.top_k)
+        .search_rrf_with_rerank(search_req, options.rrf_k, options.top_k, options.rerank)
         .await?;
 
     let (history, assembled) = assembler
@@ -352,6 +359,7 @@ pub async fn retrieve_and_assemble_context<'history, 'text>(
         dropped_chunks = assembled.dropped_chunks,
         truncated_chunks = assembled.truncated_chunks,
         retrieval_time_ms = search_result.total_time_ms,
+        rerank_time_ms = ?search_result.rerank_time_ms,
         rewritten = rewritten_query.is_some(),
         "Assembled RAG prompt context"
     );
@@ -366,6 +374,7 @@ pub async fn retrieve_and_assemble_context<'history, 'text>(
             vector_candidates: search_result.vector_candidate_count,
             keyword_candidates: search_result.keyword_candidate_count,
             retrieval_time_ms: search_result.total_time_ms,
+            rerank_time_ms: search_result.rerank_time_ms,
             rewritten_query,
             retrieval_skipped: None,
         },
@@ -612,6 +621,7 @@ mod tests {
             llm_reasoning_api_base: None,
             llm_reasoning_api_key: None,
             embedding: EmbeddingConfig::default(),
+            reranker: crate::state::RerankerConfig::default(),
             database_url: "postgres://test:test@localhost:5432/test".to_string(),
         }
     }

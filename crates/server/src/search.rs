@@ -147,6 +147,8 @@ pub struct HybridSearchApiRequest {
     pub rrf_k: usize,
     #[serde(default)]
     pub document_id: Option<String>,
+    #[serde(default)]
+    pub rerank: bool,
 }
 
 /// POST /api/search/hybrid
@@ -213,7 +215,7 @@ pub async fn hybrid_search(
 
     let result = state
         .hybrid_search
-        .search_rrf(req, payload.rrf_k, payload.top_k)
+        .search_rrf_with_rerank(req, payload.rrf_k, payload.top_k, payload.rerank)
         .await?;
 
     Ok(Json(result))
@@ -251,6 +253,7 @@ mod tests {
             llm_reasoning_api_base: None,
             llm_reasoning_api_key: None,
             embedding: EmbeddingConfig::default(),
+            reranker: crate::state::RerankerConfig::default(),
             database_url: "postgres://test:test@localhost:5432/test".to_string(),
         }
     }
@@ -466,7 +469,8 @@ mod tests {
             Arc::new(MockEmbeddingProvider::new(EMBEDDING_DIMENSIONS)),
             Arc::new(StubVector(vec![vec_only, both.clone()])),
             Arc::new(StubKeyword(vec![both])),
-        );
+        )
+        .with_reranker(Arc::new(ai_core::LocalLexicalReranker::new()));
         let app = search_router(AppState::new(test_config(), db).with_hybrid_search(hybrid));
 
         let bad_req = Request::builder()
@@ -486,7 +490,7 @@ mod tests {
             .header(header::CONTENT_TYPE, "application/json")
             .body(Body::from(r#"{"query": "RRF pgvector", "top_k": 2}"#))
             .unwrap();
-        let resp = app.oneshot(ok_req).await.unwrap();
+        let resp = app.clone().oneshot(ok_req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
         let body = resp.into_body().collect().await.unwrap().to_bytes();
         let parsed: HybridSearchResult = serde_json::from_slice(&body).unwrap();
@@ -494,5 +498,24 @@ mod tests {
         assert_eq!(parsed.hits[0].chunk.id, "c-both");
         assert!(parsed.hits[0].vector_score.is_some());
         assert!(parsed.hits[0].keyword_score.is_some());
+        assert!(parsed.rerank_time_ms.is_none());
+
+        let reranked_req = Request::builder()
+            .method(Method::POST)
+            .uri("/api/search/hybrid")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                r#"{"query": "Dense embedding vector index", "top_k": 2, "rerank": true}"#,
+            ))
+            .unwrap();
+        let resp = app.oneshot(reranked_req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let reranked: HybridSearchResult = serde_json::from_slice(&body).unwrap();
+        assert_eq!(reranked.hits.len(), 2);
+        assert_eq!(reranked.hits[0].chunk.id, "c-vec");
+        assert!(reranked.hits[0].rerank_score.is_some());
+        assert!(reranked.rerank_time_ms.is_some());
+        assert!(reranked.rerank_error.is_none());
     }
 }

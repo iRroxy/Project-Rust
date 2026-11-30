@@ -276,6 +276,7 @@ mod tests {
             llm_reasoning_api_base: None,
             llm_reasoning_api_key: None,
             embedding: crate::state::EmbeddingConfig::default(),
+            reranker: crate::state::RerankerConfig::default(),
             database_url: "postgres://test:test@localhost:5432/test".to_string(),
         }
     }

@@ -50,6 +50,8 @@ pub struct CitationMeta {
     pub vector_score: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub keyword_score: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rerank_score: Option<f64>,
     /// True if this chunk was clipped at a UTF-8 safe BPE boundary to fit the remaining budget.
     pub truncated: bool,
 }
@@ -543,6 +545,7 @@ fn build_citation(
         rrf_score: candidate.rrf_score,
         vector_score: candidate.vector_score,
         keyword_score: candidate.keyword_score,
+        rerank_score: candidate.rerank_score,
         truncated,
     }
 }
@@ -576,6 +579,7 @@ mod tests {
             keyword_rank: Some(1),
             vector_score: Some(0.91),
             keyword_score: Some(0.82),
+            rerank_score: None,
         }
     }
 

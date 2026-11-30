@@ -26,6 +26,9 @@ pub struct FusedChunk {
     /// Original `ts_rank_cd` / BM25 score from the keyword channel, if present.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub keyword_score: Option<f64>,
+    /// Second-stage cross-encoder or lexical rerank score, if reranking ran.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rerank_score: Option<f64>,
 }
 
 /// Compute a single RRF rank contribution `1.0 / (k + rank)` for a 1-based rank.
@@ -78,6 +81,7 @@ pub fn rrf_merge(
                 keyword_rank: None,
                 vector_score: Some(item.score),
                 keyword_score: None,
+                rerank_score: None,
             },
         );
     }
@@ -105,6 +109,7 @@ pub fn rrf_merge(
                     keyword_rank: Some(keyword_rank),
                     vector_score: None,
                     keyword_score: Some(item.score),
+                    rerank_score: None,
                 },
             );
         }

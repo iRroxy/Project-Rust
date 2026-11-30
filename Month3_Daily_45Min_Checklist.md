@@ -28,7 +28,7 @@
     3. 编写单元测试验证重排顺序、分数归一化与超时降级。
   - **验收 Commit**：`git commit -m "feat(core): abstract Reranker trait with HTTP and local fallback implementations"`
 
-- [ ] **Day 63：将 `Reranker` 接入 `HybridSearchService` 与 RAG/混合检索 API**
+- [x] **Day 63：将 `Reranker` 接入 `HybridSearchService` 与 RAG/混合检索 API**
   - **10 min 速览**：设计「双路召回（Top-20）→ RRF 粗排（Top-16）→ Cross-Encoder 精排（Top-K）」两阶段漏斗。
   - **30 min 实战**：
     1. 为 `HybridSearchService` 挂载可选 `Arc<dyn Reranker>`，记录 `rerank_time_ms` 遥测与降级错误字段。

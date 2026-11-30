@@ -3,9 +3,10 @@ use crate::{
     rag::build_pg_hybrid_search,
 };
 use ai_core::{
-    BatchEmbeddingConfig, BatchEmbeddingPipeline, ContextAssembler, EmbeddingProvider,
-    HybridSearchService, LlmClient, MockEmbeddingProvider, ModelProvider, ModelRouter,
-    ModelSelection, ModelTier, OllamaEmbeddingProvider, OpenAiEmbeddingProvider,
+    BatchEmbeddingConfig, BatchEmbeddingPipeline, ContextAssembler, DEFAULT_RERANK_API_BASE,
+    DEFAULT_RERANK_MODEL, EmbeddingProvider, HttpReranker, HybridSearchService, LlmClient,
+    LocalLexicalReranker, MockEmbeddingProvider, ModelProvider, ModelRouter, ModelSelection,
+    ModelTier, OllamaEmbeddingProvider, OpenAiEmbeddingProvider, Reranker,
     embedding::{
         DEFAULT_OLLAMA_BASE, DEFAULT_OLLAMA_EMBEDDING_DIMENSIONS, DEFAULT_OLLAMA_EMBEDDING_MODEL,
         DEFAULT_OPENAI_EMBEDDING_BASE, DEFAULT_OPENAI_EMBEDDING_DIMENSIONS,
@@ -129,6 +130,37 @@ impl EmbeddingConfig {
     }
 }
 
+/// Configuration for the second-stage candidate reranker (`http` or `local`).
+#[derive(Clone, Default)]
+pub struct RerankerConfig {
+    pub provider: Option<String>,
+    pub api_base: Option<String>,
+    pub api_key: Option<String>,
+    pub model: Option<String>,
+}
+
+impl fmt::Debug for RerankerConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RerankerConfig")
+            .field("provider", &self.provider)
+            .field("api_base", &self.api_base)
+            .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED]"))
+            .field("model", &self.model)
+            .finish()
+    }
+}
+
+impl RerankerConfig {
+    pub fn from_env() -> Self {
+        Self {
+            provider: env_non_empty("RERANKER_PROVIDER"),
+            api_base: env_non_empty("RERANKER_API_BASE"),
+            api_key: env_non_empty("RERANKER_API_KEY"),
+            model: env_non_empty("RERANKER_MODEL"),
+        }
+    }
+}
+
 pub struct AppConfig {
     pub app_env: String,
     pub host: IpAddr,
@@ -142,6 +174,7 @@ pub struct AppConfig {
     pub llm_reasoning_api_base: Option<String>,
     pub llm_reasoning_api_key: Option<String>,
     pub embedding: EmbeddingConfig,
+    pub reranker: RerankerConfig,
     pub database_url: String,
 }
 
@@ -163,6 +196,7 @@ impl fmt::Debug for AppConfig {
                 &self.llm_reasoning_api_key.as_ref().map(|_| "[REDACTED]"),
             )
             .field("embedding", &self.embedding)
+            .field("reranker", &self.reranker)
             .field("database_url", &"[REDACTED]")
             .finish()
     }
@@ -203,6 +237,7 @@ impl AppConfig {
         let llm_reasoning_api_base = env_non_empty("LLM_REASONING_API_BASE");
         let llm_reasoning_api_key = env_non_empty("LLM_REASONING_API_KEY");
         let embedding = EmbeddingConfig::from_env();
+        let reranker = RerankerConfig::from_env();
         let database_url = env_non_empty("DATABASE_URL").expect("DATABASE_URL must be set");
 
         Self {
@@ -218,6 +253,7 @@ impl AppConfig {
             llm_reasoning_api_base,
             llm_reasoning_api_key,
             embedding,
+            reranker,
             database_url,
         }
     }
@@ -247,10 +283,47 @@ pub struct AppState {
     pub llm: Arc<dyn ModelProvider>,
     pub embeddings: Arc<dyn EmbeddingProvider>,
     pub embedding_pipeline: BatchEmbeddingPipeline,
+    pub reranker: Arc<dyn Reranker>,
     pub hybrid_search: HybridSearchService,
     pub context_assembler: ContextAssembler,
     pub db: PgPool,
     models: Arc<ModelsInfo>,
+}
+
+fn build_reranker(config: &AppConfig) -> Arc<dyn Reranker> {
+    let cfg = &config.reranker;
+    let selected = cfg.provider.as_deref().map(str::to_ascii_lowercase);
+    let build_http = || -> Arc<dyn Reranker> {
+        let base = cfg
+            .api_base
+            .clone()
+            .unwrap_or_else(|| DEFAULT_RERANK_API_BASE.to_string());
+        let key = cfg.api_key.clone().unwrap_or_default();
+        let model = cfg
+            .model
+            .clone()
+            .unwrap_or_else(|| DEFAULT_RERANK_MODEL.to_string());
+        Arc::new(HttpReranker::new(base, key, model))
+    };
+
+    match selected.as_deref() {
+        Some("http" | "jina" | "cohere" | "openai") => build_http(),
+        Some("local" | "lexical") => Arc::new(LocalLexicalReranker::new()),
+        Some(other) => {
+            tracing::warn!(
+                provider = %other,
+                "Unknown RERANKER_PROVIDER; falling back to LocalLexicalReranker"
+            );
+            Arc::new(LocalLexicalReranker::new())
+        }
+        None => {
+            if cfg.api_key.is_some() || config.is_production() {
+                build_http()
+            } else {
+                Arc::new(LocalLexicalReranker::new())
+            }
+        }
+    }
 }
 
 fn build_embedding_provider(config: &AppConfig) -> Arc<dyn EmbeddingProvider> {
@@ -408,7 +481,9 @@ impl AppState {
         let embeddings = build_embedding_provider(&config);
         let embedding_pipeline =
             build_embedding_pipeline(Arc::clone(&embeddings), &config.embedding);
-        let hybrid_search = build_pg_hybrid_search(db.clone(), Arc::clone(&embeddings));
+        let reranker = build_reranker(&config);
+        let hybrid_search = build_pg_hybrid_search(db.clone(), Arc::clone(&embeddings))
+            .with_reranker(Arc::clone(&reranker));
         let context_assembler = ContextAssembler::with_defaults();
 
         Self {
@@ -416,6 +491,7 @@ impl AppState {
             llm: Arc::new(router),
             embeddings,
             embedding_pipeline,
+            reranker,
             hybrid_search,
             context_assembler,
             db,
@@ -444,13 +520,16 @@ impl AppState {
         let embeddings = build_embedding_provider(&config);
         let embedding_pipeline =
             build_embedding_pipeline(Arc::clone(&embeddings), &config.embedding);
-        let hybrid_search = build_pg_hybrid_search(db.clone(), Arc::clone(&embeddings));
+        let reranker = build_reranker(&config);
+        let hybrid_search = build_pg_hybrid_search(db.clone(), Arc::clone(&embeddings))
+            .with_reranker(Arc::clone(&reranker));
         let context_assembler = ContextAssembler::with_defaults();
         Self {
             config: Arc::new(config),
             llm,
             embeddings,
             embedding_pipeline,
+            reranker,
             hybrid_search,
             context_assembler,
             db,
@@ -462,7 +541,8 @@ impl AppState {
     pub fn with_embedding_provider(mut self, embeddings: Arc<dyn EmbeddingProvider>) -> Self {
         self.embedding_pipeline =
             build_embedding_pipeline(Arc::clone(&embeddings), &self.config.embedding);
-        self.hybrid_search = build_pg_hybrid_search(self.db.clone(), Arc::clone(&embeddings));
+        self.hybrid_search = build_pg_hybrid_search(self.db.clone(), Arc::clone(&embeddings))
+            .with_reranker(Arc::clone(&self.reranker));
         self.embeddings = embeddings;
         self
     }
@@ -539,12 +619,17 @@ mod tests {
                 api_key: Some("sk-embed-secret".to_string()),
                 ..EmbeddingConfig::default()
             },
+            reranker: RerankerConfig {
+                api_key: Some("sk-rerank-secret".to_string()),
+                ..RerankerConfig::default()
+            },
             database_url: "postgres://user:dbpass@localhost:5432/db".to_string(),
         };
         let rendered = format!("{cfg:?}");
         assert!(!rendered.contains("sk-super-secret"));
         assert!(!rendered.contains("sk-reasoning-secret"));
         assert!(!rendered.contains("sk-embed-secret"));
+        assert!(!rendered.contains("sk-rerank-secret"));
         assert!(!rendered.contains("dbpass"));
         assert!(rendered.contains("[REDACTED]"));
     }
@@ -587,6 +672,7 @@ mod tests {
                 llm_reasoning_api_base: Some(format!("http://{addr}")),
                 llm_reasoning_api_key: None,
                 embedding: EmbeddingConfig::default(),
+                reranker: RerankerConfig::default(),
                 database_url: String::new(),
             },
             db,
@@ -649,6 +735,7 @@ mod tests {
                 llm_reasoning_api_base: Some(format!("http://{addr}")),
                 llm_reasoning_api_key: None,
                 embedding: EmbeddingConfig::default(),
+                reranker: RerankerConfig::default(),
                 database_url: String::new(),
             },
             db,

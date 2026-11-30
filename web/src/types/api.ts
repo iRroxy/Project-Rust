@@ -20,6 +20,7 @@ export interface CitationMeta {
   rrf_score: number;
   vector_score?: number;
   keyword_score?: number;
+  rerank_score?: number;
   truncated: boolean;
 }
 
@@ -31,6 +32,7 @@ export interface RagRetrievalMeta {
   vector_candidates: number;
   keyword_candidates: number;
   retrieval_time_ms: number;
+  rerank_time_ms?: number;
   rewritten_query?: string;
   retrieval_skipped?: boolean;
 }
@@ -47,6 +49,7 @@ export interface RagOptions {
   rrf_k?: number;
   rewrite_query?: boolean;
   auto_route?: boolean;
+  rerank?: boolean;
 }
 
 export interface Message {

@@ -1,5 +1,6 @@
 use crate::embedding::{EmbeddingError, EmbeddingProvider};
 use crate::provider::BoxFuture;
+use crate::reranker::Reranker;
 use crate::rrf::{FusedChunk, rrf_merge};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -151,6 +152,10 @@ pub struct HybridSearchResult {
     pub vector_channel_ms: f64,
     pub keyword_channel_ms: f64,
     pub rrf_time_ms: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rerank_time_ms: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rerank_error: Option<String>,
     pub total_time_ms: f64,
 }
 
@@ -164,6 +169,7 @@ pub struct HybridSearchService {
     embeddings: Arc<dyn EmbeddingProvider>,
     vector_retriever: Arc<dyn VectorRetriever>,
     keyword_retriever: Arc<dyn KeywordRetriever>,
+    reranker: Option<Arc<dyn Reranker>>,
     allow_partial_results: bool,
 }
 
@@ -172,6 +178,7 @@ impl std::fmt::Debug for HybridSearchService {
         f.debug_struct("HybridSearchService")
             .field("embedding_provider", &self.embeddings.provider_name())
             .field("embedding_model", &self.embeddings.model_name())
+            .field("reranker", &self.reranker.as_ref().map(|r| r.model_name()))
             .field("allow_partial_results", &self.allow_partial_results)
             .finish()
     }
@@ -192,8 +199,15 @@ impl HybridSearchService {
             embeddings,
             vector_retriever,
             keyword_retriever,
+            reranker: None,
             allow_partial_results: true,
         }
+    }
+
+    /// Attach an optional second-stage [`Reranker`] to refine RRF-merged candidates.
+    pub fn with_reranker(mut self, reranker: Arc<dyn Reranker>) -> Self {
+        self.reranker = Some(reranker);
+        self
     }
 
     /// Control whether a single channel failure degrades gracefully (`true`) or fails fast (`false`).
@@ -345,10 +359,74 @@ impl HybridSearchService {
         rrf_k: usize,
         top_n: usize,
     ) -> Result<HybridSearchResult, HybridSearchError> {
+        self.search_rrf_with_rerank(request, rrf_k, top_n, false)
+            .await
+    }
+
+    /// Execute concurrent dual-channel recall, fuse via RRF, and optionally run second-stage reranking.
+    pub async fn search_rrf_with_rerank(
+        &self,
+        request: HybridSearchRequest,
+        rrf_k: usize,
+        top_n: usize,
+        rerank: bool,
+    ) -> Result<HybridSearchResult, HybridSearchError> {
         let recall = self.recall(request).await?;
         let rrf_started = Instant::now();
-        let hits = rrf_merge(&recall.vector_hits, &recall.keyword_hits, rrf_k, top_n);
+        let reranker = rerank.then_some(self.reranker.as_ref()).flatten();
+        let coarse_limit = if reranker.is_some() {
+            top_n.saturating_mul(2).clamp(top_n, 32)
+        } else {
+            top_n
+        };
+        let mut hits = rrf_merge(
+            &recall.vector_hits,
+            &recall.keyword_hits,
+            rrf_k,
+            coarse_limit,
+        );
         let rrf_time_ms = rrf_started.elapsed().as_secs_f64() * 1000.0;
+
+        let mut rerank_time_ms = None;
+        let mut rerank_error = None;
+        if let Some(reranker) = reranker
+            && hits.len() > 1
+            && top_n > 0
+        {
+            let rerank_started = Instant::now();
+            let docs: Vec<String> = hits.iter().map(|h| h.chunk.content.clone()).collect();
+            match reranker.rerank(&recall.query, &docs, top_n).await {
+                Ok(ranked) => {
+                    rerank_time_ms = Some(rerank_started.elapsed().as_secs_f64() * 1000.0);
+                    if ranked.is_empty() {
+                        hits.truncate(top_n);
+                    } else {
+                        let mut slots: Vec<Option<FusedChunk>> =
+                            hits.into_iter().map(Some).collect();
+                        let mut reordered = Vec::with_capacity(ranked.len().min(top_n));
+                        for item in ranked.into_iter().take(top_n) {
+                            if let Some(mut chunk) =
+                                slots.get_mut(item.index).and_then(Option::take)
+                            {
+                                chunk.rerank_score = Some(item.score);
+                                reordered.push(chunk);
+                            }
+                        }
+                        hits = reordered;
+                    }
+                }
+                Err(err) => {
+                    rerank_time_ms = Some(rerank_started.elapsed().as_secs_f64() * 1000.0);
+                    warn!(error = %err, "Reranker failed; degrading gracefully to RRF ranking");
+                    rerank_error = Some(err.to_string());
+                    hits.truncate(top_n);
+                }
+            }
+        } else {
+            hits.truncate(top_n);
+        }
+
+        let total_time_ms = recall.total_time_ms + rrf_time_ms + rerank_time_ms.unwrap_or_default();
 
         Ok(HybridSearchResult {
             query: recall.query,
@@ -361,7 +439,9 @@ impl HybridSearchService {
             vector_channel_ms: recall.vector_channel_ms,
             keyword_channel_ms: recall.keyword_channel_ms,
             rrf_time_ms,
-            total_time_ms: recall.total_time_ms + rrf_time_ms,
+            rerank_time_ms,
+            rerank_error,
+            total_time_ms,
         })
     }
 }
@@ -584,5 +664,125 @@ mod tests {
         assert_eq!(res.hits[0].chunk.id, "shared-1");
         assert_eq!(res.hits[0].vector_rank, Some(2));
         assert_eq!(res.hits[0].keyword_rank, Some(2));
+    }
+
+    #[tokio::test]
+    async fn search_rrf_with_rerank_reorders_candidates_and_records_score() {
+        use crate::reranker::{RerankHit, Reranker, RerankerError};
+
+        struct ReverseReranker;
+        impl Reranker for ReverseReranker {
+            fn provider_name(&self) -> &str {
+                "stub"
+            }
+            fn model_name(&self) -> &str {
+                "stub-reranker"
+            }
+            fn rerank<'a>(
+                &'a self,
+                _query: &'a str,
+                documents: &'a [String],
+                top_n: usize,
+            ) -> BoxFuture<'a, Result<Vec<RerankHit>, RerankerError>> {
+                Box::pin(async move {
+                    let mut hits: Vec<RerankHit> = (0..documents.len())
+                        .rev()
+                        .enumerate()
+                        .map(|(rank, index)| RerankHit {
+                            index,
+                            score: 0.95 - (rank as f64) * 0.1,
+                        })
+                        .collect();
+                    hits.truncate(top_n);
+                    Ok(hits)
+                })
+            }
+        }
+
+        let service = HybridSearchService::new(
+            Arc::new(MockEmbeddingProvider::new(16)),
+            Arc::new(DelayedVectorRetriever {
+                delay: Duration::from_millis(1),
+                fail: false,
+            }),
+            Arc::new(DelayedKeywordRetriever {
+                delay: Duration::from_millis(1),
+                fail: false,
+            }),
+        )
+        .with_reranker(Arc::new(ReverseReranker));
+
+        let res = service
+            .search_rrf_with_rerank(
+                HybridSearchRequest::new("hybrid rag"),
+                crate::rrf::DEFAULT_RRF_K,
+                2,
+                true,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(res.hits.len(), 2);
+        assert!(res.rerank_time_ms.is_some());
+        assert!(res.rerank_error.is_none());
+        // Coarse pool has 3 chunks (shared-1, k-1, v-1); ReverseReranker promotes the 3rd to #1.
+        assert_ne!(res.hits[0].chunk.id, "shared-1");
+        assert_eq!(res.hits[0].rerank_score, Some(0.95));
+    }
+
+    #[tokio::test]
+    async fn search_rrf_with_rerank_falls_back_to_rrf_order_on_reranker_error() {
+        use crate::reranker::{RerankHit, Reranker, RerankerError};
+
+        struct FailingReranker;
+        impl Reranker for FailingReranker {
+            fn provider_name(&self) -> &str {
+                "stub"
+            }
+            fn model_name(&self) -> &str {
+                "failing-reranker"
+            }
+            fn rerank<'a>(
+                &'a self,
+                _query: &'a str,
+                _documents: &'a [String],
+                _top_n: usize,
+            ) -> BoxFuture<'a, Result<Vec<RerankHit>, RerankerError>> {
+                Box::pin(async { Err(RerankerError::Network("upstream unreachable".to_string())) })
+            }
+        }
+
+        let service = HybridSearchService::new(
+            Arc::new(MockEmbeddingProvider::new(16)),
+            Arc::new(DelayedVectorRetriever {
+                delay: Duration::from_millis(1),
+                fail: false,
+            }),
+            Arc::new(DelayedKeywordRetriever {
+                delay: Duration::from_millis(1),
+                fail: false,
+            }),
+        )
+        .with_reranker(Arc::new(FailingReranker));
+
+        let res = service
+            .search_rrf_with_rerank(
+                HybridSearchRequest::new("hybrid rag"),
+                crate::rrf::DEFAULT_RRF_K,
+                2,
+                true,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(res.hits.len(), 2);
+        assert_eq!(res.hits[0].chunk.id, "shared-1");
+        assert!(res.hits[0].rerank_score.is_none());
+        assert!(res.rerank_time_ms.is_some());
+        assert!(
+            res.rerank_error
+                .as_deref()
+                .is_some_and(|msg| msg.contains("upstream unreachable"))
+        );
     }
 }
