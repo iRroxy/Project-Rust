@@ -34,6 +34,207 @@ pub struct ChatMessage<'a> {
     pub content: &'a str,
 }
 
+/// JSON Schema definition of a callable function exposed to OpenAI-compatible models.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FunctionDefinition {
+    pub name: String,
+    pub description: String,
+    pub parameters: serde_json::Value,
+}
+
+/// Tool definition entry passed in the `tools` array of `/chat/completions`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ToolDefinition {
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub function: FunctionDefinition,
+}
+
+impl ToolDefinition {
+    /// Construct an OpenAI `"function"` tool definition.
+    pub fn function(
+        name: impl Into<String>,
+        description: impl Into<String>,
+        parameters: serde_json::Value,
+    ) -> Self {
+        Self {
+            kind: "function".to_string(),
+            function: FunctionDefinition {
+                name: name.into(),
+                description: description.into(),
+                parameters,
+            },
+        }
+    }
+}
+
+/// Standard OpenAI `tool_choice` string modes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ToolChoiceMode {
+    Auto,
+    None,
+    Required,
+}
+
+/// Named function selector inside [`ToolChoice::Named`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NamedToolChoice {
+    pub name: String,
+}
+
+/// OpenAI `tool_choice` directive controlling whether and which tool the model invokes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum ToolChoice {
+    Mode(ToolChoiceMode),
+    Named {
+        #[serde(rename = "type")]
+        kind: String,
+        function: NamedToolChoice,
+    },
+}
+
+impl ToolChoice {
+    pub fn auto() -> Self {
+        Self::Mode(ToolChoiceMode::Auto)
+    }
+
+    pub fn none() -> Self {
+        Self::Mode(ToolChoiceMode::None)
+    }
+
+    pub fn required() -> Self {
+        Self::Mode(ToolChoiceMode::Required)
+    }
+
+    pub fn function(name: impl Into<String>) -> Self {
+        Self::Named {
+            kind: "function".to_string(),
+            function: NamedToolChoice { name: name.into() },
+        }
+    }
+}
+
+fn default_function_type() -> String {
+    "function".to_string()
+}
+
+/// Function name and raw JSON arguments string emitted inside an assistant `tool_call`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolCallFunction {
+    pub name: String,
+    pub arguments: String,
+}
+
+/// Single tool invocation requested by an assistant turn.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolCall {
+    pub id: String,
+    #[serde(rename = "type", default = "default_function_type")]
+    pub kind: String,
+    pub function: ToolCallFunction,
+}
+
+/// Polymorphic OpenAI-compatible conversation message supporting `system`, `user`,
+/// `assistant` (text and/or `tool_calls`), and `tool` execution result turns.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "role", rename_all = "lowercase")]
+pub enum AgentMessage {
+    System {
+        content: String,
+    },
+    User {
+        content: String,
+    },
+    Assistant {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        content: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        tool_calls: Vec<ToolCall>,
+    },
+    Tool {
+        tool_call_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+        content: String,
+    },
+}
+
+impl AgentMessage {
+    pub fn system(content: impl Into<String>) -> Self {
+        Self::System {
+            content: content.into(),
+        }
+    }
+
+    pub fn user(content: impl Into<String>) -> Self {
+        Self::User {
+            content: content.into(),
+        }
+    }
+
+    pub fn assistant_text(content: impl Into<String>) -> Self {
+        Self::Assistant {
+            content: Some(content.into()),
+            tool_calls: Vec::new(),
+        }
+    }
+
+    pub fn assistant_tool_calls(content: Option<String>, tool_calls: Vec<ToolCall>) -> Self {
+        Self::Assistant {
+            content,
+            tool_calls,
+        }
+    }
+
+    pub fn tool_result(
+        tool_call_id: impl Into<String>,
+        name: Option<String>,
+        content: impl Into<String>,
+    ) -> Self {
+        Self::Tool {
+            tool_call_id: tool_call_id.into(),
+            name,
+            content: content.into(),
+        }
+    }
+}
+
+/// Parsed single-turn response from a tool-aware chat completion request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolChatResponse {
+    pub content: Option<String>,
+    pub tool_calls: Vec<ToolCall>,
+    pub finish_reason: Option<String>,
+}
+
+impl ToolChatResponse {
+    /// Returns `true` if the assistant requested one or more tool invocations.
+    pub fn has_tool_calls(&self) -> bool {
+        !self.tool_calls.is_empty()
+    }
+
+    /// Convert this response into an [`AgentMessage::Assistant`] turn ready to append to history.
+    pub fn into_assistant_message(self) -> AgentMessage {
+        AgentMessage::Assistant {
+            content: self.content,
+            tool_calls: self.tool_calls,
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct ToolChatCompletionRequest<'a> {
+    model: &'a str,
+    messages: &'a [AgentMessage],
+    stream: bool,
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    tools: &'a [ToolDefinition],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tool_choice: Option<&'a ToolChoice>,
+}
+
 #[derive(Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum ResponseFormat {
@@ -57,6 +258,8 @@ struct ChatMessageResponse {
     content: Option<String>,
     #[serde(default)]
     refusal: Option<String>,
+    #[serde(default)]
+    tool_calls: Option<Vec<ToolCall>>,
 }
 
 #[derive(Deserialize)]
@@ -197,6 +400,90 @@ impl LlmClient {
             .context("LLM returned null completion content")?;
 
         Ok(reply)
+    }
+
+    /// Perform a single-turn OpenAI-compatible chat completion with optional function `tools`
+    /// definitions and `tool_choice` control, returning either text content or `tool_calls`.
+    pub async fn chat_with_tools(
+        &self,
+        messages: &[AgentMessage],
+        tools: &[ToolDefinition],
+        tool_choice: Option<&ToolChoice>,
+    ) -> Result<ToolChatResponse> {
+        let model = self.resolve_model(ModelSelection::Default)?;
+        self.chat_with_tools_with_model(messages, tools, tool_choice, &model)
+            .await
+    }
+
+    async fn chat_with_tools_with_model(
+        &self,
+        messages: &[AgentMessage],
+        tools: &[ToolDefinition],
+        tool_choice: Option<&ToolChoice>,
+        model: &str,
+    ) -> Result<ToolChatResponse> {
+        if messages.is_empty() {
+            bail!("messages cannot be empty");
+        }
+        if is_placeholder_key(&self.api_key) {
+            bail!("LLM_API_KEY is required for tool calling");
+        }
+
+        let effective_tool_choice = if tools.is_empty() { None } else { tool_choice };
+        let url = format!("{}/chat/completions", self.api_base);
+        let req_body = ToolChatCompletionRequest {
+            model,
+            messages,
+            stream: false,
+            tools,
+            tool_choice: effective_tool_choice,
+        };
+
+        let resp = self
+            .http
+            .post(&url)
+            .timeout(NON_STREAM_TIMEOUT)
+            .bearer_auth(&self.api_key)
+            .json(&req_body)
+            .send()
+            .await
+            .context("Failed to send tool-calling request to LLM API")?;
+
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let err_text = resp.text().await.unwrap_or_default();
+            bail!(
+                "LLM API returned error {}: {}",
+                status,
+                truncate_error_body(&err_text)
+            );
+        }
+
+        let data: ChatCompletionResponse = resp
+            .json()
+            .await
+            .context("Failed to parse tool-calling LLM response JSON")?;
+
+        let choice = data
+            .choices
+            .into_iter()
+            .next()
+            .context("LLM returned no completion choices")?;
+
+        if let Some(refusal) = choice.message.refusal {
+            bail!("LLM refused the request: {refusal}");
+        }
+
+        let tool_calls = choice.message.tool_calls.unwrap_or_default();
+        if choice.message.content.is_none() && tool_calls.is_empty() {
+            bail!("LLM returned null content and no tool calls");
+        }
+
+        Ok(ToolChatResponse {
+            content: choice.message.content,
+            tool_calls,
+            finish_reason: choice.finish_reason,
+        })
     }
 
     /// Generate a JSON value guided by `T`'s schema, validate it, and decode it into `T`.
@@ -422,6 +709,20 @@ impl ModelProvider for LlmClient {
         Box::pin(async move {
             let model = self.resolve_model(selection)?;
             self.structured_completion_with_model(prompt, schema, &model)
+                .await
+        })
+    }
+
+    fn chat_with_tools<'a>(
+        &'a self,
+        messages: &'a [AgentMessage],
+        tools: &'a [ToolDefinition],
+        tool_choice: Option<&'a ToolChoice>,
+        selection: ModelSelection<'a>,
+    ) -> BoxFuture<'a, Result<ToolChatResponse>> {
+        Box::pin(async move {
+            let model = self.resolve_model(selection)?;
+            self.chat_with_tools_with_model(messages, tools, tool_choice, &model)
                 .await
         })
     }
@@ -730,6 +1031,172 @@ mod tests {
                 "deepseek-reasoner",
                 "deepseek-reasoner",
             ]
+        );
+    }
+
+    #[tokio::test]
+    async fn chat_with_tools_serializes_protocol_and_parses_tool_calls() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let captured = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let captured_clone = captured.clone();
+
+        let app = Router::new().route(
+            "/chat/completions",
+            post(move |Json(payload): Json<Value>| {
+                let captured_clone = captured_clone.clone();
+                async move {
+                    let has_tool_msg = payload["messages"]
+                        .as_array()
+                        .is_some_and(|msgs| msgs.iter().any(|m| m["role"] == "tool"));
+                    captured_clone.lock().unwrap().push(payload);
+
+                    let body = if !has_tool_msg {
+                        json!({
+                            "choices": [{
+                                "finish_reason": "tool_calls",
+                                "message": {
+                                    "content": null,
+                                    "tool_calls": [{
+                                        "id": "call_01",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "search_knowledge_base",
+                                            "arguments": "{\"query\":\"RRF\",\"top_k\":3}"
+                                        }
+                                    }]
+                                }
+                            }]
+                        })
+                    } else {
+                        json!({
+                            "choices": [{
+                                "finish_reason": "stop",
+                                "message": {
+                                    "content": "RRF merges vector and keyword rankings.",
+                                    "tool_calls": null
+                                }
+                            }]
+                        })
+                    };
+                    (
+                        StatusCode::OK,
+                        [("content-type", "application/json")],
+                        Bytes::from(serde_json::to_vec(&body).unwrap()),
+                    )
+                }
+            }),
+        );
+        let task = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let _guard = Provider(task);
+
+        let client = LlmClient::new(
+            format!("http://{address}"),
+            "local-test-only".into(),
+            "gpt-4o-mini".into(),
+        );
+        let tools = [ToolDefinition::function(
+            "search_knowledge_base",
+            "Search docs",
+            json!({
+                "type": "object",
+                "properties": { "query": { "type": "string" } },
+                "required": ["query"]
+            }),
+        )];
+
+        let mut history = vec![
+            AgentMessage::system("Use tools when needed."),
+            AgentMessage::user("What is RRF?"),
+        ];
+
+        let first = client
+            .chat_with_tools(&history, &tools, Some(&ToolChoice::auto()))
+            .await
+            .unwrap();
+        assert!(first.has_tool_calls());
+        assert_eq!(first.finish_reason.as_deref(), Some("tool_calls"));
+        assert_eq!(first.tool_calls.len(), 1);
+        assert_eq!(first.tool_calls[0].id, "call_01");
+        assert_eq!(first.tool_calls[0].function.name, "search_knowledge_base");
+
+        let call_id = first.tool_calls[0].id.clone();
+        history.push(first.into_assistant_message());
+        history.push(AgentMessage::tool_result(
+            call_id,
+            Some("search_knowledge_base".to_string()),
+            "{\"hits\":[\"RRF k=60\"]}",
+        ));
+
+        let second = client
+            .chat_with_tools(&history, &tools, Some(&ToolChoice::none()))
+            .await
+            .unwrap();
+        assert!(!second.has_tool_calls());
+        assert_eq!(second.finish_reason.as_deref(), Some("stop"));
+        assert_eq!(
+            second.content.as_deref(),
+            Some("RRF merges vector and keyword rankings.")
+        );
+
+        let reqs = captured.lock().unwrap();
+        assert_eq!(reqs.len(), 2);
+        assert_eq!(reqs[0]["tool_choice"], "auto");
+        assert_eq!(
+            reqs[0]["tools"][0]["function"]["name"],
+            "search_knowledge_base"
+        );
+        assert_eq!(reqs[1]["tool_choice"], "none");
+        assert_eq!(reqs[1]["messages"][2]["role"], "assistant");
+        assert_eq!(reqs[1]["messages"][2]["tool_calls"][0]["id"], "call_01");
+        assert_eq!(reqs[1]["messages"][3]["role"], "tool");
+        assert_eq!(reqs[1]["messages"][3]["tool_call_id"], "call_01");
+    }
+
+    #[tokio::test]
+    async fn chat_with_tools_rejects_refusal_http_error_and_empty_payloads() {
+        let (client_refusal, _g1) = provider(
+            StatusCode::OK,
+            json!({
+                "choices": [{
+                    "finish_reason": "stop",
+                    "message": { "content": null, "refusal": "Policy refusal" }
+                }]
+            }),
+        )
+        .await;
+        let err = client_refusal
+            .chat_with_tools(&[AgentMessage::user("hi")], &[], None)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("Policy refusal"));
+
+        let (client_empty_msg, _g2) = provider(
+            StatusCode::OK,
+            json!({
+                "choices": [{
+                    "finish_reason": "stop",
+                    "message": { "content": null, "tool_calls": [] }
+                }]
+            }),
+        )
+        .await;
+        assert!(
+            client_empty_msg
+                .chat_with_tools(&[AgentMessage::user("hi")], &[], None)
+                .await
+                .is_err()
+        );
+
+        let (client_http_err, _g3) =
+            provider(StatusCode::BAD_GATEWAY, json!({ "error": "upstream down" })).await;
+        assert!(
+            client_http_err
+                .chat_with_tools(&[AgentMessage::user("hi")], &[], None)
+                .await
+                .is_err()
         );
     }
 }

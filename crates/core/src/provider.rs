@@ -1,4 +1,4 @@
-use crate::llm::ChatMessage;
+use crate::llm::{AgentMessage, ChatMessage, ToolChatResponse, ToolChoice, ToolDefinition};
 use anyhow::{Context, Result, bail};
 use futures_util::Stream;
 use jsonschema::Validator;
@@ -147,6 +147,17 @@ pub trait ModelProvider: Send + Sync {
         schema: &'a serde_json::Value,
         selection: ModelSelection<'a>,
     ) -> BoxFuture<'a, Result<serde_json::Value>>;
+
+    /// Perform a single-turn chat completion supporting OpenAI-compatible `tools` and `tool_calls`.
+    fn chat_with_tools<'a>(
+        &'a self,
+        _messages: &'a [AgentMessage],
+        _tools: &'a [ToolDefinition],
+        _tool_choice: Option<&'a ToolChoice>,
+        _selection: ModelSelection<'a>,
+    ) -> BoxFuture<'a, Result<ToolChatResponse>> {
+        Box::pin(async { bail!("chat_with_tools is not supported by this ModelProvider") })
+    }
 }
 
 impl<P: ModelProvider + ?Sized> ModelProvider for Arc<P> {
@@ -177,6 +188,16 @@ impl<P: ModelProvider + ?Sized> ModelProvider for Arc<P> {
         selection: ModelSelection<'a>,
     ) -> BoxFuture<'a, Result<serde_json::Value>> {
         (**self).structured_completion(prompt, schema, selection)
+    }
+
+    fn chat_with_tools<'a>(
+        &'a self,
+        messages: &'a [AgentMessage],
+        tools: &'a [ToolDefinition],
+        tool_choice: Option<&'a ToolChoice>,
+        selection: ModelSelection<'a>,
+    ) -> BoxFuture<'a, Result<ToolChatResponse>> {
+        (**self).chat_with_tools(messages, tools, tool_choice, selection)
     }
 }
 
@@ -399,6 +420,27 @@ impl ModelProvider for ModelRouter {
                 .await
         })
     }
+
+    fn chat_with_tools<'a>(
+        &'a self,
+        messages: &'a [AgentMessage],
+        tools: &'a [ToolDefinition],
+        tool_choice: Option<&'a ToolChoice>,
+        selection: ModelSelection<'a>,
+    ) -> BoxFuture<'a, Result<ToolChatResponse>> {
+        Box::pin(async move {
+            let route = self.route(selection)?;
+            route
+                .provider
+                .chat_with_tools(
+                    messages,
+                    tools,
+                    tool_choice,
+                    ModelSelection::Model(&route.model),
+                )
+                .await
+        })
+    }
 }
 
 #[cfg(test)]
@@ -502,6 +544,25 @@ mod tests {
                         "score": 95
                     }
                 }))
+            })
+        }
+
+        fn chat_with_tools<'a>(
+            &'a self,
+            messages: &'a [AgentMessage],
+            _tools: &'a [ToolDefinition],
+            _tool_choice: Option<&'a ToolChoice>,
+            selection: ModelSelection<'a>,
+        ) -> BoxFuture<'a, Result<ToolChatResponse>> {
+            Box::pin(async move {
+                let model = self.resolve_model(selection)?;
+                self.calls.lock().unwrap().push(format!("tools:{model}"));
+                let count = messages.len();
+                Ok(ToolChatResponse {
+                    content: Some(format!("{}:{model}:{count}", self.name)),
+                    tool_calls: Vec::new(),
+                    finish_reason: Some("stop".to_string()),
+                })
             })
         }
     }
@@ -639,6 +700,34 @@ mod tests {
                 .await
                 .is_err()
         );
+        assert!(fast.recorded_calls().is_empty());
+    }
+
+    #[tokio::test]
+    async fn router_dispatches_chat_with_tools() {
+        let fast = StubProvider::new("fast-backend", "fast-mini");
+        let reasoning = StubProvider::new("flagship-backend", "flagship-pro");
+
+        let router = ModelRouter::new(ModelTier::Fast, fast.clone(), "fast-mini")
+            .unwrap()
+            .with_tier(ModelTier::Reasoning, reasoning.clone(), "flagship-pro")
+            .unwrap();
+
+        let provider: Arc<dyn ModelProvider> = Arc::new(router);
+        let resp = provider
+            .chat_with_tools(
+                &[AgentMessage::user("hello")],
+                &[],
+                None,
+                ModelSelection::Tier(ModelTier::Reasoning),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.content.as_deref(),
+            Some("flagship-backend:flagship-pro:1")
+        );
+        assert_eq!(reasoning.recorded_calls(), vec!["tools:flagship-pro"]);
         assert!(fast.recorded_calls().is_empty());
     }
 }

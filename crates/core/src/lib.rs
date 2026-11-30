@@ -26,7 +26,10 @@ pub use hybrid_search::{
     HybridSearchResult, HybridSearchService, KeywordRetriever, KeywordSearchParams, RetrievedChunk,
     VectorRetriever, VectorSearchParams,
 };
-pub use llm::LlmClient;
+pub use llm::{
+    AgentMessage, FunctionDefinition, LlmClient, NamedToolChoice, ToolCall, ToolCallFunction,
+    ToolChatResponse, ToolChoice, ToolChoiceMode, ToolDefinition,
+};
 pub use provider::{
     ModelProvider, ModelProviderExt, ModelRouter, ModelSelection, ModelSelectionError, ModelTier,
     TokenStream,

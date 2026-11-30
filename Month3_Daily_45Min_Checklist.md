@@ -85,7 +85,7 @@
     2. 实现内置工具：`search_knowledge_base`、`list_document_chunks`、`parse_code_symbols`。
   - **验收 Commit**：`git commit -m "feat(agent): add ToolRegistry and built-in read-only knowledge tools"`
 
-- [ ] **Day 70：扩展 `LlmClient` / `ModelProvider` 支持 OpenAI-compatible `tools` 与 `tool_calls`**
+- [x] **Day 70：扩展 `LlmClient` / `ModelProvider` 支持 OpenAI-compatible `tools` 与 `tool_calls`**
   - **10 min 速览**：阅读 OpenAI Chat Completions `tools`、`tool_choice`、`assistant.tool_calls` 与 `role: "tool"` 协议字段。
   - **30 min 实战**：
     1. 在 `crates/core` 扩展多态消息类型（支持文本、`tool_calls` 与 `tool_call_id` 结果回传）。
