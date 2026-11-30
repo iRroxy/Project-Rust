@@ -402,4 +402,74 @@ mod tests {
             .unwrap();
         assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
     }
+
+    #[tokio::test]
+    async fn mcp_http_benchmark_concurrent_throughput_and_latency() {
+        let app = test_app("development", None);
+        let workers = 4;
+        let per_worker = 50;
+        let total = workers * per_worker;
+        let started = std::time::Instant::now();
+        let mut set = tokio::task::JoinSet::new();
+
+        for w in 0..workers {
+            let app = app.clone();
+            set.spawn(async move {
+                let mut latencies = Vec::with_capacity(per_worker);
+                for i in 0..per_worker {
+                    let id = w * per_worker + i;
+                    let payload = if i % 2 == 0 {
+                        json!({ "jsonrpc": "2.0", "id": id, "method": "ping" })
+                    } else {
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "method": "tools/call",
+                            "params": {
+                                "name": "parse_code_ast",
+                                "arguments": {
+                                    "source": format!("pub fn http_{w}_{i}() {{}}"),
+                                    "language": "rust"
+                                }
+                            }
+                        })
+                    };
+                    let t0 = std::time::Instant::now();
+                    let resp = app
+                        .clone()
+                        .oneshot(
+                            Request::builder()
+                                .method("POST")
+                                .uri("/mcp")
+                                .header(header::CONTENT_TYPE, "application/json")
+                                .body(Body::from(payload.to_string()))
+                                .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    assert_eq!(resp.status(), StatusCode::OK);
+                    latencies.push(t0.elapsed().as_secs_f64() * 1000.0);
+                }
+                latencies
+            });
+        }
+
+        let mut all = Vec::with_capacity(total);
+        while let Some(res) = set.join_next().await {
+            all.extend(res.unwrap());
+        }
+        let elapsed = started.elapsed().as_secs_f64();
+        all.sort_by(f64::total_cmp);
+        let p50 = all[((all.len() as f64 - 1.0) * 0.50).round() as usize];
+        let p99 = all[((all.len() as f64 - 1.0) * 0.99).round() as usize];
+        let rps = total as f64 / elapsed;
+        println!(
+            "[mcp-http-bench] total={total} workers={workers} rps={rps:.1} p50={p50:.3}ms p99={p99:.3}ms"
+        );
+        assert_eq!(all.len(), total);
+        assert!(
+            p99 < 50.0,
+            "HTTP /mcp p99 {p99:.3} ms exceeded 50 ms budget"
+        );
+    }
 }

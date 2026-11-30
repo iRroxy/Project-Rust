@@ -166,7 +166,7 @@
     2. 新增 `docs/MCP.md` 提供 Claude Desktop / Cursor 开箱即用的 JSON 配置示例。
   - **验收 Commit**：`git commit -m "test(mcp): add protocol compliance test suite and client integration docs"`
 
-- [ ] **Day 81：第十一周 MCP Server 吞吐、延迟与内存基准测试**
+- [x] **Day 81：第十一周 MCP Server 吞吐、延迟与内存基准测试**
   - **45 min 实战**：
     1. 压测 `ai-mcp-stdio` 与 `/mcp` HTTP 端点的 JSON-RPC 往返延迟（p50/p99）与并发吞吐。
     2. 验证 `ai-mcp-stdio` 空载与并发查询期间内存占用 `< 15 MB`。
