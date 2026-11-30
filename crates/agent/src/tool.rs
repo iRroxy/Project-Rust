@@ -47,7 +47,7 @@ pub struct ToolSpec {
 }
 
 impl ToolSpec {
-    /// Export this tool specification in OpenAI Chat Completions `tools[]` format.
+    /// Export this tool specification in OpenAI Chat Completions `tools[]` JSON format.
     pub fn to_openai_tool_json(&self) -> Value {
         json!({
             "type": "function",
@@ -57,6 +57,15 @@ impl ToolSpec {
                 "parameters": self.parameters_schema,
             }
         })
+    }
+
+    /// Convert this tool specification into a typed [`ai_core::ToolDefinition`].
+    pub fn to_tool_definition(&self) -> ai_core::ToolDefinition {
+        ai_core::ToolDefinition::function(
+            self.name.clone(),
+            self.description.clone(),
+            self.parameters_schema.clone(),
+        )
     }
 }
 

@@ -92,7 +92,7 @@
     2. 实现 `chat_with_tools` 方法并编写本地 Mock 上游 HTTP 单元测试。
   - **验收 Commit**：`git commit -m "feat(core): support OpenAI-compatible tool definitions and tool_calls responses"`
 
-- [ ] **Day 71：实现 Tool Calling 参数自愈重试循环（Self-Correction Loop）**
+- [x] **Day 71：实现 Tool Calling 参数自愈重试循环（Self-Correction Loop）**
   - **10 min 速览**：掌握大模型工具调用常见错误（字段缺失、类型错误、枚举越界）的结构化反馈自愈策略。
   - **30 min 实战**：
     1. 实现 `ToolLoopExecutor`：捕获参数 Schema 校验错误或工具可恢复业务错误，格式化后作为 `role: "tool"` 错误反馈给模型重试。

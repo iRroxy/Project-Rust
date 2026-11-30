@@ -119,6 +119,15 @@ impl ToolRegistry {
             .collect()
     }
 
+    /// Export all registered tools as typed [`ai_core::ToolDefinition`] items in registration
+    /// order.
+    pub fn tool_definitions(&self) -> Vec<ai_core::ToolDefinition> {
+        self.specs()
+            .into_iter()
+            .map(ToolSpec::to_tool_definition)
+            .collect()
+    }
+
     /// Dispatch a tool invocation by name with schema validation, timeout protection, and output
     /// character truncation.
     pub async fn execute(&self, name: &str, args: Value) -> Result<ToolOutput, ToolExecutionError> {
