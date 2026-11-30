@@ -98,9 +98,10 @@ version = "0.2.0"
 dependencies = [
  "ai-agent",
  "ai-core",
+ "ai-parser",
+ "schemars",
  "serde",
  "serde_json",
- "thiserror",
  "tokio",
  "tracing",
  "tracing-subscriber",

@@ -44,10 +44,22 @@ fn ai_mcp_stdio_binary_handles_handshake_ping_list_and_call_cleanly() {
                 "id": 4,
                 "method": "tools/call",
                 "params": {
-                    "name": "parse_code_symbols",
+                    "name": "parse_code_ast",
                     "arguments": {
                         "source": "pub fn mcp_ready() -> bool { true }",
                         "language": "rust"
+                    }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "tools/call",
+                "params": {
+                    "name": "chunk_document",
+                    "arguments": {
+                        "filename": "guide.md",
+                        "content": "# MCP Guide\n\nStdio transport writes JSON-RPC to stdout."
                     }
                 }
             }),
@@ -75,7 +87,7 @@ fn ai_mcp_stdio_binary_handles_handshake_ping_list_and_call_cleanly() {
         })
         .collect();
 
-    assert_eq!(parsed_lines.len(), 4);
+    assert_eq!(parsed_lines.len(), 5);
     assert_eq!(parsed_lines[0]["id"], 1);
     assert_eq!(
         parsed_lines[0]["result"]["serverInfo"]["name"],
@@ -84,13 +96,23 @@ fn ai_mcp_stdio_binary_handles_handshake_ping_list_and_call_cleanly() {
     assert_eq!(parsed_lines[1]["id"], 2);
     assert_eq!(parsed_lines[1]["result"], json!({}));
     assert_eq!(parsed_lines[2]["id"], 3);
-    assert_eq!(
-        parsed_lines[2]["result"]["tools"][0]["name"],
-        "parse_code_symbols"
-    );
+    let tool_names: Vec<&str> = parsed_lines[2]["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(tool_names, vec!["parse_code_ast", "chunk_document"]);
+
     assert_eq!(parsed_lines[3]["id"], 4);
-    let tool_text = parsed_lines[3]["result"]["content"][0]["text"]
+    let ast_text = parsed_lines[3]["result"]["content"][0]["text"]
         .as_str()
         .unwrap();
-    assert!(tool_text.contains("mcp_ready"));
+    assert!(ast_text.contains("mcp_ready"));
+
+    assert_eq!(parsed_lines[4]["id"], 5);
+    let chunk_text = parsed_lines[4]["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap();
+    assert!(chunk_text.contains("MCP Guide"));
 }

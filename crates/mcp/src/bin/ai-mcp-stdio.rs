@@ -1,5 +1,5 @@
-use ai_agent::{ToolRegistry, register_builtin_knowledge_tools};
-use ai_mcp::{ImplementationInfo, McpServer, run_process_stdio};
+use ai_agent::ToolRegistry;
+use ai_mcp::{ImplementationInfo, McpServer, register_mcp_knowledge_tools, run_process_stdio};
 use std::sync::Arc;
 use tracing_subscriber::EnvFilter;
 
@@ -14,7 +14,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .init();
 
     let mut registry = ToolRegistry::new();
-    register_builtin_knowledge_tools(&mut registry, None, None)?;
+    register_mcp_knowledge_tools(&mut registry, None)?;
 
     let server = Arc::new(
         McpServer::new(
@@ -22,7 +22,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             registry,
         )
         .with_instructions(
-            "Rust AI knowledge & AST MCP server exposing code symbol analysis tools.",
+            "Rust AI knowledge & AST MCP server exposing code AST parsing and document chunking tools.",
         ),
     );
 

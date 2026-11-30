@@ -139,7 +139,7 @@
     2. 新增 `ai-mcp-stdio` 二进制入口，跑通 `initialize` → `ping` → `tools/list` 管道测试。
   - **验收 Commit**：`git commit -m "feat(mcp): implement stdio transport and ai-mcp-stdio server binary"`
 
-- [ ] **Day 77：将 RAG 与 AST 解析能力暴露为标准 MCP Tools 与 Resources**
+- [x] **Day 77：将 RAG 与 AST 解析能力暴露为标准 MCP Tools 与 Resources**
   - **10 min 速览**：设计面向外部 Coding Agent 的高价值 MCP 工具集合与 `kb://` 资源 URI 方案。
   - **30 min 实战**：
     1. 将 `rag_hybrid_search`、`parse_code_ast`、`chunk_document` 桥接为标准 MCP Tools。
