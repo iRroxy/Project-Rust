@@ -17,6 +17,7 @@ import {
   FileCode2,
   BookOpen,
   Wrench,
+  GitBranch,
 } from "lucide-react";
 import { Button, buttonVariants } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
@@ -26,8 +27,10 @@ import { MarkdownMessage } from "@/components/MarkdownMessage";
 import { TechReportCard } from "@/components/TechReportCard";
 import { CitationDrawer } from "@/components/CitationDrawer";
 import { ToolCallTraceCard } from "@/components/ToolCallTraceCard";
+import { AgentRunPanel } from "@/components/AgentRunPanel";
 import { api, streamAgentChat, streamConversationChat } from "@/lib/api";
 import { cn } from "@/lib/utils";
+import { useAgentRuns } from "@/lib/useAgentRuns";
 import type {
   AgentHistoryTurn,
   CitationMeta,
@@ -47,6 +50,8 @@ interface CitationDrawerState {
   retrievalMeta?: RagRetrievalMeta;
 }
 
+type WorkspaceMode = "chat" | "analysis" | "rag" | "tools" | "agent";
+
 export default function WorkspacePage() {
   const [conversations, setConversations] = useState<Conversation[]>([]);
   const [activeId, setActiveId] = useState<string | null>(null);
@@ -54,9 +59,12 @@ export default function WorkspacePage() {
   const [input, setInput] = useState("");
   const [modelsInfo, setModelsInfo] = useState<ModelsInfo | null>(null);
   const [selectedTier, setSelectedTier] = useState<ModelTier>("fast");
-  const [deepAnalysisMode, setDeepAnalysisMode] = useState(false);
-  const [ragMode, setRagMode] = useState(false);
-  const [agentMode, setAgentMode] = useState(false);
+  const [mode, setMode] = useState<WorkspaceMode>("chat");
+  const deepAnalysisMode = mode === "analysis";
+  const ragMode = mode === "rag";
+  const agentMode = mode === "tools";
+  const agentRunMode = mode === "agent";
+  const agentRuns = useAgentRuns(activeId);
 
   const [isStreaming, setIsStreaming] = useState(false);
   const [isAnalyzing, setIsAnalyzing] = useState(false);
@@ -132,7 +140,7 @@ export default function WorkspacePage() {
 
   useEffect(() => {
     scrollToBottom();
-  }, [messages, structuredReport, isStreaming]);
+  }, [messages, structuredReport, isStreaming, agentRuns.run?.goal]);
 
   const loadConversations = useCallback(async (signal?: AbortSignal) => {
     try {
@@ -259,45 +267,19 @@ export default function WorkspacePage() {
     setIsStreaming(false);
   };
 
-  const toggleDeepAnalysisMode = () => {
-    setDeepAnalysisMode((prev) => {
-      const next = !prev;
-      if (next) {
-        setRagMode(false);
-        setAgentMode(false);
-      }
-      return next;
-    });
-  };
-
-  const toggleRagMode = () => {
-    setRagMode((prev) => {
-      const next = !prev;
-      if (next) {
-        setDeepAnalysisMode(false);
-        setAgentMode(false);
-      }
-      return next;
-    });
-  };
-
-  const toggleAgentMode = () => {
-    setAgentMode((prev) => {
-      const next = !prev;
-      if (next) {
-        setDeepAnalysisMode(false);
-        setRagMode(false);
-      }
-      return next;
-    });
-  };
+  const toggleMode = (next: WorkspaceMode) => setMode((current) => current === next ? "chat" : next);
 
   const handleSend = async () => {
     const prompt = input.trim();
-    if (!prompt || isStreaming || isAnalyzing) return;
+    if (!prompt || isStreaming || isAnalyzing || (agentRunMode && agentRuns.blocksNewRun)) return;
 
     setErrorMsg(null);
     setInput("");
+
+    if (agentRunMode) {
+      await agentRuns.start(prompt, selectedTier);
+      return;
+    }
 
     // Generative UI Mode: Structured TechReport Analysis
     if (deepAnalysisMode) {
@@ -627,16 +609,14 @@ export default function WorkspacePage() {
   };
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
-    if (e.nativeEvent.isComposing || e.keyCode === 229) {
-      return;
-    }
-    if (e.key === "Enter" && !e.shiftKey) {
+    if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing && e.nativeEvent.keyCode !== 229) {
       e.preventDefault();
-      void handleSend();
+      e.currentTarget.form?.requestSubmit();
     }
   };
 
   const reasoningAvailable = modelsInfo === null || Boolean(modelsInfo.tiers.reasoning);
+  const agentRunBlocked = agentRunMode && agentRuns.blocksNewRun;
 
   return (
     <div className="flex h-screen w-full overflow-hidden bg-background text-foreground">
@@ -761,7 +741,17 @@ export default function WorkspacePage() {
             </div>
           </div>
 
-          <div className="flex items-center gap-1.5">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <Button
+              size="sm"
+              variant={agentRunMode ? "secondary" : "ghost"}
+              aria-pressed={agentRunMode}
+              className={cn("h-7 gap-1 px-2.5 text-xs", agentRunMode && "bg-violet-500/10 font-semibold text-violet-700 dark:text-violet-300")}
+              onClick={() => toggleMode("agent")}
+            >
+              <GitBranch aria-hidden="true" className="h-3 w-3" />
+              <span>Agent 模式</span>
+            </Button>
             <Button
               size="sm"
               variant={agentMode ? "secondary" : "ghost"}
@@ -771,7 +761,7 @@ export default function WorkspacePage() {
                 agentMode &&
                   "border border-violet-500/40 bg-violet-500/10 font-semibold text-violet-700 dark:text-violet-300"
               )}
-              onClick={toggleAgentMode}
+              onClick={() => toggleMode("tools")}
             >
               <Wrench className="h-3 w-3" />
               <span>{agentMode ? "Agent 工具 [开]" : "Agent 工具"}</span>
@@ -785,7 +775,7 @@ export default function WorkspacePage() {
                 "h-7 gap-1 px-2.5 text-xs",
                 ragMode && "border border-emerald-500/40 bg-emerald-500/10 font-semibold text-emerald-700 dark:text-emerald-300"
               )}
-              onClick={toggleRagMode}
+              onClick={() => toggleMode("rag")}
             >
               <BookOpen className="h-3 w-3" />
               <span>{ragMode ? "知识库 RAG [开]" : "知识库 RAG"}</span>
@@ -799,7 +789,7 @@ export default function WorkspacePage() {
                 "h-7 gap-1 px-2.5 text-xs",
                 deepAnalysisMode && "border border-primary/30 font-semibold"
               )}
-              onClick={toggleDeepAnalysisMode}
+              onClick={() => toggleMode("analysis")}
             >
               <Sparkles className="h-3 w-3 text-amber-500" />
               <span>{deepAnalysisMode ? "深度分析卡片 [开]" : "深度分析模式"}</span>
@@ -820,7 +810,7 @@ export default function WorkspacePage() {
               </div>
             )}
 
-            {messages.length === 0 && !structuredReport ? (
+            {messages.length === 0 && !structuredReport && !agentRuns.run ? (
               <div className="flex flex-col items-center justify-center py-20 text-center">
                 <Bot className="mb-3 h-10 w-10 text-muted-foreground/40" />
                 <h3 className="text-sm font-semibold text-foreground">
@@ -950,6 +940,10 @@ export default function WorkspacePage() {
               );
             })}
 
+            {agentRuns.run && (
+              <AgentRunPanel run={agentRuns.run} onDecision={agentRuns.decide} onRefresh={agentRuns.refresh} />
+            )}
+
             {/* Generative UI Structured Card Display */}
             {structuredReport && (
               <div className="mx-auto max-w-2xl">
@@ -963,7 +957,10 @@ export default function WorkspacePage() {
 
         {/* Input Bar */}
         <div className="border-t bg-background/80 p-3 backdrop-blur-sm sm:p-4">
-          <div className="mx-auto max-w-3xl">
+          <form className="mx-auto max-w-3xl" onSubmit={(event) => {
+            event.preventDefault();
+            void handleSend();
+          }}>
             <div className="relative rounded-xl border bg-card shadow-xs focus-within:ring-1 focus-within:ring-ring">
               <Textarea
                 aria-label="聊天消息输入框"
@@ -973,7 +970,9 @@ export default function WorkspacePage() {
                 placeholder={
                   deepAnalysisMode
                     ? "输入需分析的技术栈或主题（将直接渲染为强类型可视化卡片）..."
-                    : agentMode
+                    : agentRunMode
+                      ? "输入需要 Agent 规划和执行的目标…"
+                      : agentMode
                       ? "输入工程或知识库任务（Agent 将实时展示可折叠的工具调用与自愈重试轨迹）..."
                       : ragMode
                         ? "基于已入库文档与代码库提问（将自动双路召回并输出可点击 [^1] 引用角标）..."
@@ -987,7 +986,9 @@ export default function WorkspacePage() {
                   <span className="text-[11px]">
                     {deepAnalysisMode
                       ? "模式：结构化 JSON 评估"
-                      : agentMode
+                      : agentRunMode
+                        ? "模式：Agent 规划与审批"
+                        : agentMode
                         ? "模式：Agent 多步工具调用 + 自愈轨迹"
                         : ragMode
                           ? "模式：RAG 混合检索 + 原文溯源"
@@ -997,6 +998,7 @@ export default function WorkspacePage() {
                 <div className="flex items-center gap-2">
                   {isStreaming ? (
                     <Button
+                      type="button"
                       size="sm"
                       variant="destructive"
                       className="h-7 gap-1 px-2.5 text-xs"
@@ -1007,10 +1009,10 @@ export default function WorkspacePage() {
                     </Button>
                   ) : (
                     <Button
+                      type="submit"
                       size="sm"
-                      disabled={!input.trim() || isAnalyzing}
+                      disabled={!input.trim() || isAnalyzing || agentRunBlocked}
                       className="h-7 gap-1 px-3 text-xs"
-                      onClick={handleSend}
                     >
                       <Send className="h-3 w-3" />
                       <span>{isAnalyzing ? "正在生成..." : "发送"}</span>
@@ -1019,7 +1021,7 @@ export default function WorkspacePage() {
                 </div>
               </div>
             </div>
-          </div>
+          </form>
         </div>
       </main>
 

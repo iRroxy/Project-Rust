@@ -220,7 +220,7 @@
     2. 在 `crates/agent` 实现异步结构化记忆提取器并在对话前按相似度召回相关记忆。
   - **验收 Commit**：`git commit -m "feat(agent): implement structured long-term memory extraction and vector recall"`
 
-- [ ] **Day 88：前端 Next.js 接入 Agent 计划进度条与人机审批交互面板**
+- [x] **Day 88：前端 Next.js 接入 Agent 计划进度条与人机审批交互面板**
   - **10 min 速览**：设计清晰的 Agent 计划步骤进度视图与高风险操作审批确认卡片（展示待执行工具、完整入参与批准/拒绝按钮）。
   - **30 min 实战**：
     1. 在 Next.js 工作台新增「Agent 模式」开关，展示 Plan 步骤进度与并发子任务状态。

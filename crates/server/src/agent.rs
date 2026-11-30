@@ -3,6 +3,7 @@ use crate::{
     error::{AppError, AppResult},
     state::AppState,
 };
+use ai_agent::planner::PlanProgress;
 use ai_agent::{
     AgentLoopEvent, AgentState, DEFAULT_MAX_CONSECUTIVE_FAILURES, DEFAULT_MAX_REFLECTIONS,
     DEFAULT_MAX_STEPS, DocumentChunkEntry, DocumentChunkPage, DocumentChunkStore, ExecutionPlan,
@@ -27,7 +28,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{collections::HashMap, convert::Infallible, sync::Arc, time::Duration};
 use tokio::sync::mpsc;
-use tokio_stream::{Stream, wrappers::ReceiverStream};
+use tokio_stream::{
+    Stream,
+    wrappers::{ReceiverStream, UnboundedReceiverStream},
+};
 use uuid::Uuid;
 
 pub const MAX_AGENT_PROMPT_BYTES: usize = 16 * 1024;
@@ -499,6 +503,20 @@ struct SseRunDonePayload {
     run_id: Uuid,
     status: String,
     steps: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<String>,
+}
+
+fn send_run_event(
+    tx: &mpsc::UnboundedSender<Result<Event, Infallible>>,
+    name: &'static str,
+    payload: impl Serialize,
+) {
+    if !tx.is_closed()
+        && let Ok(event) = Event::default().event(name).json_data(payload)
+    {
+        let _ = tx.send(Ok(event));
+    }
 }
 
 async fn persist_plan_outcome(
@@ -731,7 +749,7 @@ pub async fn start_agent_run(
 }
 
 /// POST /api/agent/runs/stream — Runs Plan-and-Execute with DB checkpointing and streams
-/// `plan`, `step_completed`, and either `approval_required` or `delta` + `done`.
+/// the run ID, live plan and step progress, followed by approval or a terminal outcome.
 pub async fn start_agent_run_stream(
     State(state): State<AppState>,
     Json(payload): Json<StartAgentRunRequest>,
@@ -766,11 +784,31 @@ pub async fn start_agent_run_stream(
     )
     .await?;
 
-    let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(16);
+    let (tx, rx) = mpsc::unbounded_channel();
     tokio::spawn(async move {
+        send_run_event(&tx, "run_started", json!({ "run_id": run_rec.id }));
         let engine =
             PlanAndExecuteEngine::new(Arc::clone(&state.llm), state.agent_tools.clone(), config);
-        let mut outcome = match engine.run(&goal, owned_selection.as_selection()).await {
+        let result = engine
+            .run_with_progress(
+                &goal,
+                owned_selection.as_selection(),
+                |progress| match progress {
+                    PlanProgress::PlanReady(plan) => send_run_event(&tx, "plan", plan),
+                    PlanProgress::StepStarted { step_id, parallel } => {
+                        send_run_event(
+                            &tx,
+                            "step_started",
+                            json!({ "step_id": step_id, "parallel": parallel }),
+                        );
+                    }
+                    PlanProgress::StepCompleted(record) => {
+                        send_run_event(&tx, "step_completed", record)
+                    }
+                },
+            )
+            .await;
+        let mut outcome = match result {
             Ok(outcome) => outcome,
             Err(err) => {
                 let err_state = AgentState::Failed {
@@ -790,17 +828,16 @@ pub async fn start_agent_run_stream(
                     )
                     .await;
                 }
-                if let Ok(ev) = Event::default()
-                    .event("error")
-                    .json_data(SseAgentErrorEnvelope {
+                send_run_event(
+                    &tx,
+                    "error",
+                    SseAgentErrorEnvelope {
                         error: SseAgentErrorDetail {
                             code: "AGENT_PLAN_ERROR",
                             message: err.to_string(),
                         },
-                    })
-                {
-                    let _ = tx.send(Ok(ev)).await;
-                }
+                    },
+                );
                 return;
             }
         };
@@ -809,59 +846,59 @@ pub async fn start_agent_run_stream(
             Ok(pending) => pending,
             Err(err) => {
                 tracing::error!(error = %err, "Failed to persist agent run outcome");
+                send_run_event(
+                    &tx,
+                    "error",
+                    SseAgentErrorEnvelope {
+                        error: SseAgentErrorDetail {
+                            code: "AGENT_CHECKPOINT_ERROR",
+                            message: "Could not save the agent run outcome".to_string(),
+                        },
+                    },
+                );
                 return;
             }
         };
 
-        if let Ok(plan_ev) = Event::default().event("plan").json_data(&outcome.plan)
-            && tx.send(Ok(plan_ev)).await.is_err()
-        {
-            return;
-        }
-
-        for step_rec in outcome.state.completed_steps() {
-            if let Ok(step_ev) = Event::default().event("step_completed").json_data(step_rec)
-                && tx.send(Ok(step_ev)).await.is_err()
-            {
-                return;
-            }
-        }
-
         if let Some(approval) = pending_rec {
-            if let Ok(appr_ev) =
-                Event::default()
-                    .event("approval_required")
-                    .json_data(SseApprovalRequiredPayload {
-                        run_id: run_rec.id,
-                        approval_id: approval.id,
-                        step_id: approval.step_id,
-                        tool_name: approval.tool_name,
-                        arguments: approval.arguments_json,
-                        reason: approval.reason,
-                    })
-            {
-                let _ = tx.send(Ok(appr_ev)).await;
+            send_run_event(
+                &tx,
+                "approval_required",
+                SseApprovalRequiredPayload {
+                    run_id: run_rec.id,
+                    approval_id: approval.id,
+                    step_id: approval.step_id,
+                    tool_name: approval.tool_name,
+                    arguments: approval.arguments_json,
+                    reason: approval.reason,
+                },
+            );
+            return;
+        }
+
+        if let Some(answer) = &outcome.answer {
+            send_run_event(&tx, "delta", answer);
+        }
+
+        let reason = match &outcome.state {
+            AgentState::Failed { reason, .. } | AgentState::Cancelled { reason, .. } => {
+                Some(reason.clone())
             }
-            return;
-        }
-
-        if let Some(answer) = &outcome.answer
-            && let Ok(delta_ev) = Event::default().event("delta").json_data(answer)
-            && tx.send(Ok(delta_ev)).await.is_err()
-        {
-            return;
-        }
-
-        if let Ok(done_ev) = Event::default().event("done").json_data(SseRunDonePayload {
-            run_id: run_rec.id,
-            status: outcome.state.label().to_string(),
-            steps: outcome.state.completed_steps().len(),
-        }) {
-            let _ = tx.send(Ok(done_ev)).await;
-        }
+            _ => None,
+        };
+        send_run_event(
+            &tx,
+            "done",
+            SseRunDonePayload {
+                run_id: run_rec.id,
+                status: outcome.state.label().to_string(),
+                steps: outcome.state.completed_steps().len(),
+                reason,
+            },
+        );
     });
 
-    Ok(Sse::new(ReceiverStream::new(rx)).keep_alive(KeepAlive::default()))
+    Ok(Sse::new(UnboundedReceiverStream::new(rx)).keep_alive(KeepAlive::default()))
 }
 
 /// GET /api/agent/runs/{id}
@@ -1455,6 +1492,28 @@ mod tests {
         use ai_agent::{ToolRiskLevel, ToolSpec};
         use http_body_util::BodyExt;
         use std::sync::atomic::AtomicUsize;
+        use tokio::sync::Semaphore;
+
+        struct ResearchTool {
+            spec: ToolSpec,
+            started: Arc<Semaphore>,
+            release: Arc<Semaphore>,
+        }
+        impl Tool for ResearchTool {
+            fn spec(&self) -> &ToolSpec {
+                &self.spec
+            }
+            fn execute<'a>(
+                &'a self,
+                args: Value,
+            ) -> BoxFuture<'a, Result<ToolOutput, ToolExecutionError>> {
+                Box::pin(async move {
+                    self.started.add_permits(1);
+                    self.release.acquire().await.unwrap().forget();
+                    Ok(ToolOutput::text(format!("Read {}", args["part"])))
+                })
+            }
+        }
 
         struct DeployTool {
             spec: ToolSpec,
@@ -1477,7 +1536,25 @@ mod tests {
         }
 
         let exec_calls = Arc::new(AtomicUsize::new(0));
+        let research_started = Arc::new(Semaphore::new(0));
+        let research_release = Arc::new(Semaphore::new(0));
         let mut registry = ToolRegistry::new();
+        registry
+            .register(Arc::new(ResearchTool {
+                spec: ToolSpec {
+                    name: "research_sample".to_string(),
+                    description: "Read an isolated test record".to_string(),
+                    parameters_schema: json!({
+                        "type": "object",
+                        "properties": { "part": { "type": "string" } },
+                        "required": ["part"]
+                    }),
+                    risk_level: ToolRiskLevel::ReadOnly,
+                },
+                started: Arc::clone(&research_started),
+                release: Arc::clone(&research_release),
+            }))
+            .unwrap();
         registry
             .register(Arc::new(DeployTool {
                 spec: ToolSpec {
@@ -1499,11 +1576,27 @@ mod tests {
                 "plan_id": "plan-hitl-approve",
                 "goal": "Deploy staging",
                 "steps": [{
-                    "id": "s1",
-                    "title": "Deploy staging",
-                    "tool_name": "deploy_service",
-                    "arguments": { "env": "staging" },
+                    "id": "constraints",
+                    "title": "读取项目约束",
+                    "tool_name": "research_sample",
+                    "arguments": { "part": "constraints" },
                     "depends_on": [],
+                    "read_only": true,
+                    "done_criteria": "Constraints read"
+                }, {
+                    "id": "checklist",
+                    "title": "检查测试清单",
+                    "tool_name": "research_sample",
+                    "arguments": { "part": "checklist" },
+                    "depends_on": [],
+                    "read_only": true,
+                    "done_criteria": "Checklist read"
+                }, {
+                    "id": "s1",
+                    "title": "记录测试部署",
+                    "tool_name": "deploy_service",
+                    "arguments": { "env": "staging", "checks": { "smoke": true } },
+                    "depends_on": ["constraints", "checklist"],
                     "read_only": false,
                     "done_criteria": "Staging live"
                 }]
@@ -1533,6 +1626,37 @@ mod tests {
         assert_eq!(start_resp.status(), StatusCode::OK);
 
         let mut events = BodyDataStream::new(start_resp.into_body()).eventsource();
+        let first_frames = tokio::time::timeout(Duration::from_secs(2), async {
+            let mut frames = Vec::new();
+            for _ in 0..4 {
+                frames.push(events.next().await.unwrap().unwrap());
+            }
+            frames
+        })
+        .await
+        .expect("plan and parallel start events arrive before the tools finish");
+        let first = &first_frames[0];
+        assert_eq!(first.event, "run_started");
+        let run_started: Value = serde_json::from_str(&first.data).unwrap();
+        assert_eq!(first_frames[1].event, "plan");
+        for (step_id, step) in ["constraints", "checklist"]
+            .into_iter()
+            .zip(&first_frames[2..])
+        {
+            assert_eq!(step.event, "step_started");
+            assert_eq!(
+                serde_json::from_str::<Value>(&step.data).unwrap(),
+                json!({ "step_id": step_id, "parallel": true })
+            );
+        }
+        tokio::time::timeout(Duration::from_secs(2), research_started.acquire_many(2))
+            .await
+            .expect("both read-only tools start before either finishes")
+            .unwrap()
+            .forget();
+        assert_eq!(exec_calls.load(Ordering::SeqCst), 0);
+        research_release.add_permits(2);
+
         let mut names = Vec::new();
         let mut approval_payload = None;
         while let Some(ev) = events.next().await {
@@ -1543,13 +1667,21 @@ mod tests {
             }
             names.push(ev.event);
         }
-        assert_eq!(names, vec!["plan", "approval_required"]);
+        assert_eq!(
+            names,
+            vec!["step_completed", "step_completed", "approval_required"]
+        );
         assert_eq!(exec_calls.load(Ordering::SeqCst), 0);
 
         let approval_payload = approval_payload.unwrap();
         let run_id = approval_payload["run_id"].as_str().unwrap();
+        assert_eq!(run_started["run_id"], run_id);
         let approval_id = approval_payload["approval_id"].as_str().unwrap();
         assert_eq!(approval_payload["tool_name"], "deploy_service");
+        assert_eq!(
+            approval_payload["arguments"],
+            json!({ "env": "staging", "checks": { "smoke": true } })
+        );
 
         // 2. Approve & resume -> tool runs once and reaches completed
         let approve_resp = app

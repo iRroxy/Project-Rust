@@ -1,3 +1,4 @@
+use crate::parallel::{DEFAULT_PARALLEL_CONCURRENCY, ParallelRunnerConfig, ParallelStepRunner};
 use crate::registry::ToolRegistry;
 use crate::state_machine::{
     AgentEvent, AgentState, InvalidTransitionError, PendingApproval, StepExecutionStatus,
@@ -40,6 +41,16 @@ pub struct PlanStep {
     #[serde(default = "default_read_only")]
     pub read_only: bool,
     pub done_criteria: String,
+}
+
+impl PlanStep {
+    pub(crate) fn tool_arguments(&self) -> Value {
+        if self.arguments.is_null() {
+            json!({})
+        } else {
+            self.arguments.clone()
+        }
+    }
 }
 
 /// Directed Acyclic Graph (DAG) plan produced via structured LLM output.
@@ -205,6 +216,13 @@ pub struct PlanExecutionOutcome {
     pub reflections_used: usize,
 }
 
+#[derive(Debug)]
+pub enum PlanProgress {
+    PlanReady(ExecutionPlan),
+    StepStarted { step_id: String, parallel: bool },
+    StepCompleted(StepRecord),
+}
+
 /// Structured Plan-and-Execute + Reflection orchestrator backed by [`AgentState`].
 #[derive(Clone)]
 pub struct PlanAndExecuteEngine {
@@ -253,12 +271,21 @@ impl PlanAndExecuteEngine {
         Ok(plan)
     }
 
-    /// Generate a plan and drive it sequentially through [`step`] with bounded reflection retries
+    /// Generate a plan and drive it through [`step`] with bounded reflection retries
     /// and pre-execution risk gating for `ToolRiskLevel::RequiresApproval` tools.
     pub async fn run(
         &self,
         goal: &str,
         selection: ModelSelection<'_>,
+    ) -> Result<PlanExecutionOutcome, PlannerError> {
+        self.run_with_progress(goal, selection, |_| {}).await
+    }
+
+    pub async fn run_with_progress(
+        &self,
+        goal: &str,
+        selection: ModelSelection<'_>,
+        mut observe: impl FnMut(PlanProgress),
     ) -> Result<PlanExecutionOutcome, PlannerError> {
         let goal = goal.trim();
         if goal.is_empty() {
@@ -279,7 +306,8 @@ impl PlanAndExecuteEngine {
         )?
         .next_state;
 
-        self.execute_from_cursor(goal, state, plan, &order, 0, false, selection)
+        observe(PlanProgress::PlanReady(plan.clone()));
+        self.execute_from_cursor(goal, state, plan, &order, 0, false, selection, &mut observe)
             .await
     }
 
@@ -323,8 +351,17 @@ impl PlanAndExecuteEngine {
                 ))
             })?;
 
-        self.execute_from_cursor(&goal, next_state, plan, &order, cursor, true, selection)
-            .await
+        self.execute_from_cursor(
+            &goal,
+            next_state,
+            plan,
+            &order,
+            cursor,
+            true,
+            selection,
+            &mut |_| {},
+        )
+        .await
     }
 
     /// Terminate a paused [`AgentState::AwaitingApproval`] plan execution after an operator rejects
@@ -377,7 +414,10 @@ impl PlanAndExecuteEngine {
         mut cursor: usize,
         mut skip_approval_for_cursor: bool,
         selection: ModelSelection<'_>,
+        observe: &mut impl FnMut(PlanProgress),
     ) -> Result<PlanExecutionOutcome, PlannerError> {
+        let mut prefetched = VecDeque::<crate::ParallelStepResult>::new();
+        let mut retrying = false;
         while cursor < order.len() {
             let step_idx = order[cursor];
             let step_spec = plan.steps[step_idx].clone();
@@ -388,20 +428,23 @@ impl PlanAndExecuteEngine {
                 && let Some(tool) = self.registry.get(tool_name)
                 && tool.spec().risk_level == ToolRiskLevel::RequiresApproval
             {
-                let pending = PendingApproval {
-                    approval_id: format!("appr-{}-{}", plan.plan_id, step_spec.id),
-                    step_id: step_spec.id.clone(),
-                    tool_name: tool_name.to_string(),
-                    arguments: step_spec.arguments.clone(),
-                    reason: format!("Tool '{tool_name}' requires human approval before execution"),
-                };
-                state = step(state, AgentEvent::RequestApproval(pending.clone()))?.next_state;
                 let reflections_used = match &state {
-                    AgentState::AwaitingApproval {
+                    AgentState::Executing {
                         reflections_used, ..
                     } => *reflections_used,
                     _ => 0,
                 };
+                let pending = PendingApproval {
+                    approval_id: format!(
+                        "appr-{}-{}-{reflections_used}",
+                        plan.plan_id, step_spec.id
+                    ),
+                    step_id: step_spec.id.clone(),
+                    tool_name: tool_name.to_string(),
+                    arguments: step_spec.tool_arguments(),
+                    reason: format!("Tool '{tool_name}' requires human approval before execution"),
+                };
+                state = step(state, AgentEvent::RequestApproval(pending.clone()))?.next_state;
                 return Ok(PlanExecutionOutcome {
                     state,
                     plan,
@@ -411,10 +454,55 @@ impl PlanAndExecuteEngine {
                 });
             }
 
-            let started = Instant::now();
-            let exec_outcome = self.execute_plan_step(&step_spec, selection).await;
-            let duration_ms = started.elapsed().as_millis() as u64;
+            if prefetched.is_empty() && !retrying && !skip_approval_for_cursor {
+                let wave = self.ready_tool_wave(&plan, order, cursor);
+                if wave.len() > 1 {
+                    for member in &wave {
+                        observe(PlanProgress::StepStarted {
+                            step_id: member.id.clone(),
+                            parallel: true,
+                        });
+                    }
+                    let runner = ParallelStepRunner::new(
+                        self.registry.clone(),
+                        ParallelRunnerConfig::default(),
+                    );
+                    let summary = runner
+                        .run_wave_with_results(&wave, |result| {
+                            if let Ok(output) = &result.outcome {
+                                observe(PlanProgress::StepCompleted(StepRecord {
+                                    step_id: result.step_id.clone(),
+                                    title: result.title.clone(),
+                                    status: StepExecutionStatus::Completed,
+                                    output: output.clone(),
+                                    duration_ms: result.duration_ms,
+                                }));
+                            }
+                        })
+                        .await
+                        .map_err(|err| PlannerError::InvalidPlan(err.to_string()))?;
+                    prefetched = summary.results.into();
+                }
+            }
 
+            let from_wave = prefetched
+                .front()
+                .is_some_and(|result| result.step_id == step_spec.id);
+            let (exec_outcome, duration_ms) = if from_wave {
+                let result = prefetched.pop_front().expect("matching step result");
+                (result.outcome, result.duration_ms)
+            } else {
+                observe(PlanProgress::StepStarted {
+                    step_id: step_spec.id.clone(),
+                    parallel: false,
+                });
+                let started = Instant::now();
+                let result = self.execute_plan_step(&step_spec, selection).await;
+                (result, started.elapsed().as_millis() as u64)
+            };
+
+            // Approval covers a single attempt with the reviewed arguments.
+            skip_approval_for_cursor = false;
             match exec_outcome {
                 Ok(output) => {
                     let record = StepRecord {
@@ -424,6 +512,9 @@ impl PlanAndExecuteEngine {
                         output,
                         duration_ms,
                     };
+                    if !from_wave {
+                        observe(PlanProgress::StepCompleted(record.clone()));
+                    }
                     let next_step_id = order.get(cursor + 1).map(|&i| plan.steps[i].id.clone());
                     let final_answer = if next_step_id.is_none() {
                         Some(
@@ -449,9 +540,10 @@ impl PlanAndExecuteEngine {
                     )?
                     .next_state;
                     cursor += 1;
-                    skip_approval_for_cursor = false;
+                    retrying = false;
                 }
                 Err(err_msg) => {
+                    retrying = true;
                     debug!(step_id = %step_spec.id, error = %err_msg, "Plan step execution failed");
                     state = step(
                         state,
@@ -465,6 +557,13 @@ impl PlanAndExecuteEngine {
 
                     match &state {
                         AgentState::Failed { .. } => {
+                            observe(PlanProgress::StepCompleted(StepRecord {
+                                step_id: step_spec.id.clone(),
+                                title: step_spec.title.clone(),
+                                status: StepExecutionStatus::Failed,
+                                output: err_msg,
+                                duration_ms,
+                            }));
                             return Ok(PlanExecutionOutcome {
                                 state,
                                 plan,
@@ -512,6 +611,7 @@ impl PlanAndExecuteEngine {
                                         output: fallback_out,
                                         duration_ms,
                                     };
+                                    observe(PlanProgress::StepCompleted(record.clone()));
                                     let next_step_id =
                                         order.get(cursor + 1).map(|&i| plan.steps[i].id.clone());
                                     let final_answer = if next_step_id.is_none() {
@@ -537,9 +637,16 @@ impl PlanAndExecuteEngine {
                                     )?
                                     .next_state;
                                     cursor += 1;
-                                    skip_approval_for_cursor = false;
+                                    retrying = false;
                                 }
                                 ReflectionAction::Abort => {
+                                    observe(PlanProgress::StepCompleted(StepRecord {
+                                        step_id: step_spec.id.clone(),
+                                        title: step_spec.title.clone(),
+                                        status: StepExecutionStatus::Failed,
+                                        output: err_msg,
+                                        duration_ms,
+                                    }));
                                     warn!(
                                         step_id = %step_spec.id,
                                         rationale = %decision.rationale,
@@ -587,19 +694,42 @@ impl PlanAndExecuteEngine {
         })
     }
 
+    fn ready_tool_wave(
+        &self,
+        plan: &ExecutionPlan,
+        order: &[usize],
+        cursor: usize,
+    ) -> Vec<PlanStep> {
+        let finished = &order[..cursor];
+        order[cursor..]
+            .iter()
+            .map(|&index| &plan.steps[index])
+            .take(DEFAULT_PARALLEL_CONCURRENCY)
+            .take_while(|candidate| {
+                candidate.read_only
+                    && candidate
+                        .tool_name
+                        .as_deref()
+                        .and_then(|name| self.registry.get(name))
+                        .is_some_and(|tool| tool.spec().risk_level == ToolRiskLevel::ReadOnly)
+                    && candidate.depends_on.iter().all(|dependency| {
+                        finished
+                            .iter()
+                            .any(|&index| plan.steps[index].id.trim() == dependency.trim())
+                    })
+            })
+            .cloned()
+            .collect()
+    }
+
     async fn execute_plan_step(
         &self,
         step_spec: &PlanStep,
         selection: ModelSelection<'_>,
     ) -> Result<String, String> {
         if let Some(tool_name) = step_spec.tool_name.as_deref() {
-            let args = if step_spec.arguments.is_null() {
-                json!({})
-            } else {
-                step_spec.arguments.clone()
-            };
             self.registry
-                .execute(tool_name, args)
+                .execute(tool_name, step_spec.tool_arguments())
                 .await
                 .map(|out| out.content)
                 .map_err(|err| err.to_string())
@@ -906,6 +1036,88 @@ mod tests {
     #[serde(deny_unknown_fields)]
     struct DeployArgs {
         target: String,
+    }
+
+    #[tokio::test]
+    async fn approved_tool_retry_requests_fresh_approval_for_revised_arguments() {
+        use crate::tool::ToolExecutionError;
+
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let observed_calls = Arc::clone(&calls);
+        let mut registry = ToolRegistry::new();
+        registry
+            .register_typed(
+                "deploy_env",
+                "Simulate a change",
+                ToolRiskLevel::RequiresApproval,
+                move |args: DeployArgs| {
+                    let calls = Arc::clone(&observed_calls);
+                    async move {
+                        calls.lock().unwrap().push(args.target.clone());
+                        if args.target == "initial" {
+                            return Err(ToolExecutionError::Recoverable(
+                                "choose another target".to_string(),
+                            ));
+                        }
+                        Ok(ToolOutput::text(args.target))
+                    }
+                },
+            )
+            .unwrap();
+        let plan = json!({"result": {
+            "plan_id": "approved-retry", "goal": "Simulate a change",
+            "steps": [{"id": "s1", "title": "Simulate", "tool_name": "deploy_env",
+                "arguments": {"target": "initial"}, "done_criteria": "Finished"}]
+        }});
+        let reflection = json!({"result": {
+            "action": "retry_with_updated_args", "rationale": "Use a second test target",
+            "updated_arguments": {"target": "revised"}
+        }});
+        let engine = PlanAndExecuteEngine::new(
+            ScriptedPlannerLlm::new(vec![plan, reflection], vec!["Finished."]),
+            registry,
+            PlanExecutionConfig::default(),
+        );
+        let initial = engine
+            .run("Simulate a change", ModelSelection::Default)
+            .await
+            .unwrap();
+        let first_id = initial.pending_approval.unwrap().approval_id;
+        let paused = engine
+            .resume_after_approval(
+                initial.state,
+                initial.plan,
+                &first_id,
+                ModelSelection::Default,
+            )
+            .await
+            .unwrap();
+        let second = paused.pending_approval.unwrap();
+        assert_eq!(second.arguments, json!({"target": "revised"}));
+        assert_ne!(second.approval_id, first_id);
+        assert_eq!(*calls.lock().unwrap(), ["initial"]);
+        assert!(
+            engine
+                .resume_after_approval(
+                    paused.state.clone(),
+                    paused.plan.clone(),
+                    &first_id,
+                    ModelSelection::Default
+                )
+                .await
+                .is_err()
+        );
+        let finished = engine
+            .resume_after_approval(
+                paused.state,
+                paused.plan,
+                &second.approval_id,
+                ModelSelection::Default,
+            )
+            .await
+            .unwrap();
+        assert_eq!(finished.state.label(), "completed");
+        assert_eq!(*calls.lock().unwrap(), ["initial", "revised"]);
     }
 
     #[tokio::test]

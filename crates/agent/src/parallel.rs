@@ -2,7 +2,7 @@ use crate::planner::{ExecutionPlan, PlanStep, PlannerError};
 use crate::registry::ToolRegistry;
 use crate::tool::ToolRiskLevel;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -140,6 +140,14 @@ impl ParallelStepRunner {
         &self,
         steps: &[PlanStep],
     ) -> Result<ParallelWaveSummary, ParallelRunError> {
+        self.run_wave_with_results(steps, |_| {}).await
+    }
+
+    pub(crate) async fn run_wave_with_results(
+        &self,
+        steps: &[PlanStep],
+        mut observe: impl FnMut(&ParallelStepResult),
+    ) -> Result<ParallelWaveSummary, ParallelRunError> {
         if steps.is_empty() {
             return Ok(ParallelWaveSummary {
                 results: Vec::new(),
@@ -199,11 +207,7 @@ impl ParallelStepRunner {
                     .await
                     .expect("parallel runner semaphore should stay open");
                 let started = Instant::now();
-                let args = if step_spec.arguments.is_null() {
-                    json!({})
-                } else {
-                    step_spec.arguments.clone()
-                };
+                let args = step_spec.tool_arguments();
 
                 let outcome =
                     match tokio::time::timeout(step_timeout, reg.execute(&tool_name, args)).await {
@@ -257,6 +261,7 @@ impl ParallelStepRunner {
                     "Parallel read-only step degraded cleanly"
                 );
             }
+            observe(&res);
             slots[idx] = Some(res);
         }
 
@@ -300,6 +305,7 @@ mod tests {
     use super::*;
     use crate::tool::ToolOutput;
     use schemars::JsonSchema;
+    use serde_json::json;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[derive(Debug, Deserialize, JsonSchema)]

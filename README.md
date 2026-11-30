@@ -195,6 +195,9 @@ docker compose up -d --build
 | **POST** | `/api/conversations/{id}/chat/stream` | **核心 SSE 流式对话（支持 `use_rag: true` 首包推送 `citations` + 即时取消 + 落库）** |
 | **POST** | `/api/chat/rag/stream` | 无状态 RAG SSE 流式问答（`citations` → `delta` → `done`） |
 | **POST** | `/api/agent/chat/stream` | 流式工具调用，支持按请求启用长期记忆 |
+| **POST** | `/api/agent/runs/stream` | 流式发送执行计划、步骤状态和人工审批请求 |
+| **GET** | `/api/agent/runs/{id}` | 查询运行状态、已执行步骤和待审批请求 |
+| **POST** | `/api/agent/runs/{id}/approve`、`/api/agent/runs/{id}/reject` | 对指定 `approval_id` 批准恢复或拒绝本次运行 |
 | **POST** | `/api/analyze` | 强类型 JSON Schema 结构化深度分析 |
 | **POST** | `/api/documents/parse` | 单文档 Markdown / Rust / TS / TSX / Python AST 解析与 Blake3 指纹 |
 | **POST** | `/api/documents/parse-batch` | Rayon 并行批量文档解析 |
@@ -206,6 +209,8 @@ docker compose up -d --build
 `/api/agent/chat/stream` 可接收可选的 `memory` 对象。客户端生成并私下保存随机 UUID v4，在 `memory.key` 中复用它，即可跨对话召回该密钥下的相关记忆。只有同时传入 `memory.remember: true` 时，服务端才会在成功回答后尝试从本次用户消息提取偏好、项目约束或历史决策。相同文本按 Blake3 指纹去重。省略 `memory` 即关闭读写。
 
 长期记忆使用服务端配置的结构化输出模型和 `1536` 维 embedding。传入 `remember: true` 会把当前消息提交给配置的 LLM 进行提取。切换 embedding 模型后，召回只使用与当前模型匹配的记录。
+
+工作台的 **Agent 模式** 会实时显示计划、并行的只读步骤和已处理的步骤数。遇到需要审批的工具时，先查看工具名和完整参数，再选择批准执行或拒绝并结束。同一个浏览器标签页刷新后可从数据库恢复最近一次运行和待审批项。
 
 ---
 

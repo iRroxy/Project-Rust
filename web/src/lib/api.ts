@@ -1,5 +1,8 @@
 import type {
+  AgentApprovalDecision,
   AgentHistoryTurn,
+  AgentRunEvent,
+  AgentRunSnapshot,
   AgentStreamDonePayload,
   AgentToolCallEvent,
   AgentToolResultEvent,
@@ -56,6 +59,21 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 }
 
 export const api = {
+  getAgentRun: (id: string, signal?: AbortSignal) =>
+    request<AgentRunSnapshot>(`/api/agent/runs/${encodeURIComponent(id)}`, { signal }),
+
+  decideAgentRun: (
+    id: string,
+    approvalId: string,
+    decision: AgentApprovalDecision,
+    tier: ModelTier,
+    signal?: AbortSignal,
+  ) => request<AgentRunSnapshot>(`/api/agent/runs/${encodeURIComponent(id)}/${decision}`, {
+    method: "POST",
+    body: JSON.stringify({ approval_id: approvalId, ...(decision === "approve" ? { tier } : {}) }),
+    signal,
+  }),
+
   getModels: (signal?: AbortSignal) => request<ModelsInfo>("/api/models", { signal }),
 
   listConversations: (signal?: AbortSignal) =>
@@ -320,6 +338,47 @@ export async function streamAgentChat(
 
       return false;
     }
+  );
+}
+
+export async function streamAgentRun(
+  goal: string,
+  tier: ModelTier,
+  signal: AbortSignal,
+  onEvent: (event: AgentRunEvent) => void,
+  onError: (error: Error) => void,
+): Promise<void> {
+  let terminal = false;
+  await postAndConsumeSse(
+    `${API_BASE}/api/agent/runs/stream`,
+    { goal, tier },
+    signal,
+    () => terminal,
+    onError,
+    (block) => {
+      const frame = parseSseBlock(block);
+      if (!frame) return false;
+      const { eventType, data } = frame;
+      switch (eventType) {
+        case "run_started":
+        case "plan":
+        case "step_started":
+        case "step_completed":
+        case "approval_required":
+        case "done":
+          onEvent({ type: eventType, data: JSON.parse(data) } as AgentRunEvent);
+          terminal = eventType === "approval_required" || eventType === "done";
+          break;
+        case "delta":
+          onEvent({ type: "delta", data: parseDeltaPayload(data) });
+          break;
+        case "error":
+          terminal = true;
+          onError(new Error(parseSseErrorMessage(data)));
+          break;
+      }
+      return terminal;
+    },
   );
 }
 

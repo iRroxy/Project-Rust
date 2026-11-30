@@ -296,3 +296,55 @@ export interface AgentHistoryTurn {
   role: "user" | "assistant";
   content: string;
 }
+
+export interface AgentPlan {
+  plan_id: string;
+  steps: { id: string; title: string; tool_name?: string | null; depends_on: string[] }[];
+}
+
+export type AgentRunStatus = "idle" | "planning" | "executing" | "reflecting" |
+  "awaiting_approval" | "completed" | "failed" | "cancelled";
+
+export interface AgentRunStep {
+  step_id: string;
+  status: "running" | "awaiting_approval" | "completed" | "failed" | "rejected";
+  output?: string | null;
+  duration_ms?: number;
+  parallel?: boolean;
+}
+
+export interface AgentApproval {
+  run_id: string;
+  approval_id: string;
+  step_id: string;
+  tool_name: string;
+  arguments: unknown;
+  reason: string;
+}
+
+export interface AgentRunSnapshot {
+  run: {
+    id: string;
+    goal: string;
+    status: AgentRunStatus;
+    plan_json: AgentPlan | null;
+    final_answer: string | null;
+    error_message: string | null;
+  };
+  steps: AgentRunStep[];
+  pending_approval: (Omit<AgentApproval, "approval_id" | "arguments"> & {
+    id: string;
+    arguments_json: unknown;
+  }) | null;
+}
+
+export type AgentApprovalDecision = "approve" | "reject";
+
+export type AgentRunEvent =
+  | { type: "run_started"; data: { run_id: string } }
+  | { type: "plan"; data: AgentPlan }
+  | { type: "step_started"; data: { step_id: string; parallel: boolean } }
+  | { type: "step_completed"; data: AgentRunStep }
+  | { type: "approval_required"; data: AgentApproval }
+  | { type: "delta"; data: string }
+  | { type: "done"; data: { run_id: string; status: AgentRunStatus; reason?: string } };
