@@ -132,7 +132,7 @@
     2. 实现强类型 JSON-RPC 2.0 请求/响应/通知/错误码（`-32700`, `-32600`, `-32601`, `-32602`, `-32603`）与 MCP 协议结构体。
   - **验收 Commit**：`git commit -m "feat(mcp): init ai-mcp crate with JSON-RPC 2.0 and MCP protocol types"`
 
-- [ ] **Day 76：实现 Stdio 传输层与独立二进制 `ai-mcp-stdio`**
+- [x] **Day 76：实现 Stdio 传输层与独立二进制 `ai-mcp-stdio`**
   - **10 min 速览**：掌握 Stdio MCP 服务器的铁律——`stdout` 只能输出合法 JSON-RPC 行帧，所有 `tracing` 日志必须严格输出到 `stderr`。
   - **30 min 实战**：
     1. 实现异步 `StdioTransport`（基于 `tokio::io::BufReader` + `stdout` 互斥写入）。
