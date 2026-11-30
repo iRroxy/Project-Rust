@@ -153,7 +153,7 @@
     2. 支持可选 `MCP_AUTH_TOKEN` Bearer 校验（生产环境默认要求配置）。
   - **验收 Commit**：`git commit -m "feat(server): mount authenticated MCP HTTP/SSE endpoint on Axum"`
 
-- [ ] **Day 79：实现轻量级 MCP Client 适配器接入 `ToolRegistry`**
+- [x] **Day 79：实现轻量级 MCP Client 适配器接入 `ToolRegistry`**
   - **10 min 速览**：让自研 Agent 既能当 MCP Server 被别人用，也能当 MCP Client 动态挂载外部工具。
   - **30 min 实战**：
     1. 实现 `McpToolAdapter`：拉取远端/子进程 MCP Server 的 `tools/list`，自动注册为 `ToolRegistry` 中的 `Tool`。

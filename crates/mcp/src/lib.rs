@@ -1,9 +1,13 @@
+pub mod client;
 pub mod jsonrpc;
 pub mod knowledge;
 pub mod protocol;
 pub mod server;
 pub mod stdio;
 
+pub use client::{
+    McpClient, McpClientError, McpMountError, McpToolAdapter, StdioMcpClient, mount_mcp_tools,
+};
 pub use jsonrpc::{
     INTERNAL_ERROR, INVALID_PARAMS, INVALID_REQUEST, JSONRPC_VERSION, JsonRpcError, JsonRpcRequest,
     JsonRpcResponse, METHOD_NOT_FOUND, PARSE_ERROR, RequestId, SERVER_NOT_INITIALIZED,
