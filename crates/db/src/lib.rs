@@ -3,6 +3,7 @@ pub mod chunks;
 pub mod conversations;
 pub mod message;
 pub mod models;
+pub mod tenants;
 pub mod user_memories;
 
 pub use agent_runs::{
@@ -19,6 +20,11 @@ pub use chunks::{
 pub use sqlx::PgPool;
 use sqlx::postgres::PgPoolOptions;
 use std::time::Duration;
+pub use tenants::{
+    ApiKeyAuthRecord, ApiKeyRecord, DEFAULT_FREE_RPM_LIMIT, DEFAULT_FREE_STARTER_TOKENS,
+    DEFAULT_TENANT_ID, TenantRecord, TenantRepoError, TenantRepository, TenantSignupResult,
+    TokenLedgerEntry, UserRecord,
+};
 
 /// Embedded SQLx migrator pointing at the workspace `migrations/` directory.
 pub static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("../../migrations");
