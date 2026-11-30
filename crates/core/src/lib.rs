@@ -4,6 +4,7 @@ pub mod embedding_pipeline;
 pub mod hybrid_search;
 pub mod llm;
 pub mod provider;
+pub mod query_rewrite;
 pub mod report;
 pub mod rrf;
 
@@ -28,6 +29,10 @@ pub use llm::LlmClient;
 pub use provider::{
     ModelProvider, ModelProviderExt, ModelRouter, ModelSelection, ModelSelectionError, ModelTier,
     TokenStream,
+};
+pub use query_rewrite::{
+    DEFAULT_REWRITE_HISTORY_TURNS, DEFAULT_REWRITE_MAX_TURN_CHARS, DEFAULT_REWRITE_TIMEOUT,
+    QueryRewriteDecision, QueryRewriteOutcome, QueryRewriter, QueryRewriterConfig, RetrievalIntent,
 };
 pub use rrf::{DEFAULT_RRF_K, FusedChunk, rrf_contribution, rrf_merge};
 use serde::Serialize;

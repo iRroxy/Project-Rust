@@ -31,6 +31,8 @@ export interface RagRetrievalMeta {
   vector_candidates: number;
   keyword_candidates: number;
   retrieval_time_ms: number;
+  rewritten_query?: string;
+  retrieval_skipped?: boolean;
 }
 
 export interface StreamCitationsPayload extends RagRetrievalMeta {
@@ -43,6 +45,8 @@ export interface RagOptions {
   document_id?: string;
   max_context_tokens?: number;
   rrf_k?: number;
+  rewrite_query?: boolean;
+  auto_route?: boolean;
 }
 
 export interface Message {

@@ -5,8 +5,9 @@ use crate::{
 };
 use ai_core::{
     CitationMeta, ContextAssembler, DEFAULT_RRF_K, EmbeddingProvider, HybridSearchError,
-    HybridSearchRequest, HybridSearchService, KeywordRetriever, KeywordSearchParams, ModelTier,
-    RetrievedChunk, VectorRetriever, VectorSearchParams, llm::ChatMessage, provider::BoxFuture,
+    HybridSearchRequest, HybridSearchService, KeywordRetriever, KeywordSearchParams,
+    ModelSelection, ModelTier, QueryRewriter, QueryRewriterConfig, RetrievalIntent, RetrievedChunk,
+    VectorRetriever, VectorSearchParams, llm::ChatMessage, provider::BoxFuture,
 };
 use ai_db::{ChunkRepository, KeywordChunk, PgPool, SimilarChunk};
 use axum::{
@@ -159,6 +160,12 @@ pub struct RagOptions {
     pub max_context_tokens: Option<usize>,
     #[serde(default = "default_rag_rrf_k")]
     pub rrf_k: usize,
+    /// When true, rewrites multi-turn follow-up prompts into standalone search queries before retrieval.
+    #[serde(default)]
+    pub rewrite_query: bool,
+    /// When true, classifies retrieval intent and skips knowledge-base search for pure chitchat.
+    #[serde(default)]
+    pub auto_route: bool,
 }
 
 impl Default for RagOptions {
@@ -169,6 +176,8 @@ impl Default for RagOptions {
             document_id: None,
             max_context_tokens: None,
             rrf_k: DEFAULT_RRF_K,
+            rewrite_query: false,
+            auto_route: false,
         }
     }
 }
@@ -221,6 +230,10 @@ pub struct RagRetrievalMeta {
     pub vector_candidates: usize,
     pub keyword_candidates: usize,
     pub retrieval_time_ms: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rewritten_query: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retrieval_skipped: Option<bool>,
 }
 
 fn prompt_budget_error() -> AppError {
@@ -265,12 +278,51 @@ pub async fn retrieve_and_assemble_context<'history, 'text>(
         .fit_history(query, &[])
         .ok_or_else(prompt_budget_error)?;
 
+    let mut effective_query = query.to_string();
+    let mut rewritten_query = None;
+
+    if options.rewrite_query || options.auto_route {
+        let rewriter = QueryRewriter::new(
+            Arc::clone(&state.llm),
+            QueryRewriterConfig::default().with_skip_when_no_history(!options.auto_route),
+        );
+        let outcome = rewriter
+            .rewrite(query, prior_history, ModelSelection::Default)
+            .await;
+
+        if options.auto_route && outcome.intent == RetrievalIntent::DirectAnswer {
+            let (history, assembled) = assembler
+                .assemble_with_history(query, prior_history, &[])
+                .ok_or_else(prompt_budget_error)?;
+            let packet = StreamCitations {
+                citations: assembled.citations,
+                retrieval_meta: RagRetrievalMeta {
+                    total_context_tokens: assembled.total_context_tokens,
+                    available_context_budget: assembled.available_context_budget,
+                    dropped_chunks: assembled.dropped_chunks,
+                    truncated_chunks: assembled.truncated_chunks,
+                    vector_candidates: 0,
+                    keyword_candidates: 0,
+                    retrieval_time_ms: outcome.elapsed_ms,
+                    rewritten_query: None,
+                    retrieval_skipped: Some(true),
+                },
+            };
+            return Ok((assembled.system_prompt, history, packet));
+        }
+
+        if options.rewrite_query && outcome.rewritten {
+            rewritten_query = Some(outcome.effective_query.clone());
+            effective_query = outcome.effective_query;
+        }
+    }
+
     let channel_limit = options
         .top_k
         .saturating_mul(2)
         .clamp(DEFAULT_RAG_CHANNEL_LIMIT, ai_db::MAX_SEARCH_LIMIT);
 
-    let mut search_req = HybridSearchRequest::new(query)
+    let mut search_req = HybridSearchRequest::new(effective_query.as_str())
         .with_limits(channel_limit, channel_limit)
         .with_min_similarity(options.min_similarity);
     if let Some(doc_id) = options
@@ -300,6 +352,7 @@ pub async fn retrieve_and_assemble_context<'history, 'text>(
         dropped_chunks = assembled.dropped_chunks,
         truncated_chunks = assembled.truncated_chunks,
         retrieval_time_ms = search_result.total_time_ms,
+        rewritten = rewritten_query.is_some(),
         "Assembled RAG prompt context"
     );
 
@@ -313,6 +366,8 @@ pub async fn retrieve_and_assemble_context<'history, 'text>(
             vector_candidates: search_result.vector_candidate_count,
             keyword_candidates: search_result.keyword_candidate_count,
             retrieval_time_ms: search_result.total_time_ms,
+            rewritten_query,
+            retrieval_skipped: None,
         },
     };
     Ok((assembled.system_prompt, history, packet))
@@ -884,6 +939,160 @@ mod tests {
         let messages = upstream_body["messages"].as_array().unwrap();
         assert!(messages[0]["content"].as_str().unwrap().contains("[Doc 1:"));
         assert_messages_within_budget(messages, &budget);
+
+        server_task.abort();
+    }
+
+    struct RecordingKeywordRetriever {
+        hits: Vec<RetrievedChunk>,
+        queries: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl KeywordRetriever for RecordingKeywordRetriever {
+        fn search_keywords<'a>(
+            &'a self,
+            params: KeywordSearchParams,
+        ) -> BoxFuture<'a, Result<Vec<RetrievedChunk>, HybridSearchError>> {
+            let hits = self.hits.clone();
+            let queries = Arc::clone(&self.queries);
+            Box::pin(async move {
+                queries.lock().unwrap().push(params.query_text);
+                Ok(hits)
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn rag_chat_stream_supports_query_rewrite_and_auto_route_skip() {
+        use axum::response::IntoResponse;
+
+        let rewrite_decision = Arc::new(Mutex::new(json!({
+            "result": {
+                "intent": "retrieve",
+                "standalone_query": "pgvector HNSW m and ef_construction parameters",
+                "reason": "Resolved follow-up reference"
+            }
+        })));
+        let decision_clone = Arc::clone(&rewrite_decision);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let upstream = Router::new().route(
+            "/chat/completions",
+            post(move |Json(body): Json<serde_json::Value>| {
+                let decision_clone = Arc::clone(&decision_clone);
+                async move {
+                    if body["stream"].as_bool() != Some(true) {
+                        let content = decision_clone.lock().unwrap().to_string();
+                        return Json(json!({
+                            "choices": [{
+                                "finish_reason": "stop",
+                                "message": { "content": content }
+                            }]
+                        }))
+                        .into_response();
+                    }
+                    let sse = concat!(
+                        "data: {\"choices\":[{\"delta\":{\"content\":\"Answer [^1].\"}}]}\n\n",
+                        "data: [DONE]\n\n"
+                    );
+                    ([("content-type", "text/event-stream")], sse).into_response()
+                }
+            }),
+        );
+        let server_task = tokio::spawn(async move {
+            axum::serve(listener, upstream).await.unwrap();
+        });
+
+        let recorded_queries = Arc::new(Mutex::new(Vec::new()));
+        let chunk = sample_chunk(
+            "chunk-hnsw-params",
+            "docs/pgvector.md",
+            0,
+            "pgvector HNSW defaults to m=16 and ef_construction=64.",
+            0.92,
+            json!({ "file_path": "docs/pgvector.md" }),
+        );
+        let hybrid = HybridSearchService::new(
+            Arc::new(MockEmbeddingProvider::new(ai_db::EMBEDDING_DIMENSIONS)),
+            Arc::new(StaticVectorRetriever {
+                hits: vec![chunk.clone()],
+            }),
+            Arc::new(RecordingKeywordRetriever {
+                hits: vec![chunk],
+                queries: Arc::clone(&recorded_queries),
+            }),
+        );
+        let db = ai_db::connect_lazy("postgres://test:test@localhost:5432/test").unwrap();
+        let state = AppState::new(
+            test_config(format!("http://{addr}"), "test-rag-key".to_string()),
+            db,
+        )
+        .with_hybrid_search(hybrid);
+        let app = build_app(state);
+
+        // 1. `rewrite_query: true` rewrites follow-up query for retrieval and exposes `rewritten_query`.
+        let rewrite_req = Request::builder()
+            .method(Method::POST)
+            .uri("/api/chat/rag/stream")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({
+                    "prompt": "它的默认参数是多少？",
+                    "history": [
+                        {"role": "user", "content": "介绍一下 pgvector HNSW"},
+                        {"role": "assistant", "content": "HNSW 是一种图近邻索引。"}
+                    ],
+                    "rag": { "rewrite_query": true, "top_k": 2 }
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let resp = app.clone().oneshot(rewrite_req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let events = BodyDataStream::new(resp.into_body()).eventsource();
+        tokio::pin!(events);
+        let first = events.next().await.unwrap().unwrap();
+        let citations: StreamCitations = serde_json::from_str(&first.data).unwrap();
+        assert_eq!(
+            citations.retrieval_meta.rewritten_query.as_deref(),
+            Some("pgvector HNSW m and ef_construction parameters")
+        );
+        assert_eq!(citations.retrieval_meta.retrieval_skipped, None);
+        assert_eq!(
+            recorded_queries.lock().unwrap().as_slice(),
+            ["pgvector HNSW m and ef_construction parameters"]
+        );
+
+        // 2. `auto_route: true` with DirectAnswer skips retrieval completely.
+        *rewrite_decision.lock().unwrap() = json!({
+            "result": {
+                "intent": "direct_answer",
+                "standalone_query": "谢谢",
+                "reason": "Pure greeting"
+            }
+        });
+        let route_req = Request::builder()
+            .method(Method::POST)
+            .uri("/api/chat/rag/stream")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({
+                    "prompt": "谢谢",
+                    "rag": { "auto_route": true }
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let resp = app.oneshot(route_req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let events = BodyDataStream::new(resp.into_body()).eventsource();
+        tokio::pin!(events);
+        let first = events.next().await.unwrap().unwrap();
+        let citations: StreamCitations = serde_json::from_str(&first.data).unwrap();
+        assert!(citations.citations.is_empty());
+        assert_eq!(citations.retrieval_meta.retrieval_skipped, Some(true));
+        assert_eq!(recorded_queries.lock().unwrap().len(), 1);
 
         server_task.abort();
     }
