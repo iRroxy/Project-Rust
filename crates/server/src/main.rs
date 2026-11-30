@@ -1,4 +1,5 @@
 mod agent;
+mod agent_memory;
 mod conversations;
 mod documents;
 mod error;

@@ -213,7 +213,7 @@
     2. 实现 `POST /api/agent/runs/{id}/approve` 与 `/reject` 接口并编写端到端恢复测试。
   - **验收 Commit**：`git commit -m "feat(server): add human-in-the-loop approval pause and resume endpoints"`
 
-- [ ] **Day 87：实现用户长期记忆提取（Memory Extraction）与向量化检索归档**
+- [x] **Day 87：实现用户长期记忆提取（Memory Extraction）与向量化检索归档**
   - **10 min 速览**：区分短期会话窗口与长期结构化记忆（用户偏好、项目约束、历史决策），避免记忆污染与重复存储。
   - **30 min 实战**：
     1. 新增 `user_memories` 迁移（含 `vector(1536)` + Blake3 去重哈希）。

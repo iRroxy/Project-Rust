@@ -6,6 +6,7 @@ edition.workspace = true
 [dependencies]
 ai-core = { workspace = true }
 ai-parser = { workspace = true }
+anyhow = { workspace = true }
 jsonschema = { workspace = true }
 schemars = { workspace = true }
 serde = { workspace = true }
@@ -15,5 +16,4 @@ tokio = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
-anyhow = { workspace = true }
 axum = { workspace = true }

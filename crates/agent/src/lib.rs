@@ -1,5 +1,6 @@
 pub mod builtins;
 pub mod executor;
+pub mod memory;
 pub mod parallel;
 pub mod planner;
 pub mod registry;

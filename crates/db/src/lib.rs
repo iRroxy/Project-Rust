@@ -3,6 +3,7 @@ pub mod chunks;
 pub mod conversations;
 pub mod message;
 pub mod models;
+pub mod user_memories;
 
 pub use agent_runs::{
     AgentApprovalRecord, AgentRunDetail, AgentRunRecord, AgentRunRepoError, AgentRunRepository,

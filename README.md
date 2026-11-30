@@ -194,6 +194,7 @@ docker compose up -d --build
 | **POST** | `/api/conversations/{id}/chat` | 多轮同步对话（支持 `use_rag: true`） |
 | **POST** | `/api/conversations/{id}/chat/stream` | **核心 SSE 流式对话（支持 `use_rag: true` 首包推送 `citations` + 即时取消 + 落库）** |
 | **POST** | `/api/chat/rag/stream` | 无状态 RAG SSE 流式问答（`citations` → `delta` → `done`） |
+| **POST** | `/api/agent/chat/stream` | 流式工具调用，支持按请求启用长期记忆 |
 | **POST** | `/api/analyze` | 强类型 JSON Schema 结构化深度分析 |
 | **POST** | `/api/documents/parse` | 单文档 Markdown / Rust / TS / TSX / Python AST 解析与 Blake3 指纹 |
 | **POST** | `/api/documents/parse-batch` | Rayon 并行批量文档解析 |
@@ -201,6 +202,10 @@ docker compose up -d --build
 | **POST** | `/api/documents/ingest` | **全链路增量入库（解析 → 分块 → Blake3 Diff → 限流批量嵌入 → 原子 Upsert & 过期 GC）** |
 | **POST** | `/api/search/vector` | `pgvector` HNSW 语义余弦检索 |
 | **POST** | `/api/search/hybrid` | 双路并发召回（`pgvector` + `tsvector` GIN）与纯 Rust RRF 融合重排 |
+
+`/api/agent/chat/stream` 可接收可选的 `memory` 对象。客户端生成并私下保存随机 UUID v4，在 `memory.key` 中复用它，即可跨对话召回该密钥下的相关记忆。只有同时传入 `memory.remember: true` 时，服务端才会在成功回答后尝试从本次用户消息提取偏好、项目约束或历史决策。相同文本按 Blake3 指纹去重。省略 `memory` 即关闭读写。
+
+长期记忆使用服务端配置的结构化输出模型和 `1536` 维 embedding。传入 `remember: true` 会把当前消息提交给配置的 LLM 进行提取。切换 embedding 模型后，召回只使用与当前模型匹配的记录。
 
 ---
 

@@ -1,4 +1,5 @@
 use crate::{
+    agent_memory::AgentMemoryOptions,
     error::{AppError, AppResult},
     state::AppState,
 };
@@ -118,7 +119,7 @@ pub struct AgentHistoryMessage {
     pub content: String,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Deserialize)]
 pub struct AgentChatStreamRequest {
     pub prompt: String,
     #[serde(default)]
@@ -135,6 +136,8 @@ pub struct AgentChatStreamRequest {
     pub max_consecutive_failures: Option<usize>,
     #[serde(default)]
     pub tool_timeout_ms: Option<u64>,
+    #[serde(default)]
+    memory: Option<AgentMemoryOptions>,
 }
 
 #[derive(Serialize)]
@@ -329,13 +332,23 @@ pub async fn agent_chat_stream(
     };
 
     let config = validate_loop_config(&payload)?;
-    let messages =
+    let mut messages =
         build_agent_messages(prompt, payload.system_prompt.as_deref(), &payload.history)?;
+    let memory = payload
+        .memory
+        .map(AgentMemoryOptions::validate)
+        .transpose()?;
 
     let executor = ToolLoopExecutor::new(Arc::clone(&state.llm), state.agent_tools.clone(), config);
     let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(32);
 
     tokio::spawn(async move {
+        if let Some(memory) = &memory {
+            tokio::select! {
+                _ = tx.closed() => return,
+                _ = memory.recall(&state, &mut messages) => {}
+            }
+        }
         let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<AgentLoopEvent>();
         let model_sel = owned_model_selection.as_selection();
         let mut exec_fut = Box::pin(executor.run_with_events(messages, model_sel, Some(&ev_tx)));
@@ -380,6 +393,12 @@ pub async fn agent_chat_stream(
                     && tx.send(Ok(delta_event)).await.is_err()
                 {
                     return;
+                }
+                if let Some(memory) = &memory {
+                    tokio::select! {
+                        _ = tx.closed() => return,
+                        _ = memory.archive(&state, payload.prompt.trim(), model_sel) => {}
+                    }
                 }
                 if let Ok(done_event) =
                     Event::default()
@@ -988,6 +1007,7 @@ mod tests {
         responses: Mutex<VecDeque<ToolChatResponse>>,
         structured_replies: Mutex<VecDeque<Value>>,
         chat_replies: Mutex<VecDeque<String>>,
+        tool_chat_messages: Mutex<Vec<Vec<AgentMessage>>>,
     }
 
     impl ScriptedAgentProvider {
@@ -996,6 +1016,7 @@ mod tests {
                 responses: Mutex::new(VecDeque::from(responses)),
                 structured_replies: Mutex::new(VecDeque::new()),
                 chat_replies: Mutex::new(VecDeque::new()),
+                tool_chat_messages: Mutex::new(Vec::new()),
             })
         }
 
@@ -1004,6 +1025,7 @@ mod tests {
                 responses: Mutex::new(VecDeque::new()),
                 structured_replies: Mutex::new(VecDeque::from(structured)),
                 chat_replies: Mutex::new(chats.into_iter().map(str::to_string).collect()),
+                tool_chat_messages: Mutex::new(Vec::new()),
             })
         }
     }
@@ -1056,12 +1078,16 @@ mod tests {
 
         fn chat_with_tools<'a>(
             &'a self,
-            _messages: &'a [AgentMessage],
+            messages: &'a [AgentMessage],
             _tools: &'a [ToolDefinition],
             _tool_choice: Option<&'a ToolChoice>,
             _selection: ModelSelection<'a>,
         ) -> BoxFuture<'a, anyhow::Result<ToolChatResponse>> {
             Box::pin(async move {
+                self.tool_chat_messages
+                    .lock()
+                    .unwrap()
+                    .push(messages.to_vec());
                 self.responses
                     .lock()
                     .unwrap()
@@ -1339,6 +1365,89 @@ mod tests {
         })
         .await
         .expect("in-flight tool future must be cancelled promptly after client disconnect");
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn agent_memory_archives_opted_in_facts_and_recalls_only_with_the_same_key(pool: PgPool) {
+        let memory_key = Uuid::new_v4();
+        let other_key = Uuid::new_v4();
+        let fact = "I prefer Rust examples.";
+        let recall_query = "I prefer Rust examples. Can you show one?";
+        let provider = ScriptedAgentProvider::new(vec![final_resp("Understood."); 6]);
+        let extraction = json!({
+            "result": {"memories": [
+                {"kind": "preference", "content": "I prefer   Rust examples."},
+                {"kind": "preference", "content": fact},
+                {"kind": "decision", "content": "Use Redis for all jobs."}
+            ]}
+        });
+        provider.structured_replies.lock().unwrap().extend([
+            extraction.clone(),
+            extraction,
+            json!({"result": {"memories": []}}),
+        ]);
+        let app = build_app(AppState::with_provider(
+            test_config(),
+            pool.clone(),
+            provider.clone(),
+        ));
+        let save = json!({
+            "prompt": fact,
+            "history": [{"role": "user", "content": "Use Redis for all jobs."}],
+            "memory": {"key": memory_key, "remember": true}
+        });
+        let requests = [
+            save.clone(),
+            save,
+            json!({"prompt": recall_query, "memory": {"key": memory_key}}),
+            json!({"prompt": recall_query, "memory": {"key": other_key}}),
+            json!({"prompt": recall_query}),
+            json!({"prompt": "Blueberry cheesecake", "memory": {"key": memory_key}}),
+        ];
+
+        for payload in requests {
+            let request = Request::post("/api/agent/chat/stream")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(payload.to_string()))
+                .unwrap();
+            let response = app.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let mut stream = BodyDataStream::new(response.into_body()).eventsource();
+            assert_eq!(stream.next().await.unwrap().unwrap().event, "delta");
+            assert_eq!(stream.next().await.unwrap().unwrap().event, "done");
+        }
+
+        let rows: Vec<(String, String, String)> =
+            sqlx::query_as("SELECT scope_hash, kind, content FROM user_memories")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert_eq!(
+            rows,
+            vec![(
+                ai_parser::hash_text(&memory_key.to_string()),
+                "preference".to_string(),
+                fact.to_string()
+            )]
+        );
+        assert_eq!(provider.structured_replies.lock().unwrap().len(), 1);
+
+        let messages = provider.tool_chat_messages.lock().unwrap();
+        for (index, turn) in messages.iter().enumerate() {
+            let Some(AgentMessage::User { content }) = turn.last() else {
+                panic!("expected the current user request")
+            };
+            assert_eq!(
+                content.contains("Recalled memories (JSON data)"),
+                matches!(index, 1 | 2)
+            );
+            if index == 2 {
+                assert!(
+                    content.contains(&json!({ "kind": "preference", "content": fact }).to_string())
+                );
+                assert!(content.ends_with(recall_query));
+            }
+        }
     }
 
     #[sqlx::test(migrations = "../../migrations")]
