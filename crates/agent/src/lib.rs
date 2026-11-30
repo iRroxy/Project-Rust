@@ -1,5 +1,6 @@
 pub mod builtins;
 pub mod executor;
+pub mod planner;
 pub mod registry;
 pub mod state_machine;
 pub mod tool;
@@ -13,6 +14,11 @@ pub use builtins::{
 pub use executor::{
     AgentLoopEvent, DEFAULT_MAX_CONSECUTIVE_FAILURES, DEFAULT_MAX_STEPS, ToolCallRecord,
     ToolCallStatus, ToolLoopConfig, ToolLoopError, ToolLoopExecutor, ToolLoopResult,
+};
+pub use planner::{
+    DEFAULT_MAX_REFLECTIONS, ExecutionPlan, MAX_PLAN_STEPS, PlanAndExecuteEngine,
+    PlanExecutionConfig, PlanExecutionOutcome, PlanStep, PlannerError, ReflectionAction,
+    ReflectionDecision,
 };
 pub use registry::{DEFAULT_TOOL_TIMEOUT, ToolRegistry};
 pub use state_machine::{

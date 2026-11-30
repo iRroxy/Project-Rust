@@ -185,7 +185,7 @@
     2. 编写状态机转移表单元测试，验证所有合法与非法转移。
   - **验收 Commit**：`git commit -m "feat(agent): implement deterministic enum-based AgentState machine"`
 
-- [ ] **Day 83：实现 Plan-and-Execute 规划器与单步反思重规划**
+- [x] **Day 83：实现 Plan-and-Execute 规划器与单步反思重规划**
   - **10 min 速览**：学习将复杂用户目标拆分为结构化步骤计划（`ExecutionPlan`），并在单步失败时触发有限次反思修正。
   - **30 min 实战**：
     1. 使用 `chat_structured` 生成强类型 `ExecutionPlan`（步骤列表、依赖关系与完成标准）。
