@@ -1,10 +1,51 @@
+use ai_core::TokenStream;
 use axum::response::{
     Sse,
     sse::{Event, KeepAlive},
 };
 use std::{convert::Infallible, time::Duration};
 use tokio::sync::mpsc;
-use tokio_stream::{Stream, wrappers::ReceiverStream};
+use tokio_stream::{Stream, StreamExt, wrappers::ReceiverStream};
+
+type EventSender = mpsc::Sender<Result<Event, Infallible>>;
+
+/// Own the upstream so it is dropped before the caller persists a reply.
+pub async fn stream_reply(
+    tx: &EventSender,
+    mut upstream: TokenStream,
+    first_event: Option<Event>,
+) -> anyhow::Result<(String, bool)> {
+    let mut text = String::new();
+    if let Some(event) = first_event
+        && tx.send(Ok(event)).await.is_err()
+    {
+        return Ok((text, false));
+    }
+
+    loop {
+        let next = tokio::select! {
+            biased;
+            _ = tx.closed() => return Ok((text, false)),
+            next = upstream.next() => next,
+        };
+        let Some(chunk) = next else {
+            return Ok((text, true));
+        };
+        let chunk = chunk?;
+        text.push_str(&chunk);
+        let event = Event::default().event("delta").json_data(&chunk)?;
+        if tx.send(Ok(event)).await.is_err() {
+            return Ok((text, false));
+        }
+    }
+}
+
+pub async fn send_reply_error(tx: &EventSender) {
+    let event = Event::default().event("error").data(
+        r#"{"error":{"code":"INTERNAL_ERROR","message":"Unable to complete streaming reply"}}"#,
+    );
+    let _ = tx.send(Ok(event)).await;
+}
 
 pub async fn demo() -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
     let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(4);

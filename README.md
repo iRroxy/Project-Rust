@@ -97,13 +97,13 @@ flowchart TD
 3. **PostgreSQL 17 混合存储底座 (`crates/db`)**：
    - `pgvector` HNSW 索引（`vector(1536)` + 余弦距离 `<=>`）与 `GENERATED ALWAYS AS (to_tsvector('simple', content)) STORED` + GIN 倒排索引同库共存，零额外部署运维负担。
    - `ChunkRepository::batch_insert_chunks` 采用 `UNNEST(...)` + `ON CONFLICT (document_id, content_hash) DO UPDATE` 批量原子写入，并在 Rust 层预去重避免 PostgreSQL `SQLSTATE 21000`。
-   - **Blake3 增量同步与自动垃圾回收 (GC)**：`ChunkRepository::sync_document_chunks` 与 `clean_stale_chunks` 在单个事务内跳过未变更 Chunk 的重复 Embedding、刷新行号/位置元数据并彻底清除过期 Chunk，杜绝知识库脏数据。
+   - **Blake3 增量同步与自动垃圾回收 (GC)**：同步按内容哈希和 Embedding 配置复用向量，并在事务中刷新元数据、删除旧区块和确认目标区块齐全；向量检索也按当前 Embedding 配置过滤，避免跨模型混检。更换 Embedding 模型后重新导入文档即可更新向量，旧版本未记录模型的向量也会在首次重新导入时更新。
 4. **双路并发召回 + 纯 Rust RRF 融合重排 + 防爆窗上下文组装**：
    - `HybridSearchService` 使用 `tokio::join!` 零等待并发执行向量与关键词双路召回，支持单路容错降级与分路耗时遥测。
    - 纯 Rust `rrf_merge` 按公式 $RRF(d) = \sum_{m \in M} \frac{1}{k + r_m(d)}$（默认 $k = 60$）对双路排名做无尺度依赖融合重排，并通过 200 轮随机属性测试验证单调性、通道对称性与去重不变量。
-   - `ContextAssembler` 结合 `TokenCounter` 精确扣除系统提示词、历史会话与预留回复预算，按 RRF 优先级注入 `[Doc N: Title (Lstart-Lend)]` 块，并在边界处做 UTF-8 安全 BPE 截断，严格保证总提示词永不超出 Context Window。
+   - RAG 按配置的 BPE 预算保留最近的对话历史，预留回复空间，并按 RRF 优先级加入可容纳的文档片段。当前问题本身超出预算时返回 HTTP 400。
 5. **带溯源引用的 SSE 流式协议与前端交互抽屉**：
-   - 后端在 SSE 首包推送 `event: citations`（携带 `Vec<CitationMeta>`、上下文 Token 预算与检索耗时），随后流式推送带 `[^1]`、`[^2]` 标记的 `event: delta`，尾包 `event: done` 汇总实际被引用的角标索引。
+   - 后端在 SSE 首包推送 `event: citations`（携带 `Vec<CitationMeta>`、上下文 Token 预算与检索耗时），随后流式推送带 `[^1]`、`[^2]` 标记的 `event: delta`，尾包 `event: done` 汇总实际被引用的角标索引。会话式 RAG 随助手消息保存引用快照，重新打开会话后仍可查看来源。
    - Next.js 工作台新增「知识库 RAG」模式，将正文内有效 `[^N]` 渲染为可点击数字角标（自动跳过代码块），点击后滑出无障碍侧边抽屉（桌面端右侧抽屉 / 移动端底部 Sheet），展示文件路径、代码行号、RRF/余弦/BM25 得分与带行号的原始片段。
 
 ---
@@ -115,11 +115,11 @@ flowchart TD
 | 压测维度 | 测试规模 / 配置 | 实测指标 |
 | :--- | :--- | :--- |
 | **100 文件全量解析 + BPE 切块** | 50 Rust + 35 Markdown + 10 TS + 5 Python（4,740 行 / 142.6 KB → 515 Chunks / 64,625 Tokens） | **73.55 ms**（**7,002 chunks/s**，Rayon 并行） |
-| **高并发批量 Embedding 管道** | 515 Chunks，1536 维，Batch=32，Semaphore 并发=8（本地管道开销） | **1.32 ms**（17 batches，389,768 chunks/s） |
+| **高并发批量 Embedding 管道** | 515 Chunks，1536 维，Batch=32，Semaphore 并发=8（本地 Mock Embedding） | **1.32 ms**（17 batches，389,768 chunks/s） |
 | **纯 Rust RRF 融合重排** | 1,000 次迭代，50 向量 + 50 关键词候选融合 Top-10（$k=60$） | **p50 = 150.7 µs** \| p95 = 175.7 µs \| p99 = 234.8 µs |
-| **32 路并发双路检索 + RRF** | 32 并发查询，向量通道 + BM25 通道并发 `tokio::join!` | 向量 p50 = **0.82 ms** \| 关键词 p50 = **0.16 ms** \| 混合+RRF p50 = **1.23 ms** |
+| **32 路并发双路检索 + RRF** | 32 并发查询，内存向量检索 + 内存 BM25，通过 `tokio::join!` 并发调度 | 向量 p50 = **0.82 ms** \| 关键词 p50 = **0.16 ms** \| 混合+RRF p50 = **1.23 ms** |
 | **Token 预算感知上下文组装** | 8192 Window，精确 BPE 计数 + `[Doc N]` 格式化 + `CitationMeta` 提取 | **p50 = 1.66 ms** \| p99 = 2.22 ms |
-| **32 路并发端到端 RAG SSE TTFT** | 全链路：双路召回 → RRF → 上下文组装 → HTTP SSE 首字输出 | **p50 = 17.45 ms** \| p99 = 29.03 ms \| **1,080.4 QPS** |
+| **32 路并发端到端 RAG SSE TTFT** | 内存双路召回 → RRF → 上下文组装 → 本地模拟模型 HTTP SSE 首字 | **p50 = 17.45 ms** \| p99 = 29.03 ms \| **1,080.4 QPS** |
 | **全链路堆内存曲线** | 100 文件索引 + 515 × 1536 维向量 + 32 路并发查询 | 索引后 **22.78 MB** \| 全程峰值 **26.63 MB** |
 | **网关常驻内存（Month 1）** | 生产空载 / 10 路并发 SSE 长连接 | 空载 **~15 MB** \| 10 路并发峰值 **~16.9 MB** |
 
@@ -220,9 +220,9 @@ docker compose up -d --build
   - `BatchEmbeddingPipeline` enforces strict upstream concurrency with `tokio::sync::Semaphore`, permit-free exponential backoff + jitter, and `Retry-After` handling.
   - Atomic PostgreSQL `UNNEST` bulk upserts (`ON CONFLICT (document_id, content_hash) DO UPDATE`) paired with **Blake3 incremental diffing & stale-chunk GC** (`ChunkRepository::sync_document_chunks` / `clean_stale_chunks`)—skipping unchanged chunks and purging obsolete vectors in a single transaction.
 - **Concurrent Dual-Channel Hybrid Search, Pure-Rust RRF & Budget-Aware Context Assembly**:
-  - `HybridSearchService` executes dense `pgvector` HNSW search and PostgreSQL `tsvector`/GIN BM25-style keyword search concurrently via `tokio::join!` with single-channel graceful degradation.
+  - `HybridSearchService` executes dense `pgvector` HNSW search (scoped to the active embedding identity) and PostgreSQL `tsvector`/GIN BM25-style keyword search concurrently via `tokio::join!` with single-channel graceful degradation.
   - Pure-Rust Reciprocal Rank Fusion (`rrf_merge`, default `k = 60`) merges heterogeneous ranks without fragile score normalization, verified by 200-trial randomized property tests.
-  - `ContextAssembler` injects traceable `[Doc N: Title (Lstart-Lend)]` provenance headers while strictly guaranteeing prompt tokens never overflow the model's context window (UTF-8 safe BPE boundary truncation).
+  - RAG fits recent history and retrieved sources within the configured BPE budget, rejects oversized queries, and adds traceable `[Doc N: Title (Lstart-Lend)]` labels.
 - **Grounded SSE Citations Protocol & Interactive Source Drawer (`ai-server` + `web`)**:
   - Emits `event: citations` (structured `CitationMeta[]` + token budget & latency telemetry) before `event: delta` tokens stream, and confirms referenced `[^N]` markers in `event: done`.
   - Instant upstream LLM cancellation via `tokio::select!` on client disconnect/abort, saving token spend while persisting partial output safely with `[Interrupted]`.

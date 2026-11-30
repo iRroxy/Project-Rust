@@ -90,12 +90,14 @@ pub async fn vector_search(
     let embed_time_ms = embed_started.elapsed().as_secs_f64() * 1000.0;
 
     let search_started = Instant::now();
+    let embedding_identity = state.embeddings.embedding_identity();
     let hits = ChunkRepository::search_similar_chunks_filtered(
         &state.db,
         &query_vector,
         payload.top_k,
         payload.min_similarity,
         payload.document_id.as_deref(),
+        Some(embedding_identity.as_str()),
     )
     .await?;
     let search_time_ms = search_started.elapsed().as_secs_f64() * 1000.0;
@@ -359,9 +361,28 @@ mod tests {
                 embedding,
             });
         }
-        ChunkRepository::batch_insert_chunks(&pool, &chunks)
+        let identity = provider.embedding_identity();
+        ChunkRepository::batch_insert_chunks_with_identity(&pool, &chunks, Some(&identity))
             .await
             .unwrap();
+
+        let mismatched_text = "pgvector HNSW cosine vector search from stale embedding model";
+        let mismatched_chunk = NewDocumentChunk {
+            document_id: "docs/stale_model.md".to_string(),
+            chunk_index: 0,
+            content: mismatched_text.to_string(),
+            metadata: json!({ "path": "docs/stale_model.md" }),
+            content_hash: "h-stale-model".to_string(),
+            token_count: 16,
+            embedding: provider.embed_one(mismatched_text).await.unwrap(),
+        };
+        ChunkRepository::batch_insert_chunks_with_identity(
+            &pool,
+            &[mismatched_chunk],
+            Some("other-model-identity"),
+        )
+        .await
+        .unwrap();
 
         let app = search_router(state);
         let req = Request::builder()
@@ -383,6 +404,12 @@ mod tests {
         assert!(parsed.total_hits >= 1);
         assert_eq!(parsed.hits[0].document_id, "docs/pgvector.md");
         assert!(parsed.hits[0].similarity > 0.5);
+        assert!(
+            parsed
+                .hits
+                .iter()
+                .all(|hit| hit.document_id != "docs/stale_model.md")
+        );
     }
 
     #[tokio::test]

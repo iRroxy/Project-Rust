@@ -1,4 +1,4 @@
-use crate::models::Message;
+use crate::models::{ChatHistoryMessage, Message};
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -9,17 +9,29 @@ pub async fn save_message(
     content: &str,
     token_count: Option<i32>,
 ) -> Result<Message, sqlx::Error> {
+    save_message_with_metadata(pool, conversation_id, role, content, token_count, None).await
+}
+
+pub async fn save_message_with_metadata(
+    pool: &PgPool,
+    conversation_id: Uuid,
+    role: &str,
+    content: &str,
+    token_count: Option<i32>,
+    rag_metadata: Option<&serde_json::Value>,
+) -> Result<Message, sqlx::Error> {
     sqlx::query_as!(
         Message,
         r#"
-        INSERT INTO messages (conversation_id, role, content, token_count)
-        VALUES ($1, $2, $3, $4)
-        RETURNING id, conversation_id, role, content, token_count, created_at
+        INSERT INTO messages (conversation_id, role, content, token_count, rag_metadata)
+        VALUES ($1, $2, $3, $4, $5)
+        RETURNING id, conversation_id, role, content, token_count, created_at, rag_metadata
         "#,
         conversation_id,
         role,
         content,
-        token_count
+        token_count,
+        rag_metadata
     )
     .fetch_one(pool)
     .await
@@ -35,7 +47,7 @@ pub async fn get_recent_messages(
     let mut message = sqlx::query_as!(
         Message,
         r#"
-        SELECT id, conversation_id, role, content, token_count, created_at
+        SELECT id, conversation_id, role, content, token_count, created_at, rag_metadata
         FROM messages
         WHERE conversation_id = $1
         ORDER BY created_at DESC, id DESC
@@ -48,6 +60,29 @@ pub async fn get_recent_messages(
     .await?;
     message.reverse();
     Ok(message)
+}
+
+/// Lightweight history query for LLM context assembly; omits large `rag_metadata` snapshots.
+pub async fn get_recent_chat_history(
+    pool: &PgPool,
+    conversation_id: Uuid,
+    limit: i64,
+) -> Result<Vec<ChatHistoryMessage>, sqlx::Error> {
+    let mut messages: Vec<ChatHistoryMessage> = sqlx::query_as(
+        r#"
+        SELECT id, role, content
+        FROM messages
+        WHERE conversation_id = $1
+        ORDER BY created_at DESC, id DESC
+        LIMIT $2
+        "#,
+    )
+    .bind(conversation_id)
+    .bind(limit)
+    .fetch_all(pool)
+    .await?;
+    messages.reverse();
+    Ok(messages)
 }
 
 #[cfg(test)]

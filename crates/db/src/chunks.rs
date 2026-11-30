@@ -1,7 +1,7 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use sqlx::{FromRow, PgPool};
-use std::collections::{HashMap, HashSet};
+use sqlx::{Executor, FromRow, PgConnection, PgPool, Postgres};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 use thiserror::Error;
 use uuid::Uuid;
@@ -39,6 +39,9 @@ pub enum ChunkRepoError {
 
     #[error("embedding at chunk index {index} contains non-finite float values (NaN/Inf)")]
     NonFiniteEmbedding { index: usize },
+
+    #[error("document chunks changed during ingestion")]
+    StaleSyncPlan,
 
     #[error("database error: {0}")]
     Database(#[from] sqlx::Error),
@@ -376,6 +379,151 @@ fn deduplicate_chunks(chunks: &[NewDocumentChunk]) -> (Vec<&NewDocumentChunk>, u
     (unique, duplicates)
 }
 
+async fn upsert_chunk_batches(
+    conn: &mut PgConnection,
+    chunks: &[&NewDocumentChunk],
+    embedding_identity: Option<&str>,
+    mut persisted: Option<&mut Vec<StoredDocumentChunk>>,
+) -> Result<usize, ChunkRepoError> {
+    let mut sql = String::from(
+        r#"
+    INSERT INTO document_chunks (
+        document_id,
+        chunk_index,
+        content,
+        metadata,
+        content_hash,
+        token_count,
+        embedding,
+        embedding_identity
+    )
+    SELECT
+        u.document_id,
+        u.chunk_index,
+        u.content,
+        u.metadata,
+        u.content_hash,
+        u.token_count,
+        u.embedding::vector(1536),
+        $8::text
+    FROM UNNEST(
+        $1::text[],
+        $2::int4[],
+        $3::text[],
+        $4::jsonb[],
+        $5::text[],
+        $6::int4[],
+        $7::text[]
+    ) AS u(
+        document_id,
+        chunk_index,
+        content,
+        metadata,
+        content_hash,
+        token_count,
+        embedding
+    )
+    ON CONFLICT (document_id, content_hash) DO UPDATE
+    SET
+        chunk_index = EXCLUDED.chunk_index,
+        content     = EXCLUDED.content,
+        metadata    = EXCLUDED.metadata,
+        token_count = EXCLUDED.token_count,
+        embedding   = EXCLUDED.embedding,
+        embedding_identity = EXCLUDED.embedding_identity,
+        updated_at  = now()
+    "#,
+    );
+    if persisted.is_some() {
+        sql.push_str(
+            " RETURNING id, document_id, chunk_index, content, metadata, content_hash, \
+             token_count, created_at, updated_at",
+        );
+    }
+
+    let mut upserted_rows = 0;
+    for batch in chunks.chunks(DEFAULT_UPSERT_BATCH_SIZE) {
+        let mut document_ids = Vec::with_capacity(batch.len());
+        let mut chunk_indices = Vec::with_capacity(batch.len());
+        let mut contents = Vec::with_capacity(batch.len());
+        let mut metadatas = Vec::with_capacity(batch.len());
+        let mut content_hashes = Vec::with_capacity(batch.len());
+        let mut token_counts = Vec::with_capacity(batch.len());
+        let mut embeddings = Vec::with_capacity(batch.len());
+
+        for (idx, chunk) in batch.iter().enumerate() {
+            document_ids.push(chunk.document_id.as_str());
+            chunk_indices.push(chunk.chunk_index);
+            contents.push(chunk.content.as_str());
+            metadatas.push(chunk.metadata.clone());
+            content_hashes.push(chunk.content_hash.as_str());
+            token_counts.push(chunk.token_count);
+            embeddings.push(format_pgvector(
+                &chunk.embedding,
+                EMBEDDING_DIMENSIONS,
+                idx,
+            )?);
+        }
+
+        let query = sqlx::query(&sql)
+            .bind(&document_ids)
+            .bind(&chunk_indices)
+            .bind(&contents)
+            .bind(&metadatas)
+            .bind(&content_hashes)
+            .bind(&token_counts)
+            .bind(&embeddings)
+            .bind(embedding_identity);
+
+        if let Some(persisted) = &mut persisted {
+            let rows = query
+                .try_map(|row| StoredDocumentChunk::from_row(&row))
+                .fetch_all(&mut *conn)
+                .await?;
+            upserted_rows += rows.len();
+            persisted.extend(rows);
+        } else {
+            let result = query.execute(&mut *conn).await?;
+            upserted_rows += usize::try_from(result.rows_affected()).unwrap_or(batch.len());
+        }
+    }
+    Ok(upserted_rows)
+}
+
+fn require_non_empty<'a>(field: &str, value: &'a str) -> Result<&'a str, ChunkRepoError> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Err(ChunkRepoError::InvalidQuery(format!(
+            "{field} must not be empty"
+        )));
+    }
+    Ok(trimmed)
+}
+
+async fn lock_document(conn: &mut PgConnection, document_id: &str) -> Result<(), ChunkRepoError> {
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(document_id)
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
+async fn delete_stale_chunks<'e>(
+    executor: impl Executor<'e, Database = Postgres>,
+    document_id: &str,
+    valid_hashes: &[String],
+) -> Result<u64, ChunkRepoError> {
+    // With an empty array, ANY is false for every hash, deleting the whole document.
+    let result = sqlx::query(
+        "DELETE FROM document_chunks WHERE document_id = $1 AND NOT (content_hash = ANY($2::text[]))",
+    )
+    .bind(document_id)
+    .bind(valid_hashes)
+    .execute(executor)
+    .await?;
+    Ok(result.rows_affected())
+}
+
 /// Repository for bulk-ingesting and querying vectorized `document_chunks` in PostgreSQL.
 pub struct ChunkRepository;
 
@@ -389,6 +537,15 @@ impl ChunkRepository {
     pub async fn batch_insert_chunks(
         pool: &PgPool,
         chunks: &[NewDocumentChunk],
+    ) -> Result<BatchUpsertSummary, ChunkRepoError> {
+        Self::batch_insert_chunks_with_identity(pool, chunks, None).await
+    }
+
+    /// Bulk upsert document chunks while tagging each stored vector with `embedding_identity`.
+    pub async fn batch_insert_chunks_with_identity(
+        pool: &PgPool,
+        chunks: &[NewDocumentChunk],
+        embedding_identity: Option<&str>,
     ) -> Result<BatchUpsertSummary, ChunkRepoError> {
         if chunks.is_empty() {
             return Ok(BatchUpsertSummary {
@@ -404,107 +561,31 @@ impl ChunkRepository {
         }
 
         let (unique_chunks, deduplicated_count) = deduplicate_chunks(chunks);
+        let doc_ids: BTreeSet<&str> = unique_chunks
+            .iter()
+            .map(|c| c.document_id.as_str())
+            .collect();
+
         let mut tx = pool.begin().await?;
+        for doc_id in doc_ids {
+            lock_document(&mut tx, doc_id).await?;
+        }
         let mut persisted: Vec<StoredDocumentChunk> = Vec::with_capacity(unique_chunks.len());
 
-        for batch in unique_chunks.chunks(DEFAULT_UPSERT_BATCH_SIZE) {
-            let mut document_ids = Vec::with_capacity(batch.len());
-            let mut chunk_indices = Vec::with_capacity(batch.len());
-            let mut contents = Vec::with_capacity(batch.len());
-            let mut metadatas = Vec::with_capacity(batch.len());
-            let mut content_hashes = Vec::with_capacity(batch.len());
-            let mut token_counts = Vec::with_capacity(batch.len());
-            let mut embeddings = Vec::with_capacity(batch.len());
-
-            for (idx, chunk) in batch.iter().enumerate() {
-                document_ids.push(chunk.document_id.as_str());
-                chunk_indices.push(chunk.chunk_index);
-                contents.push(chunk.content.as_str());
-                metadatas.push(chunk.metadata.clone());
-                content_hashes.push(chunk.content_hash.as_str());
-                token_counts.push(chunk.token_count);
-                embeddings.push(format_pgvector(
-                    &chunk.embedding,
-                    EMBEDDING_DIMENSIONS,
-                    idx,
-                )?);
-            }
-
-            let rows: Vec<StoredDocumentChunk> = sqlx::query_as(
-                r#"
-                INSERT INTO document_chunks (
-                    document_id,
-                    chunk_index,
-                    content,
-                    metadata,
-                    content_hash,
-                    token_count,
-                    embedding
-                )
-                SELECT
-                    u.document_id,
-                    u.chunk_index,
-                    u.content,
-                    u.metadata,
-                    u.content_hash,
-                    u.token_count,
-                    u.embedding::vector(1536)
-                FROM UNNEST(
-                    $1::text[],
-                    $2::int4[],
-                    $3::text[],
-                    $4::jsonb[],
-                    $5::text[],
-                    $6::int4[],
-                    $7::text[]
-                ) AS u(
-                    document_id,
-                    chunk_index,
-                    content,
-                    metadata,
-                    content_hash,
-                    token_count,
-                    embedding
-                )
-                ON CONFLICT (document_id, content_hash) DO UPDATE
-                SET
-                    chunk_index = EXCLUDED.chunk_index,
-                    content     = EXCLUDED.content,
-                    metadata    = EXCLUDED.metadata,
-                    token_count = EXCLUDED.token_count,
-                    embedding   = EXCLUDED.embedding,
-                    updated_at  = now()
-                RETURNING
-                    id,
-                    document_id,
-                    chunk_index,
-                    content,
-                    metadata,
-                    content_hash,
-                    token_count,
-                    created_at,
-                    updated_at
-                "#,
-            )
-            .bind(&document_ids)
-            .bind(&chunk_indices)
-            .bind(&contents)
-            .bind(&metadatas)
-            .bind(&content_hashes)
-            .bind(&token_counts)
-            .bind(&embeddings)
-            .fetch_all(&mut *tx)
-            .await?;
-
-            persisted.extend(rows);
-        }
+        let upserted_rows = upsert_chunk_batches(
+            &mut tx,
+            &unique_chunks,
+            embedding_identity,
+            Some(&mut persisted),
+        )
+        .await?;
 
         tx.commit().await?;
 
         Ok(BatchUpsertSummary {
             input_count: chunks.len(),
             deduplicated_count,
-            upserted_rows: persisted.len(),
+            upserted_rows,
             chunks: persisted,
         })
     }
@@ -519,16 +600,18 @@ impl ChunkRepository {
         limit: usize,
         min_similarity: f32,
     ) -> Result<Vec<SimilarChunk>, ChunkRepoError> {
-        Self::search_similar_chunks_filtered(pool, query_vector, limit, min_similarity, None).await
+        Self::search_similar_chunks_filtered(pool, query_vector, limit, min_similarity, None, None)
+            .await
     }
 
-    /// Perform Top-K cosine similarity search with an optional `document_id` scope filter.
+    /// Perform Top-K cosine similarity search with optional `document_id` and `embedding_identity` filters.
     pub async fn search_similar_chunks_filtered(
         pool: &PgPool,
         query_vector: &[f32],
         limit: usize,
         min_similarity: f32,
         document_id: Option<&str>,
+        embedding_identity: Option<&str>,
     ) -> Result<Vec<SimilarChunk>, ChunkRepoError> {
         if limit == 0 {
             return Ok(Vec::new());
@@ -538,6 +621,7 @@ impl ChunkRepository {
         let clamped_limit =
             i64::try_from(limit.min(MAX_SEARCH_LIMIT)).unwrap_or(MAX_SEARCH_LIMIT as i64);
         let doc_filter = document_id.map(str::trim).filter(|s| !s.is_empty());
+        let identity_filter = embedding_identity.map(str::trim).filter(|s| !s.is_empty());
 
         // Ordering by `embedding <=> $1::vector(1536) ASC LIMIT $2` inside the CTE allows
         // PostgreSQL to utilize `idx_document_chunks_embedding_hnsw` (vector_cosine_ops),
@@ -558,6 +642,7 @@ impl ChunkRepository {
                     (embedding <=> $1::vector(1536))::float8 AS cosine_distance
                 FROM document_chunks
                 WHERE ($4::text IS NULL OR document_id = $4)
+                  AND ($5::text IS NULL OR embedding_identity = $5)
                 ORDER BY embedding <=> $1::vector(1536) ASC
                 LIMIT $2
             )
@@ -582,6 +667,7 @@ impl ChunkRepository {
         .bind(clamped_limit)
         .bind(max_distance)
         .bind(doc_filter)
+        .bind(identity_filter)
         .fetch_all(pool)
         .await?;
 
@@ -698,35 +784,29 @@ impl ChunkRepository {
         pool: &PgPool,
         document_id: &str,
     ) -> Result<u64, ChunkRepoError> {
-        let res = sqlx::query("DELETE FROM document_chunks WHERE document_id = $1")
-            .bind(document_id)
-            .execute(pool)
-            .await?;
-        Ok(res.rows_affected())
+        Self::clean_stale_chunks(pool, document_id, &[] as &[&str]).await
     }
 
     /// Fetch only the stored Blake3 `content_hash` values for a document (avoids transferring
     /// large `content` and `vector(1536)` columns during incremental diff checks).
+    /// When an embedding identity is supplied, legacy and other models' vectors are excluded.
     pub async fn list_chunk_hashes_by_document(
         pool: &PgPool,
         document_id: &str,
+        embedding_identity: Option<&str>,
     ) -> Result<Vec<String>, ChunkRepoError> {
-        let doc_id = document_id.trim();
-        if doc_id.is_empty() {
-            return Err(ChunkRepoError::InvalidQuery(
-                "document_id must not be empty".to_string(),
-            ));
-        }
+        let doc_id = require_non_empty("document_id", document_id)?;
 
         let hashes: Vec<String> = sqlx::query_scalar(
             r#"
             SELECT content_hash
             FROM document_chunks
-            WHERE document_id = $1
+            WHERE document_id = $1 AND ($2::text IS NULL OR embedding_identity = $2)
             ORDER BY chunk_index ASC, created_at ASC
             "#,
         )
         .bind(doc_id)
+        .bind(embedding_identity)
         .fetch_all(pool)
         .await?;
 
@@ -744,31 +824,14 @@ impl ChunkRepository {
         document_id: &str,
         valid_hashes: &[S],
     ) -> Result<u64, ChunkRepoError> {
-        let doc_id = document_id.trim();
-        if doc_id.is_empty() {
-            return Err(ChunkRepoError::InvalidQuery(
-                "document_id must not be empty".to_string(),
-            ));
-        }
+        let doc_id = require_non_empty("document_id", document_id)?;
 
         let normalized = normalize_valid_hashes(valid_hashes);
-        if normalized.is_empty() {
-            return Self::delete_chunks_by_document(pool, doc_id).await;
-        }
-
-        let res = sqlx::query(
-            r#"
-            DELETE FROM document_chunks
-            WHERE document_id = $1
-              AND NOT (content_hash = ANY($2::text[]))
-            "#,
-        )
-        .bind(doc_id)
-        .bind(&normalized)
-        .execute(pool)
-        .await?;
-
-        Ok(res.rows_affected())
+        let mut tx = pool.begin().await?;
+        lock_document(&mut tx, doc_id).await?;
+        let deleted = delete_stale_chunks(&mut *tx, doc_id, &normalized).await?;
+        tx.commit().await?;
+        Ok(deleted)
     }
 
     /// Atomically synchronize a document's chunks inside a single PostgreSQL transaction:
@@ -779,16 +842,13 @@ impl ChunkRepository {
     pub async fn sync_document_chunks<S: AsRef<str>>(
         pool: &PgPool,
         document_id: &str,
+        embedding_identity: &str,
         upsert_chunks: &[NewDocumentChunk],
         unchanged_updates: &[UnchangedChunkMetadata],
         valid_hashes: &[S],
     ) -> Result<IncrementalSyncSummary, ChunkRepoError> {
-        let doc_id = document_id.trim();
-        if doc_id.is_empty() {
-            return Err(ChunkRepoError::InvalidQuery(
-                "document_id must not be empty".to_string(),
-            ));
-        }
+        let doc_id = require_non_empty("document_id", document_id)?;
+        let embedding_identity = require_non_empty("embedding_identity", embedding_identity)?;
 
         for (idx, chunk) in upsert_chunks.iter().enumerate() {
             validate_chunk(idx, chunk)?;
@@ -822,156 +882,52 @@ impl ChunkRepository {
         let normalized_valid = normalize_valid_hashes(valid_hashes);
 
         let mut tx = pool.begin().await?;
-        let mut upserted_rows = 0_usize;
-
-        for batch in unique_upserts.chunks(DEFAULT_UPSERT_BATCH_SIZE) {
-            let mut document_ids = Vec::with_capacity(batch.len());
-            let mut chunk_indices = Vec::with_capacity(batch.len());
-            let mut contents = Vec::with_capacity(batch.len());
-            let mut metadatas = Vec::with_capacity(batch.len());
-            let mut content_hashes = Vec::with_capacity(batch.len());
-            let mut token_counts = Vec::with_capacity(batch.len());
-            let mut embeddings = Vec::with_capacity(batch.len());
-
-            for (idx, chunk) in batch.iter().enumerate() {
-                document_ids.push(chunk.document_id.as_str());
-                chunk_indices.push(chunk.chunk_index);
-                contents.push(chunk.content.as_str());
-                metadatas.push(chunk.metadata.clone());
-                content_hashes.push(chunk.content_hash.as_str());
-                token_counts.push(chunk.token_count);
-                embeddings.push(format_pgvector(
-                    &chunk.embedding,
-                    EMBEDDING_DIMENSIONS,
-                    idx,
-                )?);
-            }
-
-            let res = sqlx::query(
-                r#"
-                INSERT INTO document_chunks (
-                    document_id,
-                    chunk_index,
-                    content,
-                    metadata,
-                    content_hash,
-                    token_count,
-                    embedding
-                )
-                SELECT
-                    u.document_id,
-                    u.chunk_index,
-                    u.content,
-                    u.metadata,
-                    u.content_hash,
-                    u.token_count,
-                    u.embedding::vector(1536)
-                FROM UNNEST(
-                    $1::text[],
-                    $2::int4[],
-                    $3::text[],
-                    $4::jsonb[],
-                    $5::text[],
-                    $6::int4[],
-                    $7::text[]
-                ) AS u(
-                    document_id,
-                    chunk_index,
-                    content,
-                    metadata,
-                    content_hash,
-                    token_count,
-                    embedding
-                )
-                ON CONFLICT (document_id, content_hash) DO UPDATE
-                SET
-                    chunk_index = EXCLUDED.chunk_index,
-                    content     = EXCLUDED.content,
-                    metadata    = EXCLUDED.metadata,
-                    token_count = EXCLUDED.token_count,
-                    embedding   = EXCLUDED.embedding,
-                    updated_at  = now()
-                "#,
-            )
-            .bind(&document_ids)
-            .bind(&chunk_indices)
-            .bind(&contents)
-            .bind(&metadatas)
-            .bind(&content_hashes)
-            .bind(&token_counts)
-            .bind(&embeddings)
-            .execute(&mut *tx)
-            .await?;
-
-            upserted_rows += usize::try_from(res.rows_affected()).unwrap_or(batch.len());
-        }
+        // Serialize writes for this document, including when the document has no rows yet.
+        lock_document(&mut tx, doc_id).await?;
+        let upserted_rows =
+            upsert_chunk_batches(&mut tx, &unique_upserts, Some(embedding_identity), None).await?;
 
         // Refresh shifted chunk_index / metadata for unchanged chunks (keeping stored embeddings intact).
         let mut metadata_refreshed_rows = 0_u64;
-        if !unchanged_updates.is_empty() {
-            let mut seen_hashes = HashSet::with_capacity(unchanged_updates.len());
-            let mut dedup_updates = Vec::with_capacity(unchanged_updates.len());
-            for item in unchanged_updates {
-                if seen_hashes.insert(item.content_hash.as_str()) {
-                    dedup_updates.push(item);
-                }
-            }
+        let mut seen_hashes = HashSet::with_capacity(unchanged_updates.len());
+        let dedup_updates: Vec<_> = unchanged_updates
+            .iter()
+            .filter(|item| seen_hashes.insert(item.content_hash.as_str()))
+            .collect();
+        for batch in dedup_updates.chunks(DEFAULT_UPSERT_BATCH_SIZE) {
+            let hashes: Vec<&str> = batch.iter().map(|u| u.content_hash.as_str()).collect();
+            let indices: Vec<i32> = batch.iter().map(|u| u.chunk_index).collect();
+            let metadatas: Vec<serde_json::Value> =
+                batch.iter().map(|u| u.metadata.clone()).collect();
 
-            for batch in dedup_updates.chunks(DEFAULT_UPSERT_BATCH_SIZE) {
-                let hashes: Vec<&str> = batch.iter().map(|u| u.content_hash.as_str()).collect();
-                let indices: Vec<i32> = batch.iter().map(|u| u.chunk_index).collect();
-                let metadatas: Vec<serde_json::Value> =
-                    batch.iter().map(|u| u.metadata.clone()).collect();
-
-                let res = sqlx::query(
-                    r#"
-                    UPDATE document_chunks AS c
-                    SET
-                        chunk_index = u.chunk_index,
-                        metadata    = u.metadata,
-                        updated_at  = now()
-                    FROM UNNEST($2::text[], $3::int4[], $4::jsonb[])
-                        AS u(content_hash, chunk_index, metadata)
-                    WHERE c.document_id = $1
-                      AND c.content_hash = u.content_hash
-                      AND (
-                          c.chunk_index IS DISTINCT FROM u.chunk_index
-                          OR c.metadata IS DISTINCT FROM u.metadata
-                      )
-                    "#,
-                )
-                .bind(doc_id)
-                .bind(&hashes)
-                .bind(&indices)
-                .bind(&metadatas)
-                .execute(&mut *tx)
-                .await?;
-
-                metadata_refreshed_rows += res.rows_affected();
-            }
-        }
-
-        // Garbage-collect obsolete chunks atomically within the same transaction.
-        let stale_deleted_rows = if normalized_valid.is_empty() {
-            sqlx::query("DELETE FROM document_chunks WHERE document_id = $1")
-                .bind(doc_id)
-                .execute(&mut *tx)
-                .await?
-                .rows_affected()
-        } else {
-            sqlx::query(
+            let res = sqlx::query(
                 r#"
-                DELETE FROM document_chunks
-                WHERE document_id = $1
-                  AND NOT (content_hash = ANY($2::text[]))
+                UPDATE document_chunks AS c
+                SET
+                    chunk_index = u.chunk_index,
+                    metadata    = u.metadata,
+                    updated_at  = now()
+                FROM UNNEST($2::text[], $3::int4[], $4::jsonb[])
+                    AS u(content_hash, chunk_index, metadata)
+                WHERE c.document_id = $1
+                  AND c.content_hash = u.content_hash
+                  AND (
+                      c.chunk_index IS DISTINCT FROM u.chunk_index
+                      OR c.metadata IS DISTINCT FROM u.metadata
+                  )
                 "#,
             )
             .bind(doc_id)
-            .bind(&normalized_valid)
+            .bind(&hashes)
+            .bind(&indices)
+            .bind(&metadatas)
             .execute(&mut *tx)
-            .await?
-            .rows_affected()
-        };
+            .await?;
+
+            metadata_refreshed_rows += res.rows_affected();
+        }
+
+        let stale_deleted_rows = delete_stale_chunks(&mut *tx, doc_id, &normalized_valid).await?;
 
         let chunks: Vec<StoredDocumentChunk> = sqlx::query_as(
             r#"
@@ -986,13 +942,20 @@ impl ChunkRepository {
                 created_at,
                 updated_at
             FROM document_chunks
-            WHERE document_id = $1
+            WHERE document_id = $1 AND embedding_identity = $2
             ORDER BY chunk_index ASC, created_at ASC
             "#,
         )
         .bind(doc_id)
+        .bind(embedding_identity)
         .fetch_all(&mut *tx)
         .await?;
+
+        // A concurrent ingest can invalidate a reuse decision while this request is embedding.
+        if chunks.len() != normalized_valid.len() {
+            tx.rollback().await?;
+            return Err(ChunkRepoError::StaleSyncPlan);
+        }
 
         tx.commit().await?;
 
@@ -1294,13 +1257,45 @@ mod tests {
         assert_eq!(top1[0].content, "exact match");
 
         // Document scope filter returns only doc-b's matching chunk.
-        let scoped =
-            ChunkRepository::search_similar_chunks_filtered(&pool, &query, 10, 0.5, Some("doc-b"))
-                .await
-                .unwrap();
+        let scoped = ChunkRepository::search_similar_chunks_filtered(
+            &pool,
+            &query,
+            10,
+            0.5,
+            Some("doc-b"),
+            None,
+        )
+        .await
+        .unwrap();
         assert_eq!(scoped.len(), 1);
         assert_eq!(scoped[0].document_id, "doc-b");
         assert_eq!(scoped[0].content, "close match");
+
+        // Embedding identity filter isolates vectors by originating provider configuration.
+        let mut model_a = sample_chunk("doc-model", 0, "h-model-a", "model a vector");
+        model_a.embedding = sample_embedding(1.0, 0.0);
+        ChunkRepository::batch_insert_chunks_with_identity(&pool, &[model_a], Some("model-a"))
+            .await
+            .unwrap();
+
+        let mut model_b = sample_chunk("doc-model", 1, "h-model-b", "model b vector");
+        model_b.embedding = sample_embedding(1.0, 0.0);
+        ChunkRepository::batch_insert_chunks_with_identity(&pool, &[model_b], Some("model-b"))
+            .await
+            .unwrap();
+
+        let filtered_a = ChunkRepository::search_similar_chunks_filtered(
+            &pool,
+            &query,
+            10,
+            0.5,
+            None,
+            Some("model-a"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(filtered_a.len(), 1);
+        assert_eq!(filtered_a[0].content, "model a vector");
     }
 
     #[sqlx::test(migrations = "../../migrations")]
@@ -1404,14 +1399,16 @@ mod tests {
             .unwrap();
         assert_eq!(deleted, 1);
 
-        let guide_hashes = ChunkRepository::list_chunk_hashes_by_document(&pool, "docs/guide.md")
-            .await
-            .unwrap();
+        let guide_hashes =
+            ChunkRepository::list_chunk_hashes_by_document(&pool, "docs/guide.md", None)
+                .await
+                .unwrap();
         assert_eq!(guide_hashes, vec!["h1", "h3"]);
 
-        let other_hashes = ChunkRepository::list_chunk_hashes_by_document(&pool, "docs/other.md")
-            .await
-            .unwrap();
+        let other_hashes =
+            ChunkRepository::list_chunk_hashes_by_document(&pool, "docs/other.md", None)
+                .await
+                .unwrap();
         assert_eq!(other_hashes, vec!["h-other"]);
 
         // Passing empty valid_hashes clears all chunks for target document only.
@@ -1443,9 +1440,16 @@ mod tests {
         let mut v1_stale = sample_chunk("src/engine.rs", 1, "h-stale", "fn obsolete_legacy() {}");
         v1_stale.embedding = sample_embedding(0.0, 1.0);
 
-        ChunkRepository::batch_insert_chunks(&pool, &[v1_keep, v1_stale])
-            .await
-            .unwrap();
+        ChunkRepository::sync_document_chunks(
+            &pool,
+            "src/engine.rs",
+            "test-model",
+            &[v1_keep, v1_stale],
+            &[],
+            &["h-keep", "h-stale"],
+        )
+        .await
+        .unwrap();
 
         // v2: insert a new chunk at index 0, keep h-keep shifted to index 1 (no re-embed!), drop h-stale.
         let mut v2_new = sample_chunk("src/engine.rs", 0, "h-new", "fn brand_new() {}");
@@ -1460,6 +1464,7 @@ mod tests {
         let summary = ChunkRepository::sync_document_chunks(
             &pool,
             "src/engine.rs",
+            "test-model",
             &[v2_new],
             &unchanged,
             &["h-new", "h-keep"],

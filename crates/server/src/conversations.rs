@@ -1,10 +1,14 @@
 use crate::{
     error::{AppError, AppResult},
-    rag::{RagOptions, StreamCitations, extract_citation_indices, retrieve_and_assemble_context},
+    rag::{
+        RagOptions, StreamCitations, extract_citation_indices, rag_chat_messages,
+        retrieve_and_assemble_context, validate_rag_prompt,
+    },
     state::AppState,
+    stream::{send_reply_error, stream_reply},
 };
-use ai_core::{CitationMeta, ModelTier, llm::ChatMessage};
-use ai_db::models::{Conversation, Message};
+use ai_core::{CitationMeta, ModelSelection, ModelTier, llm::ChatMessage};
+use ai_db::models::{ChatHistoryMessage, Conversation, Message};
 use axum::{
     Json,
     extract::{Path, Query, State},
@@ -17,7 +21,7 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use std::convert::Infallible;
 use tokio::sync::mpsc;
-use tokio_stream::{Stream, StreamExt, wrappers::ReceiverStream};
+use tokio_stream::{Stream, wrappers::ReceiverStream};
 use uuid::Uuid;
 
 const DEFAULT_LIMIT: i64 = 50;
@@ -101,7 +105,7 @@ pub struct ConversationChatRequest {
     pub rag: Option<RagOptions>,
 }
 
-fn history_to_chat_messages(history: &[Message]) -> Vec<ChatMessage<'_>> {
+fn history_to_chat_messages(history: &[ChatHistoryMessage]) -> Vec<ChatMessage<'_>> {
     history
         .iter()
         .map(|message| ChatMessage {
@@ -111,8 +115,22 @@ fn history_to_chat_messages(history: &[Message]) -> Vec<ChatMessage<'_>> {
         .collect()
 }
 
-async fn prepare_chat(state: &AppState, id: Uuid, prompt: &str) -> AppResult<Vec<Message>> {
-    let prompt = prompt.trim();
+async fn prepare_chat<'request>(
+    state: &AppState,
+    id: Uuid,
+    request: &'request ConversationChatRequest,
+) -> AppResult<(
+    ModelSelection<'request>,
+    Vec<ChatHistoryMessage>,
+    RagOptions,
+)> {
+    let selection = state.resolve_model_selection(request.tier, request.model.as_deref())?;
+    let rag_options = request.rag.clone().unwrap_or_default();
+    if request.use_rag || request.rag.is_some() {
+        rag_options.validate()?;
+    }
+
+    let prompt = request.prompt.trim();
     if prompt.is_empty() {
         return Err(AppError::BadRequest("prompt cannot be empty".to_string()));
     }
@@ -123,8 +141,43 @@ async fn prepare_chat(state: &AppState, id: Uuid, prompt: &str) -> AppResult<Vec
         return Err(AppError::NotFound(format!("conversation {id} not found")));
     }
 
-    ai_db::message::save_message(&state.db, id, "user", prompt, None).await?;
-    Ok(ai_db::message::get_recent_messages(&state.db, id, DEFAULT_LIMIT).await?)
+    if request.use_rag {
+        validate_rag_prompt(state, prompt)?;
+    }
+    let user = ai_db::message::save_message(&state.db, id, "user", prompt, None).await?;
+    let mut history = ai_db::message::get_recent_chat_history(&state.db, id, DEFAULT_LIMIT).await?;
+    if request.use_rag {
+        // The RAG prompt builder appends the current user message after budgeting the history.
+        history.retain(|message| message.id != user.id);
+    }
+    Ok((selection, history, rag_options))
+}
+
+async fn save_assistant_reply(
+    state: &AppState,
+    id: Uuid,
+    text: &str,
+    packet: Option<&StreamCitations>,
+) -> AppResult<(Message, Vec<usize>)> {
+    let citation_count = packet.map_or(0, |packet| packet.citations.len());
+    let referenced = extract_citation_indices(text, citation_count);
+    let metadata = packet.map(|packet| {
+        serde_json::json!({
+            "citations": packet.citations,
+            "referenced_citations": &referenced,
+            "retrieval_meta": packet.retrieval_meta,
+        })
+    });
+    let saved = ai_db::message::save_message_with_metadata(
+        &state.db,
+        id,
+        "assistant",
+        text,
+        None,
+        metadata.as_ref(),
+    )
+    .await?;
+    Ok((saved, referenced))
 }
 
 /// POST /api/conversations/{id}/chat
@@ -133,36 +186,27 @@ pub async fn chat(
     Path(id): Path<Uuid>,
     Json(payload): Json<ConversationChatRequest>,
 ) -> AppResult<Json<Message>> {
-    let selection = state.resolve_model_selection(payload.tier, payload.model.as_deref())?;
-    let rag_options = payload.rag.clone().unwrap_or_default();
-    if payload.use_rag || payload.rag.is_some() {
-        rag_options.validate()?;
-    }
-
-    let history = prepare_chat(&state, id, &payload.prompt).await?;
+    let (selection, history, rag_options) = prepare_chat(&state, id, &payload).await?;
+    let prompt = payload.prompt.trim();
     let history_messages = history_to_chat_messages(&history);
 
-    let reply = if payload.use_rag {
-        let trimmed_prompt = payload.prompt.trim();
-        let prior_history = &history_messages[..history_messages.len().saturating_sub(1)];
-        let (_search, assembled) =
-            retrieve_and_assemble_context(&state, trimmed_prompt, prior_history, &rag_options)
-                .await?;
-        let mut llm_messages = Vec::with_capacity(history_messages.len() + 1);
-        llm_messages.push(ChatMessage {
-            role: "system",
-            content: assembled.system_prompt.as_str(),
-        });
-        llm_messages.extend(history_messages);
-        state.llm.chat_completion(&llm_messages, selection).await?
+    let (reply, packet) = if payload.use_rag {
+        let (system_prompt, prior_history, packet) =
+            retrieve_and_assemble_context(&state, prompt, &history_messages, &rag_options).await?;
+        let llm_messages = rag_chat_messages(&system_prompt, prior_history, prompt);
+        (
+            state.llm.chat_completion(&llm_messages, selection).await?,
+            Some(packet),
+        )
     } else {
-        state
+        let reply = state
             .llm
             .chat_completion(&history_messages, selection)
-            .await?
+            .await?;
+        (reply, None)
     };
 
-    let saved = ai_db::message::save_message(&state.db, id, "assistant", &reply, None).await?;
+    let (saved, _) = save_assistant_reply(&state, id, &reply, packet.as_ref()).await?;
     Ok(Json(saved))
 }
 
@@ -181,73 +225,30 @@ pub async fn chat_stream(
     Path(id): Path<Uuid>,
     Json(payload): Json<ConversationChatRequest>,
 ) -> AppResult<Sse<impl Stream<Item = Result<Event, Infallible>>>> {
-    let selection = state.resolve_model_selection(payload.tier, payload.model.as_deref())?;
-    let rag_options = payload.rag.clone().unwrap_or_default();
-    if payload.use_rag || payload.rag.is_some() {
-        rag_options.validate()?;
-    }
-
-    let history = prepare_chat(&state, id, &payload.prompt).await?;
+    let (selection, history, rag_options) = prepare_chat(&state, id, &payload).await?;
+    let prompt = payload.prompt.trim();
     let history_messages = history_to_chat_messages(&history);
 
-    let (citations_packet, citations, stream) = if payload.use_rag {
-        let trimmed_prompt = payload.prompt.trim();
-        let prior_history = &history_messages[..history_messages.len().saturating_sub(1)];
-        let (search_result, assembled) =
-            retrieve_and_assemble_context(&state, trimmed_prompt, prior_history, &rag_options)
-                .await?;
-        let mut llm_messages = Vec::with_capacity(history_messages.len() + 1);
-        llm_messages.push(ChatMessage {
-            role: "system",
-            content: assembled.system_prompt.as_str(),
-        });
-        llm_messages.extend(history_messages);
-        let packet = StreamCitations::from_rag(&search_result, &assembled);
+    let (citations_packet, stream) = if payload.use_rag {
+        let (system_prompt, prior_history, packet) =
+            retrieve_and_assemble_context(&state, prompt, &history_messages, &rag_options).await?;
+        let llm_messages = rag_chat_messages(&system_prompt, prior_history, prompt);
         let stream = state.llm.chat_stream(&llm_messages, selection).await?;
-        (Some(packet), assembled.citations, stream)
+        (Some(packet), stream)
     } else {
         let stream = state.llm.chat_stream(&history_messages, selection).await?;
-        (None, Vec::new(), stream)
+        (None, stream)
     };
 
     let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(16);
 
     tokio::spawn(async move {
         let result: anyhow::Result<()> = async {
-            let mut full_response = String::new();
-            // Drop the owning upstream stream before awaiting persistence.
-            let completed = {
-                let mut stream = stream;
-                let mut client_alive = true;
-
-                if let Some(packet) = citations_packet {
-                    let event = Event::default().event("citations").json_data(&packet)?;
-                    if tx.send(Ok(event)).await.is_err() {
-                        client_alive = false;
-                    }
-                }
-
-                if !client_alive {
-                    false
-                } else {
-                    loop {
-                        let next = tokio::select! {
-                            biased;
-                            _ = tx.closed() => break false,
-                            next = stream.next() => next,
-                        };
-                        let Some(chunk) = next else {
-                            break true;
-                        };
-                        let chunk = chunk?;
-                        full_response.push_str(&chunk);
-                        let event = Event::default().event("delta").json_data(&chunk)?;
-                        if tx.send(Ok(event)).await.is_err() {
-                            break false;
-                        }
-                    }
-                }
-            };
+            let first_event = citations_packet
+                .as_ref()
+                .map(|packet| Event::default().event("citations").json_data(packet))
+                .transpose()?;
+            let (mut full_response, completed) = stream_reply(&tx, stream, first_event).await?;
             if !completed {
                 if !full_response.is_empty() && !full_response.ends_with('\n') {
                     full_response.push('\n');
@@ -255,13 +256,12 @@ pub async fn chat_stream(
                 full_response.push_str("[Interrupted]");
             }
 
-            let saved =
-                ai_db::message::save_message(&state.db, id, "assistant", &full_response, None)
-                    .await?;
+            let (saved, referenced_citations) =
+                save_assistant_reply(&state, id, &full_response, citations_packet.as_ref()).await?;
             if !completed {
                 return Ok(());
             }
-            let referenced_citations = extract_citation_indices(&full_response, citations.len());
+            let citations = citations_packet.map_or_else(Vec::new, |packet| packet.citations);
             let done = Event::default().event("done").json_data(StreamDone {
                 message_id: saved.id,
                 citations,
@@ -274,10 +274,7 @@ pub async fn chat_stream(
 
         if let Err(error) = result {
             tracing::error!(conversation_id = %id, error = ?error, "Streaming conversation failed");
-            let error = Event::default().event("error").data(
-                r#"{"error":{"code":"INTERNAL_ERROR","message":"Unable to complete streaming reply"}}"#,
-            );
-            let _ = tx.send(Ok(error)).await;
+            send_reply_error(&tx).await;
         }
     });
 
@@ -293,6 +290,7 @@ mod tests {
     use http_body_util::{BodyDataStream, BodyExt};
     use std::{sync::Arc, time::Duration};
     use tokio::sync::Notify;
+    use tokio_stream::StreamExt;
     use tower::ServiceExt;
 
     fn test_app(pool: ai_db::PgPool, api_base: String, api_key: String) -> Router {
@@ -349,6 +347,11 @@ mod tests {
             (
                 format!("/api/conversations/{}/chat/stream", conv.id),
                 serde_json::json!({ "prompt": "hello", "use_rag": true, "rag": { "top_k": 0 } }),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                format!("/api/conversations/{}/chat/stream", conv.id),
+                serde_json::json!({ "prompt": "a".repeat(9000), "use_rag": true }),
                 StatusCode::BAD_REQUEST,
             ),
         ] {
@@ -816,13 +819,17 @@ mod tests {
 
     #[sqlx::test(migrations = "../../migrations")]
     async fn rag_conversation_stream_emits_citations_and_persists_cited_reply(pool: ai_db::PgPool) {
-        use ai_core::{EmbeddingProvider, MockEmbeddingProvider};
+        use ai_core::{
+            ContextAssembler, ContextBudgetConfig, EmbeddingProvider, MockEmbeddingProvider,
+        };
         use ai_db::{ChunkRepository, EMBEDDING_DIMENSIONS, NewDocumentChunk};
+        use axum::response::IntoResponse;
 
         let provider = Arc::new(MockEmbeddingProvider::new(EMBEDDING_DIMENSIONS));
         let text = "PostgreSQL pgvector HNSW and tsvector GIN combine via RRF k=60.";
         let embedding = provider.embed_one(text).await.unwrap();
-        ChunkRepository::batch_insert_chunks(
+        let identity = provider.embedding_identity();
+        ChunkRepository::batch_insert_chunks_with_identity(
             &pool,
             &[NewDocumentChunk {
                 document_id: "docs/hybrid_rag.md".to_string(),
@@ -836,6 +843,7 @@ mod tests {
                 token_count: 20,
                 embedding,
             }],
+            Some(&identity),
         )
         .await
         .unwrap();
@@ -847,11 +855,22 @@ mod tests {
             post(|Json(body): Json<serde_json::Value>| async move {
                 let system_msg = body["messages"][0]["content"].as_str().unwrap_or_default();
                 assert!(system_msg.contains("[Doc 1:"));
+                let messages = body["messages"].as_array().unwrap();
+                assert!(messages.iter().all(|message| message["content"].as_str().unwrap().len() < 1000));
+                assert_eq!(messages.last().unwrap()["role"], "user");
+                if body["stream"].as_bool() != Some(true) {
+                    return Json(serde_json::json!({
+                        "choices": [{
+                            "finish_reason": "stop",
+                            "message": { "content": "Non-streamed reply [^1]." },
+                        }]
+                    })).into_response();
+                }
                 let sse = concat!(
                     "data: {\"choices\":[{\"delta\":{\"content\":\"Hybrid search fuses pgvector and GIN via RRF [^1].\"}}]}\n\n",
                     "data: [DONE]\n\n"
                 );
-                ([("content-type", "text/event-stream")], sse)
+                ([("content-type", "text/event-stream")], sse).into_response()
             }),
         );
         let upstream_task = tokio::spawn(async move {
@@ -876,7 +895,16 @@ mod tests {
             embedding: crate::state::EmbeddingConfig::default(),
             database_url: String::new(),
         };
-        let state = AppState::new(config, pool.clone()).with_embedding_provider(provider);
+        ai_db::message::save_message(&pool, conv.id, "user", &" x".repeat(600), None)
+            .await
+            .unwrap();
+
+        let mut state = AppState::new(config, pool.clone()).with_embedding_provider(provider);
+        state.context_assembler = ContextAssembler::new(
+            ContextBudgetConfig::default()
+                .with_context_window(512)
+                .with_reserved_response(128),
+        );
         let app = build_app(state);
 
         let req = Request::builder()
@@ -893,7 +921,7 @@ mod tests {
             ))
             .unwrap();
 
-        let resp = app.oneshot(req).await.unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
 
         let events = BodyDataStream::new(resp.into_body()).eventsource();
@@ -917,12 +945,65 @@ mod tests {
         assert_eq!(done_pkt.citations, citations_pkt.citations);
         assert_eq!(done_pkt.referenced_citations, vec![1]);
 
-        let saved = ai_db::message::get_recent_messages(&pool, conv.id, 50)
+        let non_streaming = Request::builder()
+            .method("POST")
+            .uri(format!("/api/conversations/{}/chat", conv.id))
+            .header("content-type", "application/json")
+            .body(Body::from(
+                serde_json::json!({
+                    "prompt": "How does hybrid search combine pgvector and tsvector?",
+                    "use_rag": true
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let response = app.clone().oneshot(non_streaming).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body: serde_json::Value =
+            serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(body["referenced_citations"], serde_json::json!([1]));
+        assert_eq!(
+            body["citations"][0]["content"],
+            citations_pkt.citations[0].content
+        );
+
+        ChunkRepository::delete_chunks_by_document(&pool, "docs/hybrid_rag.md")
             .await
             .unwrap();
-        assert_eq!(saved.len(), 2);
-        assert_eq!(saved[1].id, done_pkt.message_id);
-        assert!(saved[1].content.contains("[^1]"));
+        let history_request = Request::builder()
+            .uri(format!("/api/conversations/{}/messages", conv.id))
+            .body(Body::empty())
+            .unwrap();
+        let response = app.oneshot(history_request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let saved: Vec<serde_json::Value> =
+            serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert!(
+            saved
+                .iter()
+                .filter(|message| message["role"] == "user")
+                .all(|message| message.get("citations").is_none())
+        );
+        let reply = saved
+            .iter()
+            .find(|message| message["id"] == done_pkt.message_id.to_string())
+            .unwrap();
+        assert!(reply["content"].as_str().unwrap().contains("[^1]"));
+        assert_eq!(
+            reply["citations"][0]["chunk_id"],
+            citations_pkt.citations[0].chunk_id
+        );
+        assert_eq!(
+            reply["citations"][0]["content"],
+            citations_pkt.citations[0].content
+        );
+        assert_eq!(reply["referenced_citations"], serde_json::json!([1]));
+        assert_eq!(
+            reply["retrieval_meta"]["total_context_tokens"],
+            citations_pkt.retrieval_meta.total_context_tokens,
+        );
 
         upstream_task.abort();
     }

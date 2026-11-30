@@ -16,6 +16,9 @@ pub enum AppError {
     BadRequest(String),
 
     #[error("{0}")]
+    Conflict(String),
+
+    #[error("{0}")]
     ServiceUnavailable(String),
 
     #[error("Internal server error")]
@@ -70,6 +73,9 @@ impl From<ChunkRepoError> for AppError {
             | ChunkRepoError::InvalidQuery(_)
             | ChunkRepoError::DimensionMismatch { .. }
             | ChunkRepoError::NonFiniteEmbedding { .. } => Self::BadRequest(err.to_string()),
+            ChunkRepoError::StaleSyncPlan => {
+                Self::Conflict("document changed during ingestion; please retry".to_string())
+            }
             ChunkRepoError::Database(db_err) => Self::Database(db_err),
         }
     }
@@ -145,6 +151,7 @@ impl IntoResponse for AppError {
             }
             AppError::NotFound(msg) => (StatusCode::NOT_FOUND, "NOT_FOUND", msg.clone()),
             AppError::BadRequest(msg) => (StatusCode::BAD_REQUEST, "BAD_REQUEST", msg.clone()),
+            AppError::Conflict(msg) => (StatusCode::CONFLICT, "CONFLICT", msg.clone()),
             AppError::ServiceUnavailable(msg) => (
                 StatusCode::SERVICE_UNAVAILABLE,
                 "SERVICE_UNAVAILABLE",

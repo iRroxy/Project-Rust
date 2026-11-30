@@ -51,6 +51,7 @@ pub struct VectorSearchParams {
     pub limit: usize,
     pub min_similarity: f32,
     pub document_id: Option<String>,
+    pub embedding_identity: Option<String>,
 }
 
 /// Parameters forwarded to a [`KeywordRetriever`] backend.
@@ -252,6 +253,7 @@ impl HybridSearchService {
                             limit,
                             min_similarity,
                             document_id: doc_for_vec,
+                            embedding_identity: Some(embeddings.embedding_identity()),
                         })
                         .await
                 }

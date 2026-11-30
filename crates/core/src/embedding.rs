@@ -101,6 +101,22 @@ pub trait EmbeddingProvider: Send + Sync {
     /// Embedding model identifier (e.g. `"text-embedding-3-small"`, `"nomic-embed-text"`).
     fn model_name(&self) -> &str;
 
+    /// Remote providers include the endpoint because the same model name can resolve differently.
+    fn embedding_endpoint(&self) -> Option<&str> {
+        None
+    }
+
+    /// Identifies persisted embeddings that can be reused by this provider configuration.
+    fn embedding_identity(&self) -> String {
+        ai_parser::hash_text(&format!(
+            "{}\0{}\0{}\0{}",
+            self.provider_name(),
+            self.model_name(),
+            self.dimensions(),
+            self.embedding_endpoint().unwrap_or_default()
+        ))
+    }
+
     /// Expected vector dimensionality produced by this provider.
     ///
     /// Callers writing to `pgvector` columns (such as `vector(1536)`) can inspect this
@@ -320,6 +336,10 @@ impl EmbeddingProvider for OpenAiEmbeddingProvider {
 
     fn model_name(&self) -> &str {
         &self.model
+    }
+
+    fn embedding_endpoint(&self) -> Option<&str> {
+        Some(&self.api_base)
     }
 
     fn dimensions(&self) -> usize {
@@ -601,6 +621,10 @@ impl EmbeddingProvider for OllamaEmbeddingProvider {
 
     fn model_name(&self) -> &str {
         &self.model
+    }
+
+    fn embedding_endpoint(&self) -> Option<&str> {
+        Some(&self.api_base)
     }
 
     fn dimensions(&self) -> usize {

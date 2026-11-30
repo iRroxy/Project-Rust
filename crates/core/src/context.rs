@@ -178,6 +178,123 @@ impl ContextAssembler {
             .sum()
     }
 
+    fn fit_history_within<'history, 'text>(
+        &self,
+        history: &'history [ChatMessage<'text>],
+        max_history_tokens: usize,
+    ) -> &'history [ChatMessage<'text>] {
+        let mut remaining = max_history_tokens;
+        let mut start = history.len();
+        for message in history.iter().rev() {
+            let tokens = self
+                .counter
+                .count(message.content)
+                .saturating_add(CHAT_MESSAGE_FRAMING_TOKENS);
+            let Some(next_remaining) = remaining.checked_sub(tokens) else {
+                break;
+            };
+            remaining = next_remaining;
+            start -= 1;
+        }
+        if start > 0 {
+            while history
+                .get(start)
+                .is_some_and(|message| message.role == "assistant")
+            {
+                start += 1;
+            }
+        }
+        &history[start..]
+    }
+
+    fn available_after_query(&self, user_query: &str) -> Option<(usize, usize)> {
+        let available = self
+            .config
+            .context_window_tokens
+            .checked_sub(self.reserved_prompt_tokens(user_query))?;
+        let empty_preamble_tokens = self.counter.count(EMPTY_CONTEXT_PREAMBLE);
+        (available >= empty_preamble_tokens).then_some((available, empty_preamble_tokens))
+    }
+
+    fn cap_context_budget(&self, window_remaining: usize) -> usize {
+        self.config
+            .max_context_tokens
+            .map_or(window_remaining, |cap| window_remaining.min(cap))
+    }
+
+    /// Keep the newest history that fits alongside the current prompt and response reserve.
+    /// Returns `None` when the current prompt cannot fit even without history or retrieved text.
+    pub fn fit_history<'history, 'text>(
+        &self,
+        user_query: &str,
+        history: &'history [ChatMessage<'text>],
+    ) -> Option<&'history [ChatMessage<'text>]> {
+        let (available, _) = self.available_after_query(user_query)?;
+        let max_history_tokens = available.saturating_sub(self.counter.count(DEFAULT_RAG_PREAMBLE));
+        Some(self.fit_history_within(history, max_history_tokens))
+    }
+
+    /// Budget both conversation history and retrieved context within the model context window.
+    /// Reserves space for retrieved chunks first so long histories cannot starve RAG sources,
+    /// while still expanding RAG into unused history headroom when `max_context_tokens` allows.
+    pub fn assemble_with_history<'history, 'text>(
+        &self,
+        user_query: &str,
+        history: &'history [ChatMessage<'text>],
+        candidates: &[FusedChunk],
+    ) -> Option<(&'history [ChatMessage<'text>], AssembledContext)> {
+        let (available, empty_preamble_tokens) = self.available_after_query(user_query)?;
+        let rag_preamble_tokens = self.counter.count(DEFAULT_RAG_PREAMBLE);
+        let shared_budget = available.saturating_sub(rag_preamble_tokens);
+        if candidates.is_empty() || shared_budget == 0 {
+            let max_history = if candidates.is_empty() {
+                available.saturating_sub(empty_preamble_tokens)
+            } else {
+                0
+            };
+            let kept_history = self.fit_history_within(history, max_history);
+            let history_tokens = self.count_messages_tokens(kept_history);
+            return Some((
+                kept_history,
+                self.assemble(user_query, history_tokens, candidates),
+            ));
+        }
+
+        let protected_cap = self.cap_context_budget(shared_budget / 2).max(
+            self.config
+                .max_context_tokens
+                .map_or(0, |cap| cap.min(shared_budget)),
+        );
+        let pass1 = self.assemble_with_cap(user_query, 0, candidates, Some(protected_cap));
+        let kept_history = self.fit_history_within(
+            history,
+            available.saturating_sub(pass1.total_system_prompt_tokens),
+        );
+        let history_tokens = self.count_messages_tokens(kept_history);
+        let expanded_cap = self.cap_context_budget(
+            available
+                .saturating_sub(history_tokens)
+                .saturating_sub(rag_preamble_tokens),
+        );
+
+        let assembled = if (pass1.dropped_chunks > 0 || pass1.truncated_chunks > 0)
+            && expanded_cap > pass1.available_context_budget
+        {
+            self.assemble(user_query, history_tokens, candidates)
+        } else {
+            pass1
+        };
+
+        Some((kept_history, assembled))
+    }
+
+    fn reserved_prompt_tokens(&self, user_query: &str) -> usize {
+        self.config
+            .reserved_response_tokens
+            .saturating_add(self.counter.count(user_query))
+            .saturating_add(2 * CHAT_MESSAGE_FRAMING_TOKENS)
+    }
+
     /// Assemble a grounded RAG system prompt and aligned citation list within strict BPE token budget.
     ///
     /// - `user_query`: The current user question (its exact BPE tokens are subtracted from the window).
@@ -189,31 +306,27 @@ impl ContextAssembler {
         history_tokens: usize,
         candidates: &[FusedChunk],
     ) -> AssembledContext {
-        let query_tokens = self
-            .counter
-            .count(user_query)
-            .saturating_add(CHAT_MESSAGE_FRAMING_TOKENS);
-        let preamble_tokens = self
-            .counter
-            .count(DEFAULT_RAG_PREAMBLE)
-            .saturating_add(CHAT_MESSAGE_FRAMING_TOKENS);
+        self.assemble_with_cap(user_query, history_tokens, candidates, None)
+    }
 
-        let fixed_overhead = self
-            .config
-            .reserved_response_tokens
-            .saturating_add(history_tokens)
-            .saturating_add(query_tokens)
-            .saturating_add(preamble_tokens);
+    fn assemble_with_cap(
+        &self,
+        user_query: &str,
+        history_tokens: usize,
+        candidates: &[FusedChunk],
+        cap_override: Option<usize>,
+    ) -> AssembledContext {
+        let system_prompt_budget = self.config.context_window_tokens.saturating_sub(
+            self.reserved_prompt_tokens(user_query)
+                .saturating_add(history_tokens),
+        );
+        let window_remaining =
+            system_prompt_budget.saturating_sub(self.counter.count(DEFAULT_RAG_PREAMBLE));
 
-        let window_remaining = self
-            .config
-            .context_window_tokens
-            .saturating_sub(fixed_overhead);
-
-        let available_context_budget = match self.config.max_context_tokens {
-            Some(cap) => window_remaining.min(cap),
-            None => window_remaining,
-        };
+        let available_context_budget = cap_override.map_or_else(
+            || self.cap_context_budget(window_remaining),
+            |cap| window_remaining.min(cap),
+        );
 
         if candidates.is_empty() || available_context_budget == 0 {
             let system_prompt = EMPTY_CONTEXT_PREAMBLE.to_string();
@@ -229,6 +342,14 @@ impl ContextAssembler {
                 truncated_chunks: 0,
             };
         }
+
+        let fits_context = |block: &str| {
+            self.counter.count(block) <= available_context_budget
+                && self
+                    .counter
+                    .count(&format!("{DEFAULT_RAG_PREAMBLE}{block}"))
+                    <= system_prompt_budget
+        };
 
         let mut context_block = String::new();
         let mut citations = Vec::new();
@@ -246,9 +367,7 @@ impl ContextAssembler {
             let separator = if context_block.is_empty() { "" } else { "\n\n" };
             let full_segment = format!("{separator}{header}\n{body}");
             let candidate_block = format!("{context_block}{full_segment}");
-            let candidate_tokens = self.counter.count(&candidate_block);
-
-            if candidate_tokens <= available_context_budget {
+            if fits_context(&candidate_block) {
                 context_block = candidate_block;
                 citations.push(build_citation(
                     doc_index,
@@ -277,17 +396,13 @@ impl ContextAssembler {
                             let mut trimmed_body = clipped_body;
                             let mut merged = format!("{prefix}{trimmed_body}{suffix}");
                             let mut step_budget = body_budget;
-                            while self.counter.count(&merged) > available_context_budget
-                                && step_budget > 1
-                            {
+                            while !fits_context(&merged) && step_budget > 1 {
                                 step_budget = step_budget.saturating_sub(2);
                                 trimmed_body = self.counter.truncate(body, step_budget);
                                 merged = format!("{prefix}{trimmed_body}{suffix}");
                             }
 
-                            if !trimmed_body.trim().is_empty()
-                                && self.counter.count(&merged) <= available_context_budget
-                            {
+                            if !trimmed_body.trim().is_empty() && fits_context(&merged) {
                                 context_block = merged;
                                 truncated_chunks += 1;
                                 citations.push(build_citation(
@@ -657,5 +772,151 @@ mod tests {
         let empty = ContextAssembler::with_defaults().assemble("hi", 0, &[]);
         assert!(empty.citations.is_empty());
         assert_eq!(empty.dropped_chunks, 0);
+    }
+
+    fn msg<'a>(role: &'a str, content: &'a str) -> ChatMessage<'a> {
+        ChatMessage { role, content }
+    }
+
+    #[test]
+    fn fit_history_enforces_query_budget_and_trims_orphaned_assistants() {
+        let assembler = ContextAssembler::new(
+            ContextBudgetConfig::default()
+                .with_context_window(256)
+                .with_reserved_response(64),
+        );
+        assert!(assembler.fit_history(&"token ".repeat(260), &[]).is_none());
+
+        // Window between EMPTY_CONTEXT_PREAMBLE and DEFAULT_RAG_PREAMBLE still fits prompt, with 0 history.
+        let counter = assembler.token_counter();
+        let empty_len = counter.count(EMPTY_CONTEXT_PREAMBLE);
+        assert!(empty_len < counter.count(DEFAULT_RAG_PREAMBLE));
+        let tight = ContextAssembler::new(
+            ContextBudgetConfig::default()
+                .with_context_window(empty_len + 2 * CHAT_MESSAGE_FRAMING_TOKENS + 8)
+                .with_reserved_response(0),
+        );
+        assert!(
+            tight
+                .fit_history("hi", &[msg("user", "short question")])
+                .expect("query should still fit when empty preamble fits")
+                .is_empty()
+        );
+
+        let long_earlier = "very long earlier question ".repeat(30);
+        let multi_history = [
+            msg("user", &long_earlier),
+            msg("assistant", "orphaned reply 1"),
+            msg("assistant", "orphaned reply 2"),
+            msg("user", "recent question"),
+            msg("assistant", "recent reply"),
+        ];
+        let trimmed = assembler
+            .fit_history("follow up", &multi_history)
+            .expect("recent turns should fit");
+        let roles_and_contents: Vec<_> = trimmed.iter().map(|m| (m.role, m.content)).collect();
+        assert_eq!(
+            roles_and_contents,
+            [("user", "recent question"), ("assistant", "recent reply")]
+        );
+
+        let small_history = [msg("user", "hello"), msg("assistant", "world")];
+        assert_eq!(
+            ContextAssembler::with_defaults()
+                .fit_history("next?", &small_history)
+                .unwrap()
+                .len(),
+            2
+        );
+    }
+
+    #[test]
+    fn assemble_with_history_prevents_long_history_from_starving_rag_context() {
+        let assembler = ContextAssembler::new(
+            ContextBudgetConfig::default()
+                .with_context_window(1024)
+                .with_reserved_response(128),
+        );
+        let chunk_text =
+            "Rust RRF merges pgvector cosine similarity and tsvector GIN keyword rankings. "
+                .repeat(6);
+        let candidates = vec![
+            make_fused(
+                "c1",
+                "docs/rag.md",
+                &chunk_text,
+                json!({ "file_path": "docs/rag.md" }),
+                0.032,
+            ),
+            make_fused(
+                "c2",
+                "docs/hnsw.md",
+                &chunk_text,
+                json!({ "file_path": "docs/hnsw.md" }),
+                0.028,
+            ),
+        ];
+
+        let long_turns: Vec<String> = (0..10)
+            .map(|i| format!("Turn {i}: {}", "detailed history context ".repeat(14)))
+            .collect();
+        let long_history: Vec<_> = long_turns
+            .iter()
+            .enumerate()
+            .map(|(i, content)| msg(if i % 2 == 0 { "user" } else { "assistant" }, content))
+            .collect();
+
+        let (kept, assembled) = assembler
+            .assemble_with_history("How does RRF work?", &long_history, &candidates)
+            .expect("query should fit");
+        assert!(
+            !assembled.citations.is_empty(),
+            "long history must not starve RAG citations"
+        );
+        assert!(assembled.system_prompt.contains("[Doc 1:"));
+
+        let total_used = assembled.total_system_prompt_tokens
+            + CHAT_MESSAGE_FRAMING_TOKENS
+            + assembler.count_messages_tokens(kept)
+            + assembler.token_counter().count("How does RRF work?")
+            + CHAT_MESSAGE_FRAMING_TOKENS
+            + 128;
+        assert!(total_used <= 1024);
+
+        let capped_assembler = ContextAssembler::new(
+            ContextBudgetConfig::default()
+                .with_context_window(1024)
+                .with_reserved_response(128)
+                .with_max_context_tokens(100),
+        );
+        let (_, assembled_capped) = capped_assembler
+            .assemble_with_history("How does RRF work?", &long_history, &candidates)
+            .unwrap();
+        assert!(!assembled_capped.citations.is_empty());
+        assert!(assembled_capped.total_context_tokens <= 100);
+
+        let large_body =
+            "PostgreSQL pgvector HNSW vector search index tuning parameters. ".repeat(20);
+        let large_candidates = vec![
+            make_fused("l1", "docs/l1.md", &large_body, json!({}), 0.03),
+            make_fused("l2", "docs/l2.md", &large_body, json!({}), 0.02),
+            make_fused("l3", "docs/l3.md", &large_body, json!({}), 0.01),
+        ];
+        let (_, expanded) = assembler
+            .assemble_with_history(
+                "Explain HNSW",
+                &[msg("user", "short prior question")],
+                &large_candidates,
+            )
+            .unwrap();
+        let available = 1024 - assembler.reserved_prompt_tokens("Explain HNSW");
+        let shared_budget = available - assembler.token_counter().count(DEFAULT_RAG_PREAMBLE);
+        assert!(expanded.total_context_tokens > shared_budget / 2);
+
+        let (kept_no_rag, empty_rag) = assembler
+            .assemble_with_history("No docs query", &long_history, &[])
+            .unwrap();
+        assert!(empty_rag.citations.is_empty());
+        assert!(kept_no_rag.len() >= kept.len());
     }
 }

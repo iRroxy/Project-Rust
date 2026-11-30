@@ -1,12 +1,12 @@
 use crate::{
     error::{AppError, AppResult},
     state::AppState,
+    stream::{send_reply_error, stream_reply},
 };
 use ai_core::{
-    AssembledContext, CitationMeta, ContextAssembler, DEFAULT_RRF_K, EmbeddingProvider,
-    HybridSearchError, HybridSearchRequest, HybridSearchResult, HybridSearchService,
-    KeywordRetriever, KeywordSearchParams, ModelTier, RetrievedChunk, VectorRetriever,
-    VectorSearchParams, llm::ChatMessage, provider::BoxFuture,
+    CitationMeta, ContextAssembler, DEFAULT_RRF_K, EmbeddingProvider, HybridSearchError,
+    HybridSearchRequest, HybridSearchService, KeywordRetriever, KeywordSearchParams, ModelTier,
+    RetrievedChunk, VectorRetriever, VectorSearchParams, llm::ChatMessage, provider::BoxFuture,
 };
 use ai_db::{ChunkRepository, KeywordChunk, PgPool, SimilarChunk};
 use axum::{
@@ -20,7 +20,7 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use std::{convert::Infallible, sync::Arc};
 use tokio::sync::mpsc;
-use tokio_stream::{Stream, StreamExt, wrappers::ReceiverStream};
+use tokio_stream::{Stream, wrappers::ReceiverStream};
 
 /// Default number of RRF-fused candidate chunks passed to [`ContextAssembler`].
 pub const DEFAULT_RAG_TOP_K: usize = 8;
@@ -65,6 +65,7 @@ impl VectorRetriever for PgVectorRetriever {
                 params.limit,
                 params.min_similarity,
                 params.document_id.as_deref(),
+                params.embedding_identity.as_deref(),
             )
             .await
             .map_err(|err| HybridSearchError::VectorChannel(err.to_string()))?;
@@ -207,6 +208,12 @@ impl RagOptions {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct StreamCitations {
     pub citations: Vec<CitationMeta>,
+    #[serde(flatten)]
+    pub retrieval_meta: RagRetrievalMeta,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct RagRetrievalMeta {
     pub total_context_tokens: usize,
     pub available_context_budget: usize,
     pub dropped_chunks: usize,
@@ -216,29 +223,47 @@ pub struct StreamCitations {
     pub retrieval_time_ms: f64,
 }
 
-impl StreamCitations {
-    pub fn from_rag(search: &HybridSearchResult, assembled: &AssembledContext) -> Self {
-        Self {
-            citations: assembled.citations.clone(),
-            total_context_tokens: assembled.total_context_tokens,
-            available_context_budget: assembled.available_context_budget,
-            dropped_chunks: assembled.dropped_chunks,
-            truncated_chunks: assembled.truncated_chunks,
-            vector_candidates: search.vector_candidate_count,
-            keyword_candidates: search.keyword_candidate_count,
-            retrieval_time_ms: search.total_time_ms,
-        }
-    }
+fn prompt_budget_error() -> AppError {
+    AppError::BadRequest("prompt exceeds the available model context window".to_string())
 }
 
-/// Execute dual-channel hybrid retrieval + RRF fusion + token-budget aware context assembly.
-pub async fn retrieve_and_assemble_context(
+pub fn validate_rag_prompt(state: &AppState, prompt: &str) -> AppResult<()> {
+    if prompt.is_empty() {
+        return Err(AppError::BadRequest("prompt cannot be empty".to_string()));
+    }
+    if prompt.len() > MAX_RAG_QUERY_BYTES {
+        return Err(AppError::BadRequest(format!(
+            "prompt exceeds maximum length of {MAX_RAG_QUERY_BYTES} bytes"
+        )));
+    }
+    state
+        .context_assembler
+        .fit_history(prompt, &[])
+        .ok_or_else(prompt_budget_error)?;
+    Ok(())
+}
+
+/// Execute dual-channel hybrid retrieval + RRF fusion and budget both history and references.
+pub async fn retrieve_and_assemble_context<'history, 'text>(
     state: &AppState,
     query: &str,
-    prior_history: &[ChatMessage<'_>],
+    prior_history: &'history [ChatMessage<'text>],
     options: &RagOptions,
-) -> AppResult<(HybridSearchResult, AssembledContext)> {
+) -> AppResult<(String, &'history [ChatMessage<'text>], StreamCitations)> {
     options.validate()?;
+    let tuned_assembler = options.max_context_tokens.map(|limit| {
+        ContextAssembler::new(
+            state
+                .context_assembler
+                .config()
+                .clone()
+                .with_max_context_tokens(limit),
+        )
+    });
+    let assembler = tuned_assembler.as_ref().unwrap_or(&state.context_assembler);
+    assembler
+        .fit_history(query, &[])
+        .ok_or_else(prompt_budget_error)?;
 
     let channel_limit = options
         .top_k
@@ -262,18 +287,9 @@ pub async fn retrieve_and_assemble_context(
         .search_rrf(search_req, options.rrf_k, options.top_k)
         .await?;
 
-    let assembled = if let Some(max_context_tokens) = options.max_context_tokens {
-        let mut config = state.context_assembler.config().clone();
-        config.max_context_tokens = Some(max_context_tokens);
-        let assembler = ContextAssembler::new(config);
-        let history_tokens = assembler.count_messages_tokens(prior_history);
-        assembler.assemble(query, history_tokens, &search_result.hits)
-    } else {
-        let history_tokens = state.context_assembler.count_messages_tokens(prior_history);
-        state
-            .context_assembler
-            .assemble(query, history_tokens, &search_result.hits)
-    };
+    let (history, assembled) = assembler
+        .assemble_with_history(query, prior_history, &search_result.hits)
+        .ok_or_else(prompt_budget_error)?;
 
     tracing::debug!(
         vector_candidates = search_result.vector_candidate_count,
@@ -287,7 +303,40 @@ pub async fn retrieve_and_assemble_context(
         "Assembled RAG prompt context"
     );
 
-    Ok((search_result, assembled))
+    let packet = StreamCitations {
+        citations: assembled.citations,
+        retrieval_meta: RagRetrievalMeta {
+            total_context_tokens: assembled.total_context_tokens,
+            available_context_budget: assembled.available_context_budget,
+            dropped_chunks: assembled.dropped_chunks,
+            truncated_chunks: assembled.truncated_chunks,
+            vector_candidates: search_result.vector_candidate_count,
+            keyword_candidates: search_result.keyword_candidate_count,
+            retrieval_time_ms: search_result.total_time_ms,
+        },
+    };
+    Ok((assembled.system_prompt, history, packet))
+}
+
+pub fn rag_chat_messages<'a>(
+    system_prompt: &'a str,
+    history: &[ChatMessage<'a>],
+    prompt: &'a str,
+) -> Vec<ChatMessage<'a>> {
+    let mut messages = Vec::with_capacity(history.len() + 2);
+    messages.push(ChatMessage {
+        role: "system",
+        content: system_prompt,
+    });
+    messages.extend(history.iter().map(|message| ChatMessage {
+        role: message.role,
+        content: message.content,
+    }));
+    messages.push(ChatMessage {
+        role: "user",
+        content: prompt,
+    });
+    messages
 }
 
 /// Extract unique 1-based inline footnote citation indices (`[^1]`, `[^2]`, ...) from text
@@ -363,14 +412,7 @@ pub async fn rag_chat_stream(
     Json(payload): Json<RagStreamRequest>,
 ) -> AppResult<Sse<impl Stream<Item = Result<Event, Infallible>>>> {
     let prompt = payload.prompt.trim();
-    if prompt.is_empty() {
-        return Err(AppError::BadRequest("prompt cannot be empty".to_string()));
-    }
-    if prompt.len() > MAX_RAG_QUERY_BYTES {
-        return Err(AppError::BadRequest(format!(
-            "prompt exceeds maximum length of {MAX_RAG_QUERY_BYTES} bytes"
-        )));
-    }
+    validate_rag_prompt(&state, prompt)?;
     if payload.history.len() > MAX_RAG_HISTORY_MESSAGES {
         return Err(AppError::BadRequest(format!(
             "history exceeds maximum of {MAX_RAG_HISTORY_MESSAGES} messages"
@@ -394,60 +436,22 @@ pub async fn rag_chat_stream(
         })
         .collect();
 
-    let (search_result, assembled) =
+    let (system_prompt, history, packet) =
         retrieve_and_assemble_context(&state, prompt, &prior_history, &payload.rag).await?;
-
-    let mut llm_messages = Vec::with_capacity(prior_history.len() + 2);
-    llm_messages.push(ChatMessage {
-        role: "system",
-        content: assembled.system_prompt.as_str(),
-    });
-    llm_messages.extend(prior_history);
-    llm_messages.push(ChatMessage {
-        role: "user",
-        content: prompt,
-    });
-
-    let citations_event_payload = StreamCitations::from_rag(&search_result, &assembled);
-    let citations = assembled.citations;
+    let llm_messages = rag_chat_messages(&system_prompt, history, prompt);
     let stream = state.llm.chat_stream(&llm_messages, selection).await?;
 
     let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(16);
 
     tokio::spawn(async move {
         let result: anyhow::Result<()> = async {
-            let citations_event = Event::default()
-                .event("citations")
-                .json_data(&citations_event_payload)?;
-            if tx.send(Ok(citations_event)).await.is_err() {
-                return Ok(());
-            }
-
-            let mut full_response = String::new();
-            let completed = {
-                let mut stream = stream;
-                loop {
-                    let next = tokio::select! {
-                        biased;
-                        _ = tx.closed() => break false,
-                        next = stream.next() => next,
-                    };
-                    let Some(chunk) = next else {
-                        break true;
-                    };
-                    let chunk = chunk?;
-                    full_response.push_str(&chunk);
-                    let event = Event::default().event("delta").json_data(&chunk)?;
-                    if tx.send(Ok(event)).await.is_err() {
-                        break false;
-                    }
-                }
-            };
-
+            let event = Event::default().event("citations").json_data(&packet)?;
+            let (full_response, completed) = stream_reply(&tx, stream, Some(event)).await?;
             if !completed {
                 return Ok(());
             }
 
+            let citations = packet.citations;
             let referenced_citations = extract_citation_indices(&full_response, citations.len());
             let done = Event::default().event("done").json_data(RagStreamDone {
                 citations,
@@ -460,10 +464,7 @@ pub async fn rag_chat_stream(
 
         if let Err(error) = result {
             tracing::error!(error = ?error, "Streaming RAG chat failed");
-            let error = Event::default().event("error").data(
-                r#"{"error":{"code":"INTERNAL_ERROR","message":"Unable to complete streaming reply"}}"#,
-            );
-            let _ = tx.send(Ok(error)).await;
+            send_reply_error(&tx).await;
         }
     });
 
@@ -491,6 +492,7 @@ mod tests {
         net::{IpAddr, Ipv4Addr},
         sync::{Arc, Mutex},
     };
+    use tokio_stream::StreamExt;
     use tower::ServiceExt;
 
     struct StaticVectorRetriever {
@@ -607,25 +609,26 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn rag_chat_stream_emits_citations_first_injects_doc_tags_and_tracks_inline_markers() {
-        let captured_request = Arc::new(Mutex::new(None::<serde_json::Value>));
-        let capture_clone = Arc::clone(&captured_request);
-
+    async fn spawn_rag_test_app(
+        sse_body: &'static str,
+        vector_hits: Vec<RetrievedChunk>,
+        keyword_hits: Vec<RetrievedChunk>,
+        budget: ai_core::ContextBudgetConfig,
+    ) -> (
+        Router,
+        Arc<Mutex<Option<serde_json::Value>>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let captured = Arc::new(Mutex::new(None::<serde_json::Value>));
+        let capture_clone = Arc::clone(&captured);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-
         let upstream = Router::new().route(
             "/chat/completions",
             post(move |Json(body): Json<serde_json::Value>| {
                 let capture = Arc::clone(&capture_clone);
                 async move {
                     *capture.lock().unwrap() = Some(body);
-                    let sse_body = concat!(
-                        "data: {\"choices\":[{\"delta\":{\"content\":\"RRF merges vector and keyword ranks [^1] \"}}]}\n\n",
-                        "data: {\"choices\":[{\"delta\":{\"content\":\"while pgvector HNSW accelerates ANN lookup [^2].\"}}]}\n\n",
-                        "data: [DONE]\n\n"
-                    );
                     ([("content-type", "text/event-stream")], sse_body)
                 }
             }),
@@ -634,6 +637,37 @@ mod tests {
             axum::serve(listener, upstream).await.unwrap();
         });
 
+        let hybrid = HybridSearchService::new(
+            Arc::new(MockEmbeddingProvider::new(ai_db::EMBEDDING_DIMENSIONS)),
+            Arc::new(StaticVectorRetriever { hits: vector_hits }),
+            Arc::new(StaticKeywordRetriever { hits: keyword_hits }),
+        );
+        let db = ai_db::connect_lazy("postgres://test:test@localhost:5432/test").unwrap();
+        let mut state = AppState::new(
+            test_config(format!("http://{addr}"), "test-rag-key".to_string()),
+            db,
+        )
+        .with_hybrid_search(hybrid);
+        state.context_assembler = ContextAssembler::new(budget);
+        (build_app(state), captured, server_task)
+    }
+
+    fn assert_messages_within_budget(
+        messages: &[serde_json::Value],
+        budget: &ai_core::ContextBudgetConfig,
+    ) {
+        let counter = ContextAssembler::new(budget.clone()).token_counter();
+        let prompt_tokens: usize = messages
+            .iter()
+            .map(|m| {
+                counter.count(m["content"].as_str().unwrap()) + ai_core::CHAT_MESSAGE_FRAMING_TOKENS
+            })
+            .sum();
+        assert!(prompt_tokens + budget.reserved_response_tokens <= budget.context_window_tokens);
+    }
+
+    #[tokio::test]
+    async fn rag_chat_stream_emits_citations_first_injects_doc_tags_and_tracks_inline_markers() {
         let chunk_rrf = sample_chunk(
             "chunk-rrf",
             "crates/core/src/rrf.rs",
@@ -658,25 +692,33 @@ mod tests {
                 "breadcrumbs": ["Architecture", "pgvector HNSW"]
             }),
         );
-
-        let hybrid = HybridSearchService::new(
-            Arc::new(MockEmbeddingProvider::new(ai_db::EMBEDDING_DIMENSIONS)),
-            Arc::new(StaticVectorRetriever {
-                hits: vec![chunk_rrf.clone(), chunk_hnsw.clone()],
-            }),
-            Arc::new(StaticKeywordRetriever {
-                hits: vec![chunk_rrf.clone()],
-            }),
+        let sse_body = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"RRF merges vector and keyword ranks [^1] \"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"while pgvector HNSW accelerates ANN lookup [^2].\"}}]}\n\n",
+            "data: [DONE]\n\n"
         );
-
-        let db = ai_db::connect_lazy("postgres://test:test@localhost:5432/test").unwrap();
-        let state = AppState::new(
-            test_config(format!("http://{addr}"), "test-rag-key".to_string()),
-            db,
+        let budget = ai_core::ContextBudgetConfig::default()
+            .with_context_window(512)
+            .with_reserved_response(128);
+        let (app, captured_request, server_task) = spawn_rag_test_app(
+            sse_body,
+            vec![chunk_rrf.clone(), chunk_hnsw],
+            vec![chunk_rrf],
+            budget.clone(),
         )
-        .with_hybrid_search(hybrid);
+        .await;
 
-        let app = build_app(state);
+        let oversized = Request::builder()
+            .method(Method::POST)
+            .uri("/api/chat/rag/stream")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({ "prompt": " x".repeat(600) }).to_string(),
+            ))
+            .unwrap();
+        let rejected = app.clone().oneshot(oversized).await.unwrap();
+        assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
+        assert!(captured_request.lock().unwrap().is_none());
 
         let req = Request::builder()
             .method(Method::POST)
@@ -685,6 +727,12 @@ mod tests {
             .body(Body::from(
                 json!({
                     "prompt": "How do RRF and pgvector HNSW work together?",
+                    "history": [
+                        {"role": "user", "content": " x".repeat(600)},
+                        {"role": "assistant", "content": "Orphaned reply"},
+                        {"role": "user", "content": "Recent question"},
+                        {"role": "assistant", "content": "Recent answer"}
+                    ],
                     "rag": { "top_k": 4 }
                 })
                 .to_string(),
@@ -697,7 +745,6 @@ mod tests {
         let events = BodyDataStream::new(response.into_body()).eventsource();
         tokio::pin!(events);
 
-        // 1. First SSE packet MUST be `event: citations` with structured CitationMeta items.
         let first = events.next().await.unwrap().unwrap();
         assert_eq!(first.event, "citations");
         let citations_payload: StreamCitations = serde_json::from_str(&first.data).unwrap();
@@ -720,7 +767,6 @@ mod tests {
                 .contains("pgvector HNSW")
         );
 
-        // 2. Subsequent packets are `event: delta`.
         let mut streamed_text = String::new();
         let mut done_payload: Option<RagStreamDone> = None;
 
@@ -741,7 +787,6 @@ mod tests {
         assert!(streamed_text.contains("[^1]"));
         assert!(streamed_text.contains("[^2]"));
 
-        // 3. Terminal `event: done` confirms both citations and inline referenced_citations.
         let done = done_payload.expect("stream must emit terminal done event");
         assert_eq!(done.citations, citations_payload.citations);
         assert_eq!(done.referenced_citations, vec![1, 2]);
@@ -752,7 +797,6 @@ mod tests {
             );
         }
 
-        // 4. Verify the upstream LLM actually received the injected `[Doc 1: ...]` & `[Doc 2: ...]` system prompt.
         let upstream_body = captured_request
             .lock()
             .unwrap()
@@ -764,7 +808,82 @@ mod tests {
         assert!(system_prompt.contains("[Doc 1:"));
         assert!(system_prompt.contains("[Doc 2:"));
         assert!(system_prompt.contains("[^1]"));
-        assert_eq!(messages[1]["role"], "user");
+        let contents: Vec<_> = messages
+            .iter()
+            .skip(1)
+            .map(|message| message["content"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            contents,
+            [
+                "Recent question",
+                "Recent answer",
+                "How do RRF and pgvector HNSW work together?",
+            ]
+        );
+        assert_messages_within_budget(messages, &budget);
+
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn rag_chat_stream_preserves_citations_even_with_long_history() {
+        let chunk = sample_chunk(
+            "chunk-long-hist",
+            "docs/rag.md",
+            0,
+            "RRF k=60 fuses dense vector similarity and sparse keyword matches.",
+            0.9,
+            json!({ "file_path": "docs/rag.md" }),
+        );
+        let sse_body = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Grounded answer [^1].\"}}]}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let budget = ai_core::ContextBudgetConfig::default()
+            .with_context_window(512)
+            .with_reserved_response(128);
+        let (app, captured_request, server_task) =
+            spawn_rag_test_app(sse_body, vec![chunk.clone()], vec![chunk], budget.clone()).await;
+
+        let long_history: Vec<_> = (0..10)
+            .map(|i| {
+                json!({
+                    "role": if i % 2 == 0 { "user" } else { "assistant" },
+                    "content": format!("History turn {i}: {}", "contextual filler ".repeat(14)),
+                })
+            })
+            .collect();
+
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/api/chat/rag/stream")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({
+                    "prompt": "How does RRF work?",
+                    "history": long_history,
+                    "rag": { "top_k": 2 }
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let events = BodyDataStream::new(resp.into_body()).eventsource();
+        tokio::pin!(events);
+        let first = events.next().await.unwrap().unwrap();
+        assert_eq!(first.event, "citations");
+        let citations_payload: StreamCitations = serde_json::from_str(&first.data).unwrap();
+        assert_eq!(citations_payload.citations.len(), 1);
+
+        while events.next().await.is_some() {}
+
+        let upstream_body = captured_request.lock().unwrap().clone().unwrap();
+        let messages = upstream_body["messages"].as_array().unwrap();
+        assert!(messages[0]["content"].as_str().unwrap().contains("[Doc 1:"));
+        assert_messages_within_budget(messages, &budget);
 
         server_task.abort();
     }
