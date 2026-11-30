@@ -1,6 +1,7 @@
 pub mod builtins;
 pub mod executor;
 pub mod registry;
+pub mod state_machine;
 pub mod tool;
 
 pub use builtins::{
@@ -14,6 +15,10 @@ pub use executor::{
     ToolCallStatus, ToolLoopConfig, ToolLoopError, ToolLoopExecutor, ToolLoopResult,
 };
 pub use registry::{DEFAULT_TOOL_TIMEOUT, ToolRegistry};
+pub use state_machine::{
+    AgentEffect, AgentEvent, AgentState, AgentTransition, InvalidTransitionError, PendingApproval,
+    StepExecutionStatus, StepRecord, step,
+};
 pub use tool::{
     DEFAULT_MAX_TOOL_OUTPUT_CHARS, MAX_TOOL_NAME_LEN, Tool, ToolExecutionError, ToolOutput,
     ToolRegistrationError, ToolRiskLevel, ToolSpec, TypedTool, is_valid_tool_name,

@@ -178,7 +178,7 @@
 
 **本周目标**：用 Rust `enum` + `match` 构建编译期完备的 Plan-and-Execute 状态机、并发子任务调研与可持久化挂起审批闭环。
 
-- [ ] **Day 82：用 Rust `enum AgentState` 设计编译期完备的确定性状态机**
+- [x] **Day 82：用 Rust `enum AgentState` 设计编译期完备的确定性状态机**
   - **10 min 速览**：理解如何用代数数据类型消除非法状态转移（例如未审批前无法执行高风险动作、终态不可再转移）。
   - **30 min 实战**：
     1. 定义 `AgentState`、`AgentEvent`、`AgentTransition` 与纯函数转移引擎 `step(state, event)`。
