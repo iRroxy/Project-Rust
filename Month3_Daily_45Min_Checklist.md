@@ -146,7 +146,7 @@
     2. 实现 `resources/list` 与 `resources/read`（`kb://documents/{document_id}`）按需读取已入库文档切片。
   - **验收 Commit**：`git commit -m "feat(mcp): expose hybrid RAG search, AST parser, and document resources via MCP"`
 
-- [ ] **Day 78：在 `crates/server` 挂载 MCP HTTP / SSE 传输端点 (`/mcp`)**
+- [x] **Day 78：在 `crates/server` 挂载 MCP HTTP / SSE 传输端点 (`/mcp`)**
   - **10 min 速览**：学习 MCP Streamable HTTP / SSE 远程传输规范及鉴权头校验。
   - **30 min 实战**：
     1. 在 Axum 路由新增 `/mcp` 端点，复用 `crates/mcp` 的协议分发器处理请求。

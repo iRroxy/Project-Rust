@@ -2,6 +2,7 @@ mod agent;
 mod conversations;
 mod documents;
 mod error;
+mod mcp;
 mod rag;
 mod search;
 mod state;
@@ -191,6 +192,7 @@ pub fn build_app(state: AppState) -> Router {
         .route("/api/chat", post(chat))
         .route("/api/chat/rag/stream", post(rag::rag_chat_stream))
         .route("/api/agent/chat/stream", post(agent::agent_chat_stream))
+        .route("/mcp", post(mcp::mcp_post).get(mcp::mcp_sse))
         .route(
             "/api/documents/ingest",
             post(documents::ingest_document).layer(DefaultBodyLimit::max(4 * 1024 * 1024)),
@@ -277,6 +279,7 @@ mod tests {
             llm_reasoning_model: reasoning_model.map(str::to_string),
             llm_reasoning_api_base: None,
             llm_reasoning_api_key: None,
+            mcp_auth_token: None,
             embedding: crate::state::EmbeddingConfig::default(),
             reranker: crate::state::RerankerConfig::default(),
             database_url: "postgres://test:test@localhost:5432/test".to_string(),

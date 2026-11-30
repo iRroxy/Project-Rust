@@ -173,6 +173,7 @@ pub struct AppConfig {
     pub llm_reasoning_model: Option<String>,
     pub llm_reasoning_api_base: Option<String>,
     pub llm_reasoning_api_key: Option<String>,
+    pub mcp_auth_token: Option<String>,
     pub embedding: EmbeddingConfig,
     pub reranker: RerankerConfig,
     pub database_url: String,
@@ -194,6 +195,10 @@ impl fmt::Debug for AppConfig {
             .field(
                 "llm_reasoning_api_key",
                 &self.llm_reasoning_api_key.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field(
+                "mcp_auth_token",
+                &self.mcp_auth_token.as_ref().map(|_| "[REDACTED]"),
             )
             .field("embedding", &self.embedding)
             .field("reranker", &self.reranker)
@@ -236,6 +241,7 @@ impl AppConfig {
         let llm_reasoning_model = env_non_empty("LLM_REASONING_MODEL");
         let llm_reasoning_api_base = env_non_empty("LLM_REASONING_API_BASE");
         let llm_reasoning_api_key = env_non_empty("LLM_REASONING_API_KEY");
+        let mcp_auth_token = env_non_empty("MCP_AUTH_TOKEN");
         let embedding = EmbeddingConfig::from_env();
         let reranker = RerankerConfig::from_env();
         let database_url = env_non_empty("DATABASE_URL").expect("DATABASE_URL must be set");
@@ -252,6 +258,7 @@ impl AppConfig {
             llm_reasoning_model,
             llm_reasoning_api_base,
             llm_reasoning_api_key,
+            mcp_auth_token,
             embedding,
             reranker,
             database_url,
@@ -287,6 +294,7 @@ pub struct AppState {
     pub hybrid_search: HybridSearchService,
     pub context_assembler: ContextAssembler,
     pub agent_tools: ai_agent::ToolRegistry,
+    pub mcp_server: Arc<ai_mcp::McpServer>,
     pub db: PgPool,
     models: Arc<ModelsInfo>,
 }
@@ -488,6 +496,7 @@ impl AppState {
         let context_assembler = ContextAssembler::with_defaults();
         let agent_tools =
             crate::agent::build_agent_tool_registry(Arc::new(hybrid_search.clone()), db.clone());
+        let mcp_server = crate::mcp::build_mcp_server(Arc::new(hybrid_search.clone()), db.clone());
 
         Self {
             config: Arc::new(config),
@@ -498,6 +507,7 @@ impl AppState {
             hybrid_search,
             context_assembler,
             agent_tools,
+            mcp_server,
             db,
             models: Arc::new(models),
         }
@@ -530,6 +540,7 @@ impl AppState {
         let context_assembler = ContextAssembler::with_defaults();
         let agent_tools =
             crate::agent::build_agent_tool_registry(Arc::new(hybrid_search.clone()), db.clone());
+        let mcp_server = crate::mcp::build_mcp_server(Arc::new(hybrid_search.clone()), db.clone());
         Self {
             config: Arc::new(config),
             llm,
@@ -539,6 +550,7 @@ impl AppState {
             hybrid_search,
             context_assembler,
             agent_tools,
+            mcp_server,
             db,
             models: Arc::new(models_info),
         }
@@ -554,6 +566,8 @@ impl AppState {
             Arc::new(self.hybrid_search.clone()),
             self.db.clone(),
         );
+        self.mcp_server =
+            crate::mcp::build_mcp_server(Arc::new(self.hybrid_search.clone()), self.db.clone());
         self.embeddings = embeddings;
         self
     }
@@ -565,12 +579,21 @@ impl AppState {
             Arc::new(self.hybrid_search.clone()),
             self.db.clone(),
         );
+        self.mcp_server =
+            crate::mcp::build_mcp_server(Arc::new(self.hybrid_search.clone()), self.db.clone());
         self
     }
 
     #[cfg(test)]
     pub fn with_agent_tools(mut self, tools: ai_agent::ToolRegistry) -> Self {
         self.agent_tools = tools;
+        self
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub fn with_mcp_server(mut self, mcp_server: Arc<ai_mcp::McpServer>) -> Self {
+        self.mcp_server = mcp_server;
         self
     }
 
@@ -636,6 +659,7 @@ mod tests {
             llm_reasoning_model: None,
             llm_reasoning_api_base: None,
             llm_reasoning_api_key: Some("sk-reasoning-secret".to_string()),
+            mcp_auth_token: Some("mcp-secret-token".to_string()),
             embedding: EmbeddingConfig {
                 api_key: Some("sk-embed-secret".to_string()),
                 ..EmbeddingConfig::default()
@@ -651,6 +675,7 @@ mod tests {
         assert!(!rendered.contains("sk-reasoning-secret"));
         assert!(!rendered.contains("sk-embed-secret"));
         assert!(!rendered.contains("sk-rerank-secret"));
+        assert!(!rendered.contains("mcp-secret-token"));
         assert!(!rendered.contains("dbpass"));
         assert!(rendered.contains("[REDACTED]"));
     }
@@ -692,6 +717,7 @@ mod tests {
                 llm_reasoning_model: Some("o3-mini".to_string()),
                 llm_reasoning_api_base: Some(format!("http://{addr}")),
                 llm_reasoning_api_key: None,
+                mcp_auth_token: None,
                 embedding: EmbeddingConfig::default(),
                 reranker: RerankerConfig::default(),
                 database_url: String::new(),
@@ -755,6 +781,7 @@ mod tests {
                 llm_reasoning_model: Some("deepseek-reasoner".to_string()),
                 llm_reasoning_api_base: Some(format!("http://{addr}")),
                 llm_reasoning_api_key: None,
+                mcp_auth_token: None,
                 embedding: EmbeddingConfig::default(),
                 reranker: RerankerConfig::default(),
                 database_url: String::new(),

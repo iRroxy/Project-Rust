@@ -136,6 +136,7 @@ dependencies = [
  "ai-agent",
  "ai-core",
  "ai-db",
+ "ai-mcp",
  "ai-parser",
  "anyhow",
  "axum",

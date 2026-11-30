@@ -50,4 +50,5 @@ chrono = { version = "0.4", features = ["serde"] }
 ai-agent = { path = "crates/agent" }
 ai-db = { path = "crates/db" }
 ai-core = { path = "crates/core" }
+ai-mcp = { path = "crates/mcp" }
 ai-parser = { path = "crates/parser" }

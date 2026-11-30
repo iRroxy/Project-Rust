@@ -13,6 +13,7 @@ axum.workspace = true
 dotenvy.workspace = true
 ai-agent.workspace = true
 ai-core.workspace = true
+ai-mcp.workspace = true
 ai-parser.workspace = true
 anyhow.workspace = true
 thiserror.workspace = true
