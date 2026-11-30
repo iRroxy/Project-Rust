@@ -36,7 +36,7 @@
     3. 编写端到端测试验证精排生效及上游故障时平滑退化回 RRF 排序。
   - **验收 Commit**：`git commit -m "feat(server): wire optional reranker stage into hybrid search and RAG endpoints"`
 
-- [ ] **Day 64：初始化 `crates/eval` (`rag-eval` CLI) 与黄金评测集 Schema**
+- [x] **Day 64：初始化 `crates/eval` (`rag-eval` CLI) 与黄金评测集 Schema**
   - **10 min 速览**：学习 `clap` derive CLI 设计与 RAG 黄金评测集（Golden Dataset）的样本结构设计。
   - **30 min 实战**：
     1. 新建 `crates/eval`（`rag-eval` 二进制）并在 Workspace 注册，引入 `clap`。
@@ -44,21 +44,21 @@
     3. 编写样本解析与校验单元测试。
   - **验收 Commit**：`git commit -m "feat(eval): init rag-eval CLI crate and golden dataset schema"`
 
-- [ ] **Day 65：在 `rag-eval` 实现纯 Rust 检索评测指标（Recall@K / MRR / nDCG@K / P99）**
+- [x] **Day 65：在 `rag-eval` 实现纯 Rust 检索评测指标（Recall@K / MRR / nDCG@K / P99）**
   - **10 min 速览**：掌握信息检索核心指标 `Recall@K`、`Precision@K`、`MRR`（Mean Reciprocal Rank）与 `nDCG@K` 的精确公式。
   - **30 min 实战**：
     1. 实现无外部依赖的 `RetrievalMetrics` 计算模块与延迟分位数统计（p50/p95/p99）。
     2. 编写边界单元测试验证完美排序（1.0）、完全未命中（0.0）与部分命中分值。
   - **验收 Commit**：`git commit -m "feat(eval): implement Recall@K, MRR, nDCG@K, and latency percentile metrics"`
 
-- [ ] **Day 66：实现并发限流的 `LLM-as-a-Judge` 忠实度与相关性自动评分**
+- [x] **Day 66：实现并发限流的 `LLM-as-a-Judge` 忠实度与相关性自动评分**
   - **10 min 速览**：了解 RAG 端到端评估中的 Faithfulness（是否幻觉）与 Answer Relevance（是否答非所问）结构化打分协议。
   - **30 min 实战**：
     1. 复用 `ModelProviderExt::chat_structured` 定义 `JudgeScore`（1–5 分 + 理由 + 支撑句核验）。
     2. 使用 `tokio::sync::Semaphore` 控制并发评测度，生成 Markdown / JSON 汇总报告。
   - **验收 Commit**：`git commit -m "feat(eval): add structured LLM-as-a-Judge faithfulness and relevance scorer"`
 
-- [ ] **Day 67：第九周质量回归闭环：仓库黄金评测集与检索策略对比基线**
+- [x] **Day 67：第九周质量回归闭环：仓库黄金评测集与检索策略对比基线**
   - **45 min 实战**：
     1. 为本仓库代码与文档构建 25+ 条黄金测试样本（覆盖 AST 符号、错误码、架构概念、多轮指代追问）。
     2. 使用 `rag-eval` 一键对比 `Vector-only` vs `Keyword-only` vs `Hybrid RRF` vs `Hybrid + Reranker` 指标并沉淀报告。
