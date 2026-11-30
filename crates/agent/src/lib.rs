@@ -1,5 +1,6 @@
 pub mod builtins;
 pub mod executor;
+pub mod parallel;
 pub mod planner;
 pub mod registry;
 pub mod state_machine;
@@ -14,6 +15,11 @@ pub use builtins::{
 pub use executor::{
     AgentLoopEvent, DEFAULT_MAX_CONSECUTIVE_FAILURES, DEFAULT_MAX_STEPS, ToolCallRecord,
     ToolCallStatus, ToolLoopConfig, ToolLoopError, ToolLoopExecutor, ToolLoopResult,
+};
+pub use parallel::{
+    DEFAULT_PARALLEL_CONCURRENCY, DEFAULT_PARALLEL_STEP_TIMEOUT, ParallelRunError,
+    ParallelRunnerConfig, ParallelStepResult, ParallelStepRunner, ParallelWaveSummary,
+    partition_plan_waves,
 };
 pub use planner::{
     DEFAULT_MAX_REFLECTIONS, ExecutionPlan, MAX_PLAN_STEPS, PlanAndExecuteEngine,

@@ -192,7 +192,7 @@
     2. 实现按步推进与反思（Reflection）重规划逻辑，记录每步耗时与结果摘要。
   - **验收 Commit**：`git commit -m "feat(agent): add structured Plan-and-Execute planner and reflection loop"`
 
-- [ ] **Day 84：基于 `tokio::task::JoinSet` 实现并发子任务调研（Map-Reduce Sub-agents）**
+- [x] **Day 84：基于 `tokio::task::JoinSet` 实现并发子任务调研（Map-Reduce Sub-agents）**
   - **10 min 速览**：将互不依赖的只读子步骤放入 `JoinSet` 并发执行，配合 `Semaphore` 与单步超时，最后归约汇总上下文。
   - **30 min 实战**：
     1. 实现 `ParallelStepRunner` 并发调度只读调研步骤并聚合结果。
