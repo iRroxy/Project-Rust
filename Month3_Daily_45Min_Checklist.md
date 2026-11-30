@@ -70,7 +70,7 @@
 
 **本周目标**：发挥 Rust 泛型与 `schemars` 优势，构建编译期类型安全的工具注册表、多轮函数调用协议与自动纠错循环。
 
-- [ ] **Day 68：初始化 `crates/agent` 并抽象对象安全 `Tool` Trait 与 `TypedTool<Args>`**
+- [x] **Day 68：初始化 `crates/agent` 并抽象对象安全 `Tool` Trait 与 `TypedTool<Args>`**
   - **10 min 速览**：理解如何用泛型包装器把强类型 Rust 结构体参数自动桥接为动态 `serde_json::Value` 调用接口。
   - **30 min 实战**：
     1. 新建 `crates/agent`（`ai-agent`）并在 Workspace 注册。
