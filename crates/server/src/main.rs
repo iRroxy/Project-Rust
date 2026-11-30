@@ -1,3 +1,4 @@
+mod agent;
 mod conversations;
 mod documents;
 mod error;
@@ -189,6 +190,7 @@ pub fn build_app(state: AppState) -> Router {
         .route("/api/analyze", post(analyze))
         .route("/api/chat", post(chat))
         .route("/api/chat/rag/stream", post(rag::rag_chat_stream))
+        .route("/api/agent/chat/stream", post(agent::agent_chat_stream))
         .route(
             "/api/documents/ingest",
             post(documents::ingest_document).layer(DefaultBodyLimit::max(4 * 1024 * 1024)),

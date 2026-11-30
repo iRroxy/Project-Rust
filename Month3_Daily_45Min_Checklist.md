@@ -99,7 +99,7 @@
     2. 强制配置 `max_steps`、单工具超时与每工具最大连续失败次数，防止死循环与费用失控。
   - **验收 Commit**：`git commit -m "feat(agent): implement tool-calling execution loop with self-correction retries"`
 
-- [ ] **Day 72：新增 `POST /api/agent/chat/stream` 流式工具调用 SSE 协议**
+- [x] **Day 72：新增 `POST /api/agent/chat/stream` 流式工具调用 SSE 协议**
   - **10 min 速览**：设计流式 Agent 执行事件（`event: tool_call`、`event: tool_result`、`event: delta`、`event: done`）。
   - **30 min 实战**：
     1. 在 `crates/server` 暴露流式 Agent 对话端点，复用 `tokio::select!` 支持客户端断连立即中止未完成工具循环。

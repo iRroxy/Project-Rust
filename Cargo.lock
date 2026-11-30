@@ -117,6 +117,7 @@ dependencies = [
 name = "ai-server"
 version = "0.2.0"
 dependencies = [
+ "ai-agent",
  "ai-core",
  "ai-db",
  "ai-parser",

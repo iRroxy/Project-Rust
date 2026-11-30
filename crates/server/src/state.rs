@@ -286,6 +286,7 @@ pub struct AppState {
     pub reranker: Arc<dyn Reranker>,
     pub hybrid_search: HybridSearchService,
     pub context_assembler: ContextAssembler,
+    pub agent_tools: ai_agent::ToolRegistry,
     pub db: PgPool,
     models: Arc<ModelsInfo>,
 }
@@ -485,6 +486,8 @@ impl AppState {
         let hybrid_search = build_pg_hybrid_search(db.clone(), Arc::clone(&embeddings))
             .with_reranker(Arc::clone(&reranker));
         let context_assembler = ContextAssembler::with_defaults();
+        let agent_tools =
+            crate::agent::build_agent_tool_registry(Arc::new(hybrid_search.clone()), db.clone());
 
         Self {
             config: Arc::new(config),
@@ -494,6 +497,7 @@ impl AppState {
             reranker,
             hybrid_search,
             context_assembler,
+            agent_tools,
             db,
             models: Arc::new(models),
         }
@@ -524,6 +528,8 @@ impl AppState {
         let hybrid_search = build_pg_hybrid_search(db.clone(), Arc::clone(&embeddings))
             .with_reranker(Arc::clone(&reranker));
         let context_assembler = ContextAssembler::with_defaults();
+        let agent_tools =
+            crate::agent::build_agent_tool_registry(Arc::new(hybrid_search.clone()), db.clone());
         Self {
             config: Arc::new(config),
             llm,
@@ -532,6 +538,7 @@ impl AppState {
             reranker,
             hybrid_search,
             context_assembler,
+            agent_tools,
             db,
             models: Arc::new(models_info),
         }
@@ -543,6 +550,10 @@ impl AppState {
             build_embedding_pipeline(Arc::clone(&embeddings), &self.config.embedding);
         self.hybrid_search = build_pg_hybrid_search(self.db.clone(), Arc::clone(&embeddings))
             .with_reranker(Arc::clone(&self.reranker));
+        self.agent_tools = crate::agent::build_agent_tool_registry(
+            Arc::new(self.hybrid_search.clone()),
+            self.db.clone(),
+        );
         self.embeddings = embeddings;
         self
     }
@@ -550,6 +561,16 @@ impl AppState {
     #[cfg(test)]
     pub fn with_hybrid_search(mut self, hybrid_search: HybridSearchService) -> Self {
         self.hybrid_search = hybrid_search;
+        self.agent_tools = crate::agent::build_agent_tool_registry(
+            Arc::new(self.hybrid_search.clone()),
+            self.db.clone(),
+        );
+        self
+    }
+
+    #[cfg(test)]
+    pub fn with_agent_tools(mut self, tools: ai_agent::ToolRegistry) -> Self {
+        self.agent_tools = tools;
         self
     }
 
