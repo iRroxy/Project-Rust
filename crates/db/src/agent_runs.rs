@@ -1,7 +1,7 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sqlx::{FromRow, PgPool};
+use sqlx::{FromRow, PgConnection, PgExecutor, PgPool};
 use thiserror::Error;
 use uuid::Uuid;
 
@@ -161,7 +161,10 @@ impl AgentRunRepository {
         Ok(row)
     }
 
-    pub async fn get_run(pool: &PgPool, run_id: Uuid) -> Result<AgentRunRecord, AgentRunRepoError> {
+    pub async fn get_run<'e>(
+        executor: impl PgExecutor<'e>,
+        run_id: Uuid,
+    ) -> Result<AgentRunRecord, AgentRunRepoError> {
         sqlx::query_as::<_, AgentRunRecord>(
             r#"
             SELECT
@@ -179,7 +182,7 @@ impl AgentRunRepository {
             "#,
         )
         .bind(run_id)
-        .fetch_optional(pool)
+        .fetch_optional(executor)
         .await?
         .ok_or_else(|| AgentRunRepoError::NotFound(format!("agent run {run_id} not found")))
     }
@@ -212,8 +215,8 @@ impl AgentRunRepository {
         Ok(rows)
     }
 
-    pub async fn update_run_state(
-        pool: &PgPool,
+    pub async fn update_run_state<'e>(
+        executor: impl PgExecutor<'e>,
         run_id: Uuid,
         status: &str,
         state_json: &Value,
@@ -256,15 +259,15 @@ impl AgentRunRepository {
         .bind(plan_json)
         .bind(final_answer)
         .bind(error_message)
-        .fetch_optional(pool)
+        .fetch_optional(executor)
         .await?
         .ok_or_else(|| AgentRunRepoError::NotFound(format!("agent run {run_id} not found")))?;
 
         Ok(row)
     }
 
-    pub async fn upsert_step(
-        pool: &PgPool,
+    pub async fn upsert_step<'e>(
+        executor: impl PgExecutor<'e>,
         input: NewAgentStep,
     ) -> Result<AgentStepRecord, AgentRunRepoError> {
         let step_id = input.step_id.trim();
@@ -327,14 +330,14 @@ impl AgentRunRepository {
         .bind(input.status.trim())
         .bind(input.output.as_deref())
         .bind(input.duration_ms)
-        .fetch_one(pool)
+        .fetch_one(executor)
         .await?;
 
         Ok(row)
     }
 
-    pub async fn list_steps(
-        pool: &PgPool,
+    pub async fn list_steps<'e>(
+        executor: impl PgExecutor<'e>,
         run_id: Uuid,
     ) -> Result<Vec<AgentStepRecord>, AgentRunRepoError> {
         let rows = sqlx::query_as::<_, AgentStepRecord>(
@@ -358,13 +361,13 @@ impl AgentRunRepository {
             "#,
         )
         .bind(run_id)
-        .fetch_all(pool)
+        .fetch_all(executor)
         .await?;
         Ok(rows)
     }
 
-    pub async fn create_approval(
-        pool: &PgPool,
+    pub async fn create_approval<'e>(
+        executor: impl PgExecutor<'e>,
         input: NewAgentApproval,
     ) -> Result<AgentApprovalRecord, AgentRunRepoError> {
         if input.step_id.trim().is_empty() || input.tool_name.trim().is_empty() {
@@ -395,14 +398,14 @@ impl AgentRunRepository {
         .bind(input.tool_name.trim())
         .bind(&input.arguments_json)
         .bind(input.reason.trim())
-        .fetch_one(pool)
+        .fetch_one(executor)
         .await?;
 
         Ok(row)
     }
 
-    pub async fn get_pending_approval(
-        pool: &PgPool,
+    pub async fn get_pending_approval<'e>(
+        executor: impl PgExecutor<'e>,
         run_id: Uuid,
     ) -> Result<Option<AgentApprovalRecord>, AgentRunRepoError> {
         let row = sqlx::query_as::<_, AgentApprovalRecord>(
@@ -425,7 +428,7 @@ impl AgentRunRepository {
             "#,
         )
         .bind(run_id)
-        .fetch_optional(pool)
+        .fetch_optional(executor)
         .await?;
         Ok(row)
     }
@@ -436,6 +439,17 @@ impl AgentRunRepository {
     /// high-risk tools cannot be executed more than once.
     pub async fn decide_approval(
         pool: &PgPool,
+        run_id: Uuid,
+        approval_id: Uuid,
+        decision: &str,
+        note: Option<&str>,
+    ) -> Result<AgentApprovalRecord, AgentRunRepoError> {
+        let mut connection = pool.acquire().await?;
+        Self::decide_approval_on(&mut connection, run_id, approval_id, decision, note).await
+    }
+
+    pub async fn decide_approval_on(
+        connection: &mut PgConnection,
         run_id: Uuid,
         approval_id: Uuid,
         decision: &str,
@@ -473,7 +487,7 @@ impl AgentRunRepository {
         .bind(run_id)
         .bind(decision)
         .bind(note)
-        .fetch_optional(pool)
+        .fetch_optional(&mut *connection)
         .await?;
 
         if let Some(record) = updated {
@@ -484,7 +498,7 @@ impl AgentRunRepository {
             sqlx::query_scalar("SELECT status FROM agent_approvals WHERE id = $1 AND run_id = $2")
                 .bind(approval_id)
                 .bind(run_id)
-                .fetch_optional(pool)
+                .fetch_optional(&mut *connection)
                 .await?;
 
         match existing_status {
@@ -501,9 +515,14 @@ impl AgentRunRepository {
         pool: &PgPool,
         run_id: Uuid,
     ) -> Result<AgentRunDetail, AgentRunRepoError> {
-        let run = Self::get_run(pool, run_id).await?;
-        let steps = Self::list_steps(pool, run_id).await?;
-        let pending_approval = Self::get_pending_approval(pool, run_id).await?;
+        let mut snapshot = pool.begin().await?;
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+            .execute(&mut *snapshot)
+            .await?;
+        let run = Self::get_run(&mut *snapshot, run_id).await?;
+        let steps = Self::list_steps(&mut *snapshot, run_id).await?;
+        let pending_approval = Self::get_pending_approval(&mut *snapshot, run_id).await?;
+        snapshot.commit().await?;
         Ok(AgentRunDetail {
             run,
             steps,

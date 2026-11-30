@@ -320,6 +320,18 @@ impl PlanAndExecuteEngine {
         approval_id: &str,
         selection: ModelSelection<'_>,
     ) -> Result<PlanExecutionOutcome, PlannerError> {
+        self.resume_after_approval_with_progress(state, plan, approval_id, selection, |_| {})
+            .await
+    }
+
+    pub async fn resume_after_approval_with_progress(
+        &self,
+        state: AgentState,
+        plan: ExecutionPlan,
+        approval_id: &str,
+        selection: ModelSelection<'_>,
+        mut observe: impl FnMut(PlanProgress),
+    ) -> Result<PlanExecutionOutcome, PlannerError> {
         let goal = state.goal().to_string();
         let next_state = step(
             state,
@@ -359,7 +371,7 @@ impl PlanAndExecuteEngine {
             cursor,
             true,
             selection,
-            &mut |_| {},
+            &mut observe,
         )
         .await
     }

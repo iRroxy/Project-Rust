@@ -227,7 +227,7 @@
     2. 接入 `approval_required` 事件与批准/拒绝 API，跑通前后端人机协同闭环。
   - **验收 Commit**：`git commit -m "feat(web): add agent plan progress UI and human-in-the-loop approval panel"`
 
-- [ ] **Day 89：第十二周端到端压测、故障注入与状态机属性测试**
+- [x] **Day 89：第十二周端到端压测、故障注入与状态机属性测试**
   - **45 min 实战**：
     1. 编写随机事件序列属性测试，验证 `AgentState` 在任意输入下均不违反终态/审批不变式。
     2. 压测多 Agent 并发挂起/恢复与数据库状态一致性，记录峰值内存与延迟基线。

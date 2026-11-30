@@ -524,6 +524,17 @@ async fn persist_plan_outcome(
     run_id: Uuid,
     outcome: &mut PlanExecutionOutcome,
 ) -> AppResult<Option<AgentApprovalRecord>> {
+    let mut transaction = pool.begin().await?;
+    let pending = write_plan_outcome(&mut transaction, run_id, outcome).await?;
+    transaction.commit().await?;
+    Ok(pending)
+}
+
+async fn write_plan_outcome(
+    connection: &mut sqlx::PgConnection,
+    run_id: Uuid,
+    outcome: &mut PlanExecutionOutcome,
+) -> AppResult<Option<AgentApprovalRecord>> {
     let step_lookup: HashMap<&str, (usize, Option<&str>, &Value)> = outcome
         .plan
         .steps
@@ -543,7 +554,7 @@ async fn persist_plan_outcome(
             StepExecutionStatus::Rejected => "rejected",
         };
         AgentRunRepository::upsert_step(
-            pool,
+            &mut *connection,
             NewAgentStep {
                 run_id,
                 step_id: rec.step_id.clone(),
@@ -561,7 +572,7 @@ async fn persist_plan_outcome(
 
     let pending_approval = if let Some(mut pending) = outcome.pending_approval.take() {
         let approval_rec = AgentRunRepository::create_approval(
-            pool,
+            &mut *connection,
             NewAgentApproval {
                 run_id,
                 step_id: pending.step_id.clone(),
@@ -595,7 +606,7 @@ async fn persist_plan_outcome(
             .unwrap_or_else(|| pending.tool_name.clone());
 
         AgentRunRepository::upsert_step(
-            pool,
+            &mut *connection,
             NewAgentStep {
                 run_id,
                 step_id: pending.step_id.clone(),
@@ -626,7 +637,7 @@ async fn persist_plan_outcome(
     };
 
     AgentRunRepository::update_run_state(
-        pool,
+        connection,
         run_id,
         outcome.state.label(),
         &state_json,
@@ -637,6 +648,19 @@ async fn persist_plan_outcome(
     .await?;
 
     Ok(pending_approval)
+}
+
+async fn record_start_failure(pool: &PgPool, run_id: Uuid, goal: &str, reason: &str) {
+    let failed = AgentState::Failed {
+        goal: goal.to_owned(),
+        reason: reason.to_owned(),
+        completed_steps: Vec::new(),
+    };
+    let saved = sqlx::query("UPDATE agent_runs SET status = 'failed', state_json = $2, error_message = $3, updated_at = NOW() WHERE id = $1 AND status = 'planning'")
+        .bind(run_id).bind(json!(failed)).bind(reason).execute(pool).await;
+    if let Err(err) = saved {
+        tracing::error!(%run_id, error = %err, "Failed to save agent run failure");
+    }
 }
 
 fn validate_plan_config(max_reflections: Option<usize>) -> AppResult<PlanExecutionConfig> {
@@ -652,13 +676,12 @@ fn validate_plan_config(max_reflections: Option<usize>) -> AppResult<PlanExecuti
 async fn load_paused_run(
     pool: &PgPool,
     run_id: Uuid,
-) -> AppResult<(
-    AgentRunRecord,
-    AgentState,
-    ExecutionPlan,
-    AgentApprovalRecord,
-)> {
-    let run = AgentRunRepository::get_run(pool, run_id).await?;
+) -> AppResult<(AgentState, ExecutionPlan, AgentApprovalRecord)> {
+    let AgentRunDetail {
+        run,
+        pending_approval,
+        ..
+    } = AgentRunRepository::get_run_detail(pool, run_id).await?;
     if run.status != "awaiting_approval" {
         return Err(AppError::Conflict(format!(
             "agent run {run_id} is in status '{}', expected 'awaiting_approval'",
@@ -673,12 +696,17 @@ async fn load_paused_run(
         .ok_or_else(|| AppError::Internal(anyhow::anyhow!("paused run missing plan_json")))?;
     let plan: ExecutionPlan =
         serde_json::from_value(plan_val).map_err(|err| AppError::Internal(err.into()))?;
-    let pending = AgentRunRepository::get_pending_approval(pool, run_id)
-        .await?
-        .ok_or_else(|| {
-            AppError::Conflict(format!("no pending approval exists for agent run {run_id}"))
-        })?;
-    Ok((run, state, plan, pending))
+    let pending = pending_approval.ok_or_else(|| {
+        AppError::Conflict(format!("no pending approval exists for agent run {run_id}"))
+    })?;
+    if !matches!(&state, AgentState::AwaitingApproval { pending: checkpoint, .. }
+        if checkpoint.approval_id == pending.id.to_string())
+    {
+        return Err(AppError::Conflict(format!(
+            "approval does not match the checkpoint for agent run {run_id}"
+        )));
+    }
+    Ok((state, plan, pending))
 }
 
 /// POST /api/agent/runs — Plans, executes, persists checkpoints, and pauses at `awaiting_approval`
@@ -699,7 +727,10 @@ pub async fn start_agent_run(
     let selection = state.resolve_model_selection(payload.tier, payload.model.as_deref())?;
     let config = validate_plan_config(payload.max_reflections)?;
 
-    let initial_state = AgentState::idle(goal);
+    let initial_state = AgentState::Planning {
+        goal: goal.to_string(),
+        revision: 0,
+    };
     let initial_json =
         serde_json::to_value(&initial_state).map_err(|err| AppError::Internal(err.into()))?;
     let run_rec = AgentRunRepository::create_run(
@@ -718,28 +749,21 @@ pub async fn start_agent_run(
     let mut outcome = match engine.run(goal, selection).await {
         Ok(outcome) => outcome,
         Err(err) => {
-            let err_state = AgentState::Failed {
-                goal: goal.to_string(),
-                reason: err.to_string(),
-                completed_steps: Vec::new(),
-            };
-            if let Ok(err_json) = serde_json::to_value(&err_state) {
-                let _ = AgentRunRepository::update_run_state(
-                    &state.db,
-                    run_rec.id,
-                    "failed",
-                    &err_json,
-                    None,
-                    None,
-                    Some(&err.to_string()),
-                )
-                .await;
-            }
+            record_start_failure(&state.db, run_rec.id, goal, &err.to_string()).await;
             return Err(AppError::Internal(err.into()));
         }
     };
 
-    let _ = persist_plan_outcome(&state.db, run_rec.id, &mut outcome).await?;
+    if let Err(err) = persist_plan_outcome(&state.db, run_rec.id, &mut outcome).await {
+        record_start_failure(
+            &state.db,
+            run_rec.id,
+            goal,
+            "Could not save the agent run outcome",
+        )
+        .await;
+        return Err(err);
+    }
     let detail = AgentRunRepository::get_run_detail(&state.db, run_rec.id).await?;
     Ok(Json(AgentRunResponse {
         run: detail.run,
@@ -771,8 +795,11 @@ pub async fn start_agent_run_stream(
     };
     let config = validate_plan_config(payload.max_reflections)?;
 
-    let initial_json = serde_json::to_value(AgentState::idle(&goal))
-        .map_err(|err| AppError::Internal(err.into()))?;
+    let initial_json = serde_json::to_value(AgentState::Planning {
+        goal: goal.clone(),
+        revision: 0,
+    })
+    .map_err(|err| AppError::Internal(err.into()))?;
     let run_rec = AgentRunRepository::create_run(
         &state.db,
         NewAgentRun {
@@ -811,23 +838,7 @@ pub async fn start_agent_run_stream(
         let mut outcome = match result {
             Ok(outcome) => outcome,
             Err(err) => {
-                let err_state = AgentState::Failed {
-                    goal: goal.clone(),
-                    reason: err.to_string(),
-                    completed_steps: Vec::new(),
-                };
-                if let Ok(err_json) = serde_json::to_value(&err_state) {
-                    let _ = AgentRunRepository::update_run_state(
-                        &state.db,
-                        run_rec.id,
-                        "failed",
-                        &err_json,
-                        None,
-                        None,
-                        Some(&err.to_string()),
-                    )
-                    .await;
-                }
+                record_start_failure(&state.db, run_rec.id, &goal, &err.to_string()).await;
                 send_run_event(
                     &tx,
                     "error",
@@ -846,6 +857,13 @@ pub async fn start_agent_run_stream(
             Ok(pending) => pending,
             Err(err) => {
                 tracing::error!(error = %err, "Failed to persist agent run outcome");
+                record_start_failure(
+                    &state.db,
+                    run_rec.id,
+                    &goal,
+                    "Could not save the agent run outcome",
+                )
+                .await;
                 send_run_event(
                     &tx,
                     "error",
@@ -917,8 +935,20 @@ pub async fn approve_agent_run(
     Path(id): Path<Uuid>,
     Json(payload): Json<ApproveRunRequest>,
 ) -> AppResult<Json<AgentRunResponse>> {
+    // The HTTP request can disappear after the tool has been authorized. Keep
+    // the decision and its checkpoint running independently of that request.
+    tokio::spawn(finish_approved_run(state, id, payload))
+        .await
+        .map_err(|err| AppError::Internal(err.into()))?
+}
+
+async fn finish_approved_run(
+    state: AppState,
+    id: Uuid,
+    payload: ApproveRunRequest,
+) -> AppResult<Json<AgentRunResponse>> {
     let selection = state.resolve_model_selection(payload.tier, payload.model.as_deref())?;
-    let (_run, agent_state, plan, pending) = load_paused_run(&state.db, id).await?;
+    let (agent_state, plan, pending) = load_paused_run(&state.db, id).await?;
 
     let target_approval_id = payload.approval_id.unwrap_or(pending.id);
     if target_approval_id != pending.id {
@@ -928,26 +958,106 @@ pub async fn approve_agent_run(
         )));
     }
 
-    let decided = AgentRunRepository::decide_approval(
-        &state.db,
+    let executing = ai_agent::step(
+        agent_state.clone(),
+        ai_agent::AgentEvent::Approve {
+            approval_id: target_approval_id.to_string(),
+        },
+    )
+    .map_err(|err| AppError::Internal(err.into()))?
+    .next_state;
+    let executing_json = json!(executing);
+    let mut transaction = state.db.begin().await?;
+    AgentRunRepository::decide_approval_on(
+        &mut transaction,
         id,
         target_approval_id,
         "approved",
         payload.note.as_deref(),
     )
     .await?;
+    AgentRunRepository::update_run_state(
+        &mut *transaction,
+        id,
+        executing.label(),
+        &executing_json,
+        None,
+        None,
+        None,
+    )
+    .await?;
+    transaction.commit().await?;
 
     let engine = PlanAndExecuteEngine::new(
         Arc::clone(&state.llm),
         state.agent_tools.clone(),
         PlanExecutionConfig::default(),
     );
-    let mut outcome = engine
-        .resume_after_approval(agent_state, plan, &decided.id.to_string(), selection)
-        .await
-        .map_err(|err| AppError::Internal(err.into()))?;
-
-    let _ = persist_plan_outcome(&state.db, id, &mut outcome).await?;
+    let mut executed_steps = Vec::new();
+    let resumed = engine
+        .resume_after_approval_with_progress(
+            agent_state.clone(),
+            plan.clone(),
+            &target_approval_id.to_string(),
+            selection,
+            |progress| {
+                if let PlanProgress::StepCompleted(record) = progress {
+                    executed_steps.push(record);
+                }
+            },
+        )
+        .await;
+    let result = match resumed {
+        Ok(mut outcome) => persist_plan_outcome(&state.db, id, &mut outcome).await,
+        Err(err) => Err(AppError::Internal(err.into())),
+    };
+    if let Err(err) = result {
+        let reason = err.to_string();
+        let mut completed_steps = agent_state.completed_steps().to_vec();
+        if !executed_steps
+            .iter()
+            .any(|record| record.step_id == pending.step_id)
+        {
+            executed_steps.push(ai_agent::StepRecord {
+                step_id: pending.step_id,
+                title: pending.tool_name,
+                status: StepExecutionStatus::Failed,
+                output: reason.clone(),
+                duration_ms: 0,
+            });
+        }
+        completed_steps.extend(executed_steps);
+        let mut failed = PlanExecutionOutcome {
+            state: AgentState::Failed {
+                goal: agent_state.goal().to_owned(),
+                reason,
+                completed_steps,
+            },
+            plan,
+            answer: None,
+            pending_approval: None,
+            reflections_used: 0,
+        };
+        let save_failure: AppResult<()> = async {
+            let mut transaction = state.db.begin().await?;
+            let current: Value =
+                sqlx::query_scalar("SELECT state_json FROM agent_runs WHERE id = $1 FOR UPDATE")
+                    .bind(id)
+                    .fetch_one(&mut *transaction)
+                    .await?;
+            // A connection error during commit can mask an already saved outcome.
+            if current == executing_json {
+                write_plan_outcome(&mut transaction, id, &mut failed).await?;
+            }
+            transaction.commit().await?;
+            Ok(())
+        }
+        .await;
+        if let Err(save_err) = save_failure {
+            tracing::error!(run_id = %id, error = %save_err, "Failed to save agent resume failure");
+        }
+        return Err(err);
+    }
     let detail = AgentRunRepository::get_run_detail(&state.db, id).await?;
     Ok(Json(AgentRunResponse {
         run: detail.run,
@@ -963,7 +1073,7 @@ pub async fn reject_agent_run(
     Path(id): Path<Uuid>,
     Json(payload): Json<RejectRunRequest>,
 ) -> AppResult<Json<AgentRunResponse>> {
-    let (_run, agent_state, plan, pending) = load_paused_run(&state.db, id).await?;
+    let (agent_state, plan, pending) = load_paused_run(&state.db, id).await?;
 
     let target_approval_id = payload.approval_id.unwrap_or(pending.id);
     if target_approval_id != pending.id {
@@ -980,28 +1090,29 @@ pub async fn reject_agent_run(
         .filter(|s| !s.is_empty())
         .unwrap_or("Rejected by operator");
 
-    let decided = AgentRunRepository::decide_approval(
-        &state.db,
-        id,
-        target_approval_id,
-        "rejected",
-        Some(reason),
-    )
-    .await?;
-
     let engine = PlanAndExecuteEngine::new(
         Arc::clone(&state.llm),
         state.agent_tools.clone(),
         PlanExecutionConfig::default(),
     );
     let mut outcome = engine
-        .reject_pending_approval(agent_state, plan, &decided.id.to_string(), reason)
+        .reject_pending_approval(agent_state, plan, &target_approval_id.to_string(), reason)
         .map_err(|err| match err {
             ai_agent::PlannerError::StateMachine(e) => AppError::Conflict(e.to_string()),
             other => AppError::Internal(other.into()),
         })?;
 
-    let _ = persist_plan_outcome(&state.db, id, &mut outcome).await?;
+    let mut transaction = state.db.begin().await?;
+    AgentRunRepository::decide_approval_on(
+        &mut transaction,
+        id,
+        target_approval_id,
+        "rejected",
+        Some(reason),
+    )
+    .await?;
+    let _ = write_plan_outcome(&mut transaction, id, &mut outcome).await?;
+    transaction.commit().await?;
     let detail = AgentRunRepository::get_run_detail(&state.db, id).await?;
     Ok(Json(AgentRunResponse {
         run: detail.run,
@@ -1012,6 +1123,7 @@ pub async fn reject_agent_run(
 
 #[cfg(test)]
 mod tests {
+    mod hitl;
     use super::*;
     use crate::{build_app, state::AppConfig};
     use ai_agent::{Tool, ToolOutput, ToolRiskLevel, ToolSpec};
@@ -1043,7 +1155,7 @@ mod tests {
     struct ScriptedAgentProvider {
         responses: Mutex<VecDeque<ToolChatResponse>>,
         structured_replies: Mutex<VecDeque<Value>>,
-        chat_replies: Mutex<VecDeque<String>>,
+        chat_replies: Mutex<VecDeque<anyhow::Result<String>>>,
         tool_chat_messages: Mutex<Vec<Vec<AgentMessage>>>,
     }
 
@@ -1061,7 +1173,12 @@ mod tests {
             Arc::new(Self {
                 responses: Mutex::new(VecDeque::new()),
                 structured_replies: Mutex::new(VecDeque::from(structured)),
-                chat_replies: Mutex::new(chats.into_iter().map(str::to_string).collect()),
+                chat_replies: Mutex::new(
+                    chats
+                        .into_iter()
+                        .map(|reply| Ok(reply.to_owned()))
+                        .collect(),
+                ),
                 tool_chat_messages: Mutex::new(Vec::new()),
             })
         }
@@ -1081,12 +1198,11 @@ mod tests {
             _selection: ModelSelection<'a>,
         ) -> BoxFuture<'a, anyhow::Result<String>> {
             Box::pin(async move {
-                Ok(self
-                    .chat_replies
+                self.chat_replies
                     .lock()
                     .unwrap()
                     .pop_front()
-                    .unwrap_or_default())
+                    .unwrap_or_else(|| Ok(String::new()))
             })
         }
 
