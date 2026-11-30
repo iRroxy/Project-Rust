@@ -113,7 +113,7 @@
     2. 在工作台渲染可折叠的工具调用轨迹卡片（工具名、参数、耗时与摘要）。
   - **验收 Commit**：`git commit -m "feat(web): render real-time collapsible tool call trace cards in workbench"`
 
-- [ ] **Day 74：第十周集成测试：多工具编排、自愈纠错与熔断防死循环**
+- [x] **Day 74：第十周集成测试：多工具编排、自愈纠错与熔断防死循环**
   - **45 min 实战**：
     1. 编写端到端测试：验证「检索知识库 → 解析符号 → 总结回答」多步调用闭环。
     2. 验证故意返回非法 JSON 参数触发自愈重试并最终成功，以及超过 `max_steps` 安全熔断。
