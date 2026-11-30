@@ -20,7 +20,7 @@
     3. 在 `crates/server/src/rag.rs` 为 `RagOptions` 新增可选 `rewrite_query` / `auto_route` 开关，并在 `RagRetrievalMeta` 暴露 `rewritten_query` / `retrieval_skipped` 遥测字段。
   - **验收 Commit**：`git commit -m "feat(core): add structured query rewriter and retrieval intent routing"`
 
-- [ ] **Day 62：抽象对象安全 `Reranker` Trait 与本地/远程精排实现**
+- [x] **Day 62：抽象对象安全 `Reranker` Trait 与本地/远程精排实现**
   - **10 min 速览**：理解双塔 Embedding 召回与 Cross-Encoder 交叉注意力精排的精度/延迟权衡。
   - **30 min 实战**：
     1. 在 `crates/core/src/reranker.rs` 定义 `pub trait Reranker: Send + Sync` 与 `RerankResult`。

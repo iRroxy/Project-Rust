@@ -6,6 +6,7 @@ pub mod llm;
 pub mod provider;
 pub mod query_rewrite;
 pub mod report;
+pub mod reranker;
 pub mod rrf;
 
 pub use context::{
@@ -33,6 +34,10 @@ pub use provider::{
 pub use query_rewrite::{
     DEFAULT_REWRITE_HISTORY_TURNS, DEFAULT_REWRITE_MAX_TURN_CHARS, DEFAULT_REWRITE_TIMEOUT,
     QueryRewriteDecision, QueryRewriteOutcome, QueryRewriter, QueryRewriterConfig, RetrievalIntent,
+};
+pub use reranker::{
+    DEFAULT_RERANK_API_BASE, DEFAULT_RERANK_MODEL, DEFAULT_RERANK_TIMEOUT, HttpReranker,
+    LocalLexicalReranker, RerankHit, Reranker, RerankerError,
 };
 pub use rrf::{DEFAULT_RRF_K, FusedChunk, rrf_contribution, rrf_merge};
 use serde::Serialize;
