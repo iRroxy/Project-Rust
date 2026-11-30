@@ -78,7 +78,7 @@
     3. 在调用前自动使用 `jsonschema` 校验入参，并编写单元测试。
   - **验收 Commit**：`git commit -m "feat(agent): init ai-agent crate with typed Tool trait and JSON Schema validation"`
 
-- [ ] **Day 69：实现 `ToolRegistry` 注册表与首批内置知识库只读工具**
+- [x] **Day 69：实现 `ToolRegistry` 注册表与首批内置知识库只读工具**
   - **10 min 速览**：设计工具命名规范、只读/写操作风险等级标记（为后续人机审批做铺垫）与结果长度截断保护。
   - **30 min 实战**：
     1. 实现 `ToolRegistry`（注册、重名保护、导出 OpenAI `tools` JSON 列表、按名派发）。

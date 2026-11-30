@@ -1,5 +1,14 @@
+pub mod builtins;
+pub mod registry;
 pub mod tool;
 
+pub use builtins::{
+    DocumentChunkEntry, DocumentChunkPage, DocumentChunkStore, InMemoryChunkStore,
+    ListDocumentChunksArgs, ParseCodeSymbolsArgs, SearchKnowledgeBaseArgs,
+    list_document_chunks_tool, parse_code_symbols_tool, register_builtin_knowledge_tools,
+    search_knowledge_base_tool,
+};
+pub use registry::{DEFAULT_TOOL_TIMEOUT, ToolRegistry};
 pub use tool::{
     DEFAULT_MAX_TOOL_OUTPUT_CHARS, MAX_TOOL_NAME_LEN, Tool, ToolExecutionError, ToolOutput,
     ToolRegistrationError, ToolRiskLevel, ToolSpec, TypedTool, is_valid_tool_name,

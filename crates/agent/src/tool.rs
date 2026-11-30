@@ -246,7 +246,7 @@ where
 
 impl<Args, F, Fut> Tool for TypedTool<Args, F, Fut>
 where
-    Args: JsonSchema + DeserializeOwned + Send + Sync + 'static,
+    Args: JsonSchema + DeserializeOwned + Send + 'static,
     F: Fn(Args) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = Result<ToolOutput, ToolExecutionError>> + Send + 'static,
 {
