@@ -160,7 +160,7 @@
     2. 编写本地回环自测（Agent 调用自家 `ai-mcp-stdio` 暴露的工具）。
   - **验收 Commit**：`git commit -m "feat(mcp): add MCP client adapter to mount external MCP tools into ToolRegistry"`
 
-- [ ] **Day 80：MCP 协议合规测试套件与 Claude Desktop / Cursor 接入指南**
+- [x] **Day 80：MCP 协议合规测试套件与 Claude Desktop / Cursor 接入指南**
   - **45 min 实战**：
     1. 编写合规集成测试：验证未初始化拦截、未知方法 `-32601`、非法参数 `-32602`、通知无回包与并发调用。
     2. 新增 `docs/MCP.md` 提供 Claude Desktop / Cursor 开箱即用的 JSON 配置示例。
