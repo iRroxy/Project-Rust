@@ -106,7 +106,7 @@
     2. 编写端到端 SSE 集成测试。
   - **验收 Commit**：`git commit -m "feat(server): add streaming agent endpoint with tool_call and tool_result SSE events"`
 
-- [ ] **Day 73：前端 Next.js 工作台新增工具调用过程实时折叠卡片**
+- [x] **Day 73：前端 Next.js 工作台新增工具调用过程实时折叠卡片**
   - **10 min 速览**：设计清晰的 Agent 思考/工具调用轨迹 UI，支持实时更新状态（执行中 / 成功 / 重试 / 失败）。
   - **30 min 实战**：
     1. 扩展 `web/src/lib/api.ts` 解析 `tool_call` 与 `tool_result` SSE 事件。

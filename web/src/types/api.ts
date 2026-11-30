@@ -62,6 +62,8 @@ export interface Message {
   citations?: CitationMeta[];
   referenced_citations?: number[];
   retrieval_meta?: RagRetrievalMeta;
+  tool_calls?: ToolCallTraceItem[];
+  agent_steps?: number;
 }
 
 export interface ModelTiersInfo {
@@ -252,4 +254,45 @@ export interface ChunkDocumentResponse {
   total_tokens: number;
   avg_tokens: number;
   chunk_time_ms: number;
+}
+
+// --- Month 3 (Week 10): Streaming Agent Tool-Calling Types ---
+
+export type ToolCallStatus = "running" | "succeeded" | "retrying" | "failed";
+
+export interface AgentToolCallEvent {
+  step: number;
+  call_id: string;
+  tool_name: string;
+  arguments_raw: string;
+}
+
+export interface AgentToolResultEvent {
+  step: number;
+  call_id: string;
+  tool_name: string;
+  status: "succeeded" | "retrying" | "failed";
+  output_preview: string;
+  duration_ms: number;
+}
+
+export interface ToolCallTraceItem {
+  step: number;
+  call_id: string;
+  tool_name: string;
+  arguments_raw: string;
+  status: ToolCallStatus;
+  output_preview?: string;
+  duration_ms?: number;
+  consecutive_failures?: number;
+}
+
+export interface AgentStreamDonePayload {
+  steps: number;
+  trace: ToolCallTraceItem[];
+}
+
+export interface AgentHistoryTurn {
+  role: "user" | "assistant";
+  content: string;
 }

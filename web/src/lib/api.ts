@@ -1,4 +1,8 @@
 import type {
+  AgentHistoryTurn,
+  AgentStreamDonePayload,
+  AgentToolCallEvent,
+  AgentToolResultEvent,
   ApiErrorResponse,
   ChunkDocumentRequest,
   ChunkDocumentResponse,
@@ -156,25 +160,211 @@ export async function streamConversationChat(
   callbacks: StreamChatCallbacks
 ): Promise<void> {
   const url = `${API_BASE}/api/conversations/${conversationId}/chat/stream`;
+  const body = {
+    prompt,
+    ...(options.tier ? { tier: options.tier } : {}),
+    ...(options.model ? { model: options.model } : {}),
+    ...(options.useRag ? { use_rag: true } : {}),
+    ...(options.rag ? { rag: options.rag } : {}),
+  };
 
+  let receivedTerminalEvent = false;
+  await postAndConsumeSse(
+    url,
+    body,
+    options.signal,
+    () => receivedTerminalEvent,
+    callbacks.onError,
+    (eventBlock) => {
+      const parsed = parseSseBlock(eventBlock);
+      if (!parsed) return false;
+
+      const { eventType, data } = parsed;
+      if (eventType === "citations") {
+        try {
+          const payload = JSON.parse(data) as StreamCitationsPayload;
+          if (Array.isArray(payload.citations)) {
+            callbacks.onCitations?.(payload);
+          }
+        } catch {
+          // ignore malformed citations frame
+        }
+        return false;
+      }
+
+      if (eventType === "delta") {
+        callbacks.onDelta(parseDeltaPayload(data));
+        return false;
+      }
+
+      if (eventType === "done") {
+        receivedTerminalEvent = true;
+        try {
+          const payload = JSON.parse(data) as Partial<StreamDonePayload>;
+          callbacks.onDone({
+            message_id: payload.message_id ?? "",
+            citations: Array.isArray(payload.citations) ? payload.citations : undefined,
+            referenced_citations: Array.isArray(payload.referenced_citations)
+              ? payload.referenced_citations
+              : undefined,
+          });
+        } catch {
+          callbacks.onDone({ message_id: "" });
+        }
+        return true;
+      }
+
+      if (eventType === "error") {
+        receivedTerminalEvent = true;
+        callbacks.onError(new Error(parseSseErrorMessage(data)));
+        return true;
+      }
+
+      return false;
+    }
+  );
+}
+
+export interface StreamAgentCallbacks {
+  onToolCall?: (payload: AgentToolCallEvent) => void;
+  onToolResult?: (payload: AgentToolResultEvent) => void;
+  onDelta: (delta: string) => void;
+  onDone: (payload: AgentStreamDonePayload) => void;
+  onError: (error: Error) => void;
+}
+
+export type StreamAgentOptions = ModelRoutingOption & {
+  signal?: AbortSignal;
+  history?: AgentHistoryTurn[];
+  systemPrompt?: string;
+  maxSteps?: number;
+  maxConsecutiveFailures?: number;
+  toolTimeoutMs?: number;
+};
+
+export async function streamAgentChat(
+  prompt: string,
+  options: StreamAgentOptions,
+  callbacks: StreamAgentCallbacks
+): Promise<void> {
+  const url = `${API_BASE}/api/agent/chat/stream`;
+  const body = {
+    prompt,
+    ...(options.tier ? { tier: options.tier } : {}),
+    ...(options.model ? { model: options.model } : {}),
+    ...(options.systemPrompt?.trim() ? { system_prompt: options.systemPrompt.trim() } : {}),
+    ...(options.history && options.history.length > 0 ? { history: options.history } : {}),
+    ...(options.maxSteps != null ? { max_steps: options.maxSteps } : {}),
+    ...(options.maxConsecutiveFailures != null
+      ? { max_consecutive_failures: options.maxConsecutiveFailures }
+      : {}),
+    ...(options.toolTimeoutMs != null ? { tool_timeout_ms: options.toolTimeoutMs } : {}),
+  };
+
+  let receivedTerminalEvent = false;
+  await postAndConsumeSse(
+    url,
+    body,
+    options.signal,
+    () => receivedTerminalEvent,
+    callbacks.onError,
+    (eventBlock) => {
+      const parsed = parseSseBlock(eventBlock);
+      if (!parsed) return false;
+
+      const { eventType, data } = parsed;
+      if (eventType === "tool_call") {
+        try {
+          const payload = JSON.parse(data) as AgentToolCallEvent;
+          callbacks.onToolCall?.(payload);
+        } catch {
+          // ignore malformed tool_call frame
+        }
+        return false;
+      }
+
+      if (eventType === "tool_result") {
+        try {
+          const payload = JSON.parse(data) as AgentToolResultEvent;
+          callbacks.onToolResult?.(payload);
+        } catch {
+          // ignore malformed tool_result frame
+        }
+        return false;
+      }
+
+      if (eventType === "delta") {
+        callbacks.onDelta(parseDeltaPayload(data));
+        return false;
+      }
+
+      if (eventType === "done") {
+        receivedTerminalEvent = true;
+        try {
+          const payload = JSON.parse(data) as Partial<AgentStreamDonePayload>;
+          callbacks.onDone({
+            steps: typeof payload.steps === "number" ? payload.steps : 1,
+            trace: Array.isArray(payload.trace) ? payload.trace : [],
+          });
+        } catch {
+          callbacks.onDone({ steps: 1, trace: [] });
+        }
+        return true;
+      }
+
+      if (eventType === "error") {
+        receivedTerminalEvent = true;
+        callbacks.onError(new Error(parseSseErrorMessage(data)));
+        return true;
+      }
+
+      return false;
+    }
+  );
+}
+
+function parseDeltaPayload(data: string): string {
+  try {
+    const chunk = JSON.parse(data);
+    return typeof chunk === "string" ? chunk : String(chunk);
+  } catch {
+    return data;
+  }
+}
+
+function parseSseErrorMessage(data: string): string {
+  let errorMsg = "Streaming error occurred";
+  try {
+    const payload = JSON.parse(data) as Partial<ApiErrorResponse>;
+    if (payload?.error?.message) {
+      errorMsg = payload.error.message;
+    }
+  } catch {
+    // ignore malformed error JSON
+  }
+  return errorMsg;
+}
+
+async function postAndConsumeSse(
+  url: string,
+  payload: unknown,
+  signal: AbortSignal | undefined,
+  didTerminate: () => boolean,
+  onError: (error: Error) => void,
+  dispatchBlock: (eventBlock: string) => boolean
+): Promise<void> {
   let response: Response;
   try {
     response = await fetch(url, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        prompt,
-        ...(options.tier ? { tier: options.tier } : {}),
-        ...(options.model ? { model: options.model } : {}),
-        ...(options.useRag ? { use_rag: true } : {}),
-        ...(options.rag ? { rag: options.rag } : {}),
-      }),
-      signal: options.signal,
+      body: JSON.stringify(payload),
+      signal,
     });
   } catch (err: unknown) {
-    if (options.signal?.aborted) return;
+    if (signal?.aborted) return;
     const error = err instanceof Error ? err : new Error(String(err));
-    callbacks.onError(error);
+    onError(error);
     throw error;
   }
 
@@ -187,80 +377,19 @@ export async function streamConversationChat(
       // ignore
     }
     const error = new Error(message);
-    callbacks.onError(error);
+    onError(error);
     throw error;
   }
 
   const reader = response.body?.getReader();
   if (!reader) {
     const error = new Error("No readable stream in response");
-    callbacks.onError(error);
+    onError(error);
     throw error;
   }
 
   const decoder = new TextDecoder();
   let buffer = "";
-  let receivedTerminalEvent = false;
-
-  const dispatchBlock = (eventBlock: string): boolean => {
-    const parsed = parseSseBlock(eventBlock);
-    if (!parsed) return false;
-
-    const { eventType, data } = parsed;
-    if (eventType === "citations") {
-      try {
-        const payload = JSON.parse(data) as StreamCitationsPayload;
-        if (Array.isArray(payload.citations)) {
-          callbacks.onCitations?.(payload);
-        }
-      } catch {
-        // ignore malformed citations frame
-      }
-      return false;
-    }
-
-    if (eventType === "delta") {
-      try {
-        const chunk = JSON.parse(data);
-        callbacks.onDelta(typeof chunk === "string" ? chunk : String(chunk));
-      } catch {
-        callbacks.onDelta(data);
-      }
-      return false;
-    }
-
-    if (eventType === "done") {
-      receivedTerminalEvent = true;
-      try {
-        const payload = JSON.parse(data) as Partial<StreamDonePayload>;
-        callbacks.onDone({
-          message_id: payload.message_id ?? "",
-          citations: Array.isArray(payload.citations) ? payload.citations : undefined,
-          referenced_citations: Array.isArray(payload.referenced_citations)
-            ? payload.referenced_citations
-            : undefined,
-        });
-      } catch {
-        callbacks.onDone({ message_id: "" });
-      }
-      return true;
-    }
-
-    if (eventType === "error") {
-      receivedTerminalEvent = true;
-      let errorMsg = "Streaming error occurred";
-      try {
-        const payload = JSON.parse(data) as Partial<ApiErrorResponse>;
-        if (payload?.error?.message) errorMsg = payload.error.message;
-      } catch {
-        // ignore
-      }
-      callbacks.onError(new Error(errorMsg));
-      return true;
-    }
-
-    return false;
-  };
 
   try {
     while (true) {
@@ -284,13 +413,13 @@ export async function streamConversationChat(
       }
     }
 
-    if (!receivedTerminalEvent && !options.signal?.aborted) {
-      callbacks.onError(new Error("Stream ended unexpectedly before completion"));
+    if (!didTerminate() && !signal?.aborted) {
+      onError(new Error("Stream ended unexpectedly before completion"));
     }
   } catch (err: unknown) {
-    if (options.signal?.aborted) return;
+    if (signal?.aborted) return;
     const error = err instanceof Error ? err : new Error(String(err));
-    callbacks.onError(error);
+    onError(error);
     throw error;
   } finally {
     reader.releaseLock();

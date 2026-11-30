@@ -16,6 +16,7 @@ import {
   AlertCircle,
   FileCode2,
   BookOpen,
+  Wrench,
 } from "lucide-react";
 import { Button, buttonVariants } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
@@ -24,9 +25,11 @@ import { ScrollArea } from "@/components/ui/scroll-area";
 import { MarkdownMessage } from "@/components/MarkdownMessage";
 import { TechReportCard } from "@/components/TechReportCard";
 import { CitationDrawer } from "@/components/CitationDrawer";
-import { api, streamConversationChat } from "@/lib/api";
+import { ToolCallTraceCard } from "@/components/ToolCallTraceCard";
+import { api, streamAgentChat, streamConversationChat } from "@/lib/api";
 import { cn } from "@/lib/utils";
 import type {
+  AgentHistoryTurn,
   CitationMeta,
   Conversation,
   Message,
@@ -34,6 +37,7 @@ import type {
   ModelTier,
   RagRetrievalMeta,
   TechReport,
+  ToolCallTraceItem,
 } from "@/types/api";
 
 interface CitationDrawerState {
@@ -52,6 +56,7 @@ export default function WorkspacePage() {
   const [selectedTier, setSelectedTier] = useState<ModelTier>("fast");
   const [deepAnalysisMode, setDeepAnalysisMode] = useState(false);
   const [ragMode, setRagMode] = useState(false);
+  const [agentMode, setAgentMode] = useState(false);
 
   const [isStreaming, setIsStreaming] = useState(false);
   const [isAnalyzing, setIsAnalyzing] = useState(false);
@@ -257,7 +262,10 @@ export default function WorkspacePage() {
   const toggleDeepAnalysisMode = () => {
     setDeepAnalysisMode((prev) => {
       const next = !prev;
-      if (next) setRagMode(false);
+      if (next) {
+        setRagMode(false);
+        setAgentMode(false);
+      }
       return next;
     });
   };
@@ -265,7 +273,21 @@ export default function WorkspacePage() {
   const toggleRagMode = () => {
     setRagMode((prev) => {
       const next = !prev;
-      if (next) setDeepAnalysisMode(false);
+      if (next) {
+        setDeepAnalysisMode(false);
+        setAgentMode(false);
+      }
+      return next;
+    });
+  };
+
+  const toggleAgentMode = () => {
+    setAgentMode((prev) => {
+      const next = !prev;
+      if (next) {
+        setDeepAnalysisMode(false);
+        setRagMode(false);
+      }
       return next;
     });
   };
@@ -303,6 +325,176 @@ export default function WorkspacePage() {
           analyzeAbortRef.current = null;
         }
         setIsAnalyzing(false);
+      }
+      return;
+    }
+
+    // Agent Tool-Calling Streaming Mode (/api/agent/chat/stream)
+    if (agentMode) {
+      const sessionConvId = activeId ?? "agent-session";
+      const history: AgentHistoryTurn[] = messages
+        .filter(
+          (m): m is Message & { role: "user" | "assistant" } =>
+            (m.role === "user" || m.role === "assistant") && m.content.trim().length > 0
+        )
+        .slice(-20)
+        .map((m) => ({ role: m.role, content: m.content }));
+
+      const userMsgId = `temp-user-${Date.now()}`;
+      const assistantMsgId = `temp-assistant-${Date.now()}`;
+
+      const optimisticUserMessage: Message = {
+        id: userMsgId,
+        conversation_id: sessionConvId,
+        role: "user",
+        content: prompt,
+        token_count: null,
+        created_at: new Date().toISOString(),
+      };
+
+      const optimisticAssistantMessage: Message = {
+        id: assistantMsgId,
+        conversation_id: sessionConvId,
+        role: "assistant",
+        content: "",
+        token_count: null,
+        created_at: new Date().toISOString(),
+        tool_calls: [],
+      };
+
+      setMessages((prev) => [...prev, optimisticUserMessage, optimisticAssistantMessage]);
+      setIsStreaming(true);
+
+      const controller = new AbortController();
+      streamAbortRef.current = controller;
+      let receivedAnyDelta = false;
+      let receivedAnyToolCall = false;
+
+      try {
+        await streamAgentChat(
+          prompt,
+          {
+            tier: selectedTier,
+            history,
+            signal: controller.signal,
+          },
+          {
+            onToolCall: (callEvent) => {
+              if (activeIdRef.current !== activeId) return;
+              receivedAnyToolCall = true;
+              const nextCall: ToolCallTraceItem = {
+                step: callEvent.step,
+                call_id: callEvent.call_id,
+                tool_name: callEvent.tool_name,
+                arguments_raw: callEvent.arguments_raw,
+                status: "running",
+              };
+              setMessages((prev) =>
+                prev.map((m) =>
+                  m.id === assistantMsgId
+                    ? { ...m, tool_calls: [...(m.tool_calls ?? []), nextCall] }
+                    : m
+                )
+              );
+            },
+            onToolResult: (resultEvent) => {
+              if (activeIdRef.current !== activeId) return;
+              receivedAnyToolCall = true;
+              setMessages((prev) =>
+                prev.map((m) => {
+                  if (m.id !== assistantMsgId) return m;
+                  const existing = m.tool_calls ?? [];
+                  const matchIdx = existing.findIndex(
+                    (item) =>
+                      item.call_id === resultEvent.call_id && item.step === resultEvent.step
+                  );
+                  if (matchIdx === -1) {
+                    return {
+                      ...m,
+                      tool_calls: [
+                        ...existing,
+                        {
+                          step: resultEvent.step,
+                          call_id: resultEvent.call_id,
+                          tool_name: resultEvent.tool_name,
+                          arguments_raw: "{}",
+                          status: resultEvent.status,
+                          output_preview: resultEvent.output_preview,
+                          duration_ms: resultEvent.duration_ms,
+                        },
+                      ],
+                    };
+                  }
+                  const updated = existing.map((item, idx) =>
+                    idx === matchIdx
+                      ? {
+                          ...item,
+                          status: resultEvent.status,
+                          output_preview: resultEvent.output_preview,
+                          duration_ms: resultEvent.duration_ms,
+                        }
+                      : item
+                  );
+                  return { ...m, tool_calls: updated };
+                })
+              );
+            },
+            onDelta: (chunk) => {
+              if (activeIdRef.current !== activeId) return;
+              receivedAnyDelta = true;
+              setMessages((prev) =>
+                prev.map((m) =>
+                  m.id === assistantMsgId ? { ...m, content: m.content + chunk } : m
+                )
+              );
+            },
+            onDone: (donePayload) => {
+              if (activeIdRef.current !== activeId) return;
+              setMessages((prev) =>
+                prev.map((m) =>
+                  m.id === assistantMsgId
+                    ? {
+                        ...m,
+                        agent_steps: donePayload.steps,
+                        tool_calls:
+                          donePayload.trace.length > 0 ? donePayload.trace : m.tool_calls,
+                      }
+                    : m
+                )
+              );
+            },
+            onError: (err) => {
+              if (activeIdRef.current !== activeId) return;
+              setErrorMsg(`Agent 执行异常: ${err.message}`);
+              if (!receivedAnyDelta && !receivedAnyToolCall) {
+                setMessages((prev) =>
+                  prev.filter((m) => m.id !== userMsgId && m.id !== assistantMsgId)
+                );
+                setInput(prompt);
+              } else {
+                setMessages((prev) =>
+                  prev.map((m) =>
+                    m.id === assistantMsgId && m.tool_calls
+                      ? {
+                          ...m,
+                          tool_calls: m.tool_calls.map((t) =>
+                            t.status === "running" ? { ...t, status: "failed" } : t
+                          ),
+                        }
+                      : m
+                  )
+                );
+              }
+            },
+          }
+        );
+      } catch {
+        // onError callback already reported the error; cleanup happens in finally
+      } finally {
+        if (streamAbortRef.current === controller) {
+          streamAbortRef.current = null;
+        }
+        setIsStreaming(false);
       }
       return;
     }
@@ -536,7 +728,7 @@ export default function WorkspacePage() {
       {/* 2. Main Workspace */}
       <main className="flex flex-1 flex-col overflow-hidden">
         {/* Header / Model Toolbar */}
-        <header className="flex h-12 items-center justify-between gap-2 border-b px-4">
+        <header className="flex min-h-12 flex-wrap items-center justify-between gap-2 border-b px-4 py-1.5">
           <div className="flex items-center gap-2">
             <span className="hidden text-xs font-medium text-muted-foreground sm:inline">
               当前模型路由：
@@ -570,6 +762,21 @@ export default function WorkspacePage() {
           </div>
 
           <div className="flex items-center gap-1.5">
+            <Button
+              size="sm"
+              variant={agentMode ? "secondary" : "ghost"}
+              aria-pressed={agentMode}
+              className={cn(
+                "h-7 gap-1 px-2.5 text-xs",
+                agentMode &&
+                  "border border-violet-500/40 bg-violet-500/10 font-semibold text-violet-700 dark:text-violet-300"
+              )}
+              onClick={toggleAgentMode}
+            >
+              <Wrench className="h-3 w-3" />
+              <span>{agentMode ? "Agent 工具 [开]" : "Agent 工具"}</span>
+            </Button>
+
             <Button
               size="sm"
               variant={ragMode ? "secondary" : "ghost"}
@@ -656,6 +863,14 @@ export default function WorkspacePage() {
                       <div className="whitespace-pre-wrap">{msg.content}</div>
                     ) : (
                       <>
+                        {msg.tool_calls && msg.tool_calls.length > 0 && (
+                          <ToolCallTraceCard
+                            toolCalls={msg.tool_calls}
+                            steps={msg.agent_steps}
+                            isStreaming={isStreaming && isLatestAssistant}
+                          />
+                        )}
+
                         <MarkdownMessage
                           content={msg.content || (isStreaming && isLatestAssistant ? "▍" : "")}
                           citations={citations}
@@ -758,9 +973,11 @@ export default function WorkspacePage() {
                 placeholder={
                   deepAnalysisMode
                     ? "输入需分析的技术栈或主题（将直接渲染为强类型可视化卡片）..."
-                    : ragMode
-                      ? "基于已入库文档与代码库提问（将自动双路召回并输出可点击 [^1] 引用角标）..."
-                      : "向 Rust 流式后端发送消息... (Enter 发送，Shift+Enter 换行)"
+                    : agentMode
+                      ? "输入工程或知识库任务（Agent 将实时展示可折叠的工具调用与自愈重试轨迹）..."
+                      : ragMode
+                        ? "基于已入库文档与代码库提问（将自动双路召回并输出可点击 [^1] 引用角标）..."
+                        : "向 Rust 流式后端发送消息... (Enter 发送，Shift+Enter 换行)"
                 }
                 className="min-h-[50px] max-h-36 resize-none border-0 bg-transparent p-3 text-xs shadow-none focus-visible:ring-0"
                 rows={1}
@@ -770,9 +987,11 @@ export default function WorkspacePage() {
                   <span className="text-[11px]">
                     {deepAnalysisMode
                       ? "模式：结构化 JSON 评估"
-                      : ragMode
-                        ? "模式：RAG 混合检索 + 原文溯源"
-                        : "模式：SSE 实时打字机"}
+                      : agentMode
+                        ? "模式：Agent 多步工具调用 + 自愈轨迹"
+                        : ragMode
+                          ? "模式：RAG 混合检索 + 原文溯源"
+                          : "模式：SSE 实时打字机"}
                   </span>
                 </div>
                 <div className="flex items-center gap-2">
