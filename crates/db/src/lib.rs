@@ -1,8 +1,13 @@
+pub mod agent_runs;
 pub mod chunks;
 pub mod conversations;
 pub mod message;
 pub mod models;
 
+pub use agent_runs::{
+    AgentApprovalRecord, AgentRunDetail, AgentRunRecord, AgentRunRepoError, AgentRunRepository,
+    AgentStepRecord, NewAgentApproval, NewAgentRun, NewAgentStep,
+};
 pub use chunks::{
     BatchUpsertSummary, ChunkRepoError, ChunkRepository, DEFAULT_UPSERT_BATCH_SIZE,
     EMBEDDING_DIMENSIONS, IncrementalSyncPlan, IncrementalSyncSummary, KeywordChunk,
