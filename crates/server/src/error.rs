@@ -1,5 +1,5 @@
 use ai_core::{EmbeddingError, HybridSearchError};
-use ai_db::ChunkRepoError;
+use ai_db::{AgentRunRepoError, ChunkRepoError};
 use axum::{
     Json,
     http::StatusCode,
@@ -80,6 +80,17 @@ impl From<ChunkRepoError> for AppError {
                 Self::Conflict("document changed during ingestion; please retry".to_string())
             }
             ChunkRepoError::Database(db_err) => Self::Database(db_err),
+        }
+    }
+}
+
+impl From<AgentRunRepoError> for AppError {
+    fn from(err: AgentRunRepoError) -> Self {
+        match err {
+            AgentRunRepoError::InvalidInput(msg) => Self::BadRequest(msg),
+            AgentRunRepoError::NotFound(msg) => Self::NotFound(msg),
+            AgentRunRepoError::InvalidState(msg) => Self::Conflict(msg),
+            AgentRunRepoError::Database(db_err) => Self::Database(db_err),
         }
     }
 }

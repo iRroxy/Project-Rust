@@ -3,25 +3,31 @@ use crate::{
     state::AppState,
 };
 use ai_agent::{
-    AgentLoopEvent, DEFAULT_MAX_CONSECUTIVE_FAILURES, DEFAULT_MAX_STEPS, DocumentChunkEntry,
-    DocumentChunkPage, DocumentChunkStore, ToolCallRecord, ToolCallStatus, ToolExecutionError,
-    ToolLoopConfig, ToolLoopError, ToolLoopExecutor, ToolRegistry,
-    register_builtin_knowledge_tools,
+    AgentLoopEvent, AgentState, DEFAULT_MAX_CONSECUTIVE_FAILURES, DEFAULT_MAX_REFLECTIONS,
+    DEFAULT_MAX_STEPS, DocumentChunkEntry, DocumentChunkPage, DocumentChunkStore, ExecutionPlan,
+    PlanAndExecuteEngine, PlanExecutionConfig, PlanExecutionOutcome, StepExecutionStatus,
+    ToolCallRecord, ToolCallStatus, ToolExecutionError, ToolLoopConfig, ToolLoopError,
+    ToolLoopExecutor, ToolRegistry, register_builtin_knowledge_tools,
 };
 use ai_core::{AgentMessage, HybridSearchService, ModelTier, provider::BoxFuture};
-use ai_db::{ChunkRepository, PgPool};
+use ai_db::{
+    AgentApprovalRecord, AgentRunDetail, AgentRunRecord, AgentRunRepository, AgentStepRecord,
+    ChunkRepository, NewAgentApproval, NewAgentRun, NewAgentStep, PgPool,
+};
 use axum::{
     Json,
-    extract::State,
+    extract::{Path, State},
     response::{
         Sse,
         sse::{Event, KeepAlive},
     },
 };
 use serde::{Deserialize, Serialize};
-use std::{convert::Infallible, sync::Arc, time::Duration};
+use serde_json::{Value, json};
+use std::{collections::HashMap, convert::Infallible, sync::Arc, time::Duration};
 use tokio::sync::mpsc;
 use tokio_stream::{Stream, wrappers::ReceiverStream};
+use uuid::Uuid;
 
 pub const MAX_AGENT_PROMPT_BYTES: usize = 16 * 1024;
 pub const MAX_AGENT_HISTORY_MESSAGES: usize = 40;
@@ -421,6 +427,533 @@ impl OwnedSelection {
     }
 }
 
+#[derive(Debug, Clone, Deserialize)]
+pub struct StartAgentRunRequest {
+    pub goal: String,
+    #[serde(default)]
+    pub tier: Option<ModelTier>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub max_reflections: Option<usize>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ApproveRunRequest {
+    #[serde(default)]
+    pub approval_id: Option<Uuid>,
+    #[serde(default)]
+    pub note: Option<String>,
+    #[serde(default)]
+    pub tier: Option<ModelTier>,
+    #[serde(default)]
+    pub model: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct RejectRunRequest {
+    #[serde(default)]
+    pub approval_id: Option<Uuid>,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AgentRunResponse {
+    pub run: AgentRunRecord,
+    pub steps: Vec<AgentStepRecord>,
+    pub pending_approval: Option<AgentApprovalRecord>,
+}
+
+#[derive(Serialize)]
+struct SseApprovalRequiredPayload {
+    run_id: Uuid,
+    approval_id: Uuid,
+    step_id: String,
+    tool_name: String,
+    arguments: Value,
+    reason: String,
+}
+
+#[derive(Serialize)]
+struct SseRunDonePayload {
+    run_id: Uuid,
+    status: String,
+    steps: usize,
+}
+
+async fn persist_plan_outcome(
+    pool: &PgPool,
+    run_id: Uuid,
+    outcome: &mut PlanExecutionOutcome,
+) -> AppResult<Option<AgentApprovalRecord>> {
+    let step_lookup: HashMap<&str, (usize, Option<&str>, &Value)> = outcome
+        .plan
+        .steps
+        .iter()
+        .enumerate()
+        .map(|(idx, s)| (s.id.as_str(), (idx, s.tool_name.as_deref(), &s.arguments)))
+        .collect();
+
+    for (fallback_idx, rec) in outcome.state.completed_steps().iter().enumerate() {
+        let (step_index, tool_name, arguments_json) = step_lookup
+            .get(rec.step_id.as_str())
+            .map(|(i, t, a)| (*i as i32, t.map(str::to_string), (*a).clone()))
+            .unwrap_or((fallback_idx as i32, None, json!({})));
+        let status_str = match rec.status {
+            StepExecutionStatus::Completed => "completed",
+            StepExecutionStatus::Failed => "failed",
+            StepExecutionStatus::Rejected => "rejected",
+        };
+        AgentRunRepository::upsert_step(
+            pool,
+            NewAgentStep {
+                run_id,
+                step_id: rec.step_id.clone(),
+                step_index,
+                title: rec.title.clone(),
+                tool_name,
+                arguments_json,
+                status: status_str.to_string(),
+                output: Some(rec.output.clone()),
+                duration_ms: rec.duration_ms as i64,
+            },
+        )
+        .await?;
+    }
+
+    let pending_approval = if let Some(mut pending) = outcome.pending_approval.take() {
+        let approval_rec = AgentRunRepository::create_approval(
+            pool,
+            NewAgentApproval {
+                run_id,
+                step_id: pending.step_id.clone(),
+                tool_name: pending.tool_name.clone(),
+                arguments_json: pending.arguments.clone(),
+                reason: pending.reason.clone(),
+            },
+        )
+        .await?;
+        let db_approval_id = approval_rec.id.to_string();
+        pending.approval_id = db_approval_id.clone();
+        if let AgentState::AwaitingApproval {
+            pending: state_pending,
+            ..
+        } = &mut outcome.state
+        {
+            state_pending.approval_id = db_approval_id;
+        }
+        outcome.pending_approval = Some(pending.clone());
+
+        let step_idx = step_lookup
+            .get(pending.step_id.as_str())
+            .map(|(i, _, _)| *i as i32)
+            .unwrap_or(outcome.state.completed_steps().len() as i32);
+        let step_title = outcome
+            .plan
+            .steps
+            .iter()
+            .find(|s| s.id == pending.step_id)
+            .map(|s| s.title.clone())
+            .unwrap_or_else(|| pending.tool_name.clone());
+
+        AgentRunRepository::upsert_step(
+            pool,
+            NewAgentStep {
+                run_id,
+                step_id: pending.step_id.clone(),
+                step_index: step_idx,
+                title: step_title,
+                tool_name: Some(pending.tool_name.clone()),
+                arguments_json: pending.arguments.clone(),
+                status: "awaiting_approval".to_string(),
+                output: Some(pending.reason.clone()),
+                duration_ms: 0,
+            },
+        )
+        .await?;
+        Some(approval_rec)
+    } else {
+        None
+    };
+
+    let state_json =
+        serde_json::to_value(&outcome.state).map_err(|err| AppError::Internal(err.into()))?;
+    let plan_json =
+        serde_json::to_value(&outcome.plan).map_err(|err| AppError::Internal(err.into()))?;
+    let error_message = match &outcome.state {
+        AgentState::Failed { reason, .. } | AgentState::Cancelled { reason, .. } => {
+            Some(reason.as_str())
+        }
+        _ => None,
+    };
+
+    AgentRunRepository::update_run_state(
+        pool,
+        run_id,
+        outcome.state.label(),
+        &state_json,
+        Some(&plan_json),
+        outcome.answer.as_deref(),
+        error_message,
+    )
+    .await?;
+
+    Ok(pending_approval)
+}
+
+fn validate_plan_config(max_reflections: Option<usize>) -> AppResult<PlanExecutionConfig> {
+    let val = max_reflections.unwrap_or(DEFAULT_MAX_REFLECTIONS);
+    if val > 5 {
+        return Err(AppError::BadRequest(
+            "max_reflections must be between 0 and 5".to_string(),
+        ));
+    }
+    Ok(PlanExecutionConfig::default().with_max_reflections(val))
+}
+
+async fn load_paused_run(
+    pool: &PgPool,
+    run_id: Uuid,
+) -> AppResult<(
+    AgentRunRecord,
+    AgentState,
+    ExecutionPlan,
+    AgentApprovalRecord,
+)> {
+    let run = AgentRunRepository::get_run(pool, run_id).await?;
+    if run.status != "awaiting_approval" {
+        return Err(AppError::Conflict(format!(
+            "agent run {run_id} is in status '{}', expected 'awaiting_approval'",
+            run.status
+        )));
+    }
+    let state: AgentState = serde_json::from_value(run.state_json.clone())
+        .map_err(|err| AppError::Internal(err.into()))?;
+    let plan_val = run
+        .plan_json
+        .clone()
+        .ok_or_else(|| AppError::Internal(anyhow::anyhow!("paused run missing plan_json")))?;
+    let plan: ExecutionPlan =
+        serde_json::from_value(plan_val).map_err(|err| AppError::Internal(err.into()))?;
+    let pending = AgentRunRepository::get_pending_approval(pool, run_id)
+        .await?
+        .ok_or_else(|| {
+            AppError::Conflict(format!("no pending approval exists for agent run {run_id}"))
+        })?;
+    Ok((run, state, plan, pending))
+}
+
+/// POST /api/agent/runs — Plans, executes, persists checkpoints, and pauses at `awaiting_approval`
+/// whenever a step targets a `ToolRiskLevel::RequiresApproval` tool.
+pub async fn start_agent_run(
+    State(state): State<AppState>,
+    Json(payload): Json<StartAgentRunRequest>,
+) -> AppResult<Json<AgentRunResponse>> {
+    let goal = payload.goal.trim();
+    if goal.is_empty() {
+        return Err(AppError::BadRequest("goal cannot be empty".to_string()));
+    }
+    if goal.len() > MAX_AGENT_PROMPT_BYTES {
+        return Err(AppError::BadRequest(format!(
+            "goal cannot exceed {MAX_AGENT_PROMPT_BYTES} bytes"
+        )));
+    }
+    let selection = state.resolve_model_selection(payload.tier, payload.model.as_deref())?;
+    let config = validate_plan_config(payload.max_reflections)?;
+
+    let initial_state = AgentState::idle(goal);
+    let initial_json =
+        serde_json::to_value(&initial_state).map_err(|err| AppError::Internal(err.into()))?;
+    let run_rec = AgentRunRepository::create_run(
+        &state.db,
+        NewAgentRun {
+            goal: goal.to_string(),
+            status: "planning".to_string(),
+            state_json: initial_json,
+            plan_json: None,
+        },
+    )
+    .await?;
+
+    let engine =
+        PlanAndExecuteEngine::new(Arc::clone(&state.llm), state.agent_tools.clone(), config);
+    let mut outcome = match engine.run(goal, selection).await {
+        Ok(outcome) => outcome,
+        Err(err) => {
+            let err_state = AgentState::Failed {
+                goal: goal.to_string(),
+                reason: err.to_string(),
+                completed_steps: Vec::new(),
+            };
+            if let Ok(err_json) = serde_json::to_value(&err_state) {
+                let _ = AgentRunRepository::update_run_state(
+                    &state.db,
+                    run_rec.id,
+                    "failed",
+                    &err_json,
+                    None,
+                    None,
+                    Some(&err.to_string()),
+                )
+                .await;
+            }
+            return Err(AppError::Internal(err.into()));
+        }
+    };
+
+    let _ = persist_plan_outcome(&state.db, run_rec.id, &mut outcome).await?;
+    let detail = AgentRunRepository::get_run_detail(&state.db, run_rec.id).await?;
+    Ok(Json(AgentRunResponse {
+        run: detail.run,
+        steps: detail.steps,
+        pending_approval: detail.pending_approval,
+    }))
+}
+
+/// POST /api/agent/runs/stream — Runs Plan-and-Execute with DB checkpointing and streams
+/// `plan`, `step_completed`, and either `approval_required` or `delta` + `done`.
+pub async fn start_agent_run_stream(
+    State(state): State<AppState>,
+    Json(payload): Json<StartAgentRunRequest>,
+) -> AppResult<Sse<impl Stream<Item = Result<Event, Infallible>>>> {
+    let goal = payload.goal.trim().to_string();
+    if goal.is_empty() {
+        return Err(AppError::BadRequest("goal cannot be empty".to_string()));
+    }
+    if goal.len() > MAX_AGENT_PROMPT_BYTES {
+        return Err(AppError::BadRequest(format!(
+            "goal cannot exceed {MAX_AGENT_PROMPT_BYTES} bytes"
+        )));
+    }
+    let selection = state.resolve_model_selection(payload.tier, payload.model.as_deref())?;
+    let owned_selection = match selection {
+        ai_core::ModelSelection::Default => OwnedSelection::Default,
+        ai_core::ModelSelection::Tier(t) => OwnedSelection::Tier(t),
+        ai_core::ModelSelection::Model(m) => OwnedSelection::Model(m.to_string()),
+    };
+    let config = validate_plan_config(payload.max_reflections)?;
+
+    let initial_json = serde_json::to_value(AgentState::idle(&goal))
+        .map_err(|err| AppError::Internal(err.into()))?;
+    let run_rec = AgentRunRepository::create_run(
+        &state.db,
+        NewAgentRun {
+            goal: goal.clone(),
+            status: "planning".to_string(),
+            state_json: initial_json,
+            plan_json: None,
+        },
+    )
+    .await?;
+
+    let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(16);
+    tokio::spawn(async move {
+        let engine =
+            PlanAndExecuteEngine::new(Arc::clone(&state.llm), state.agent_tools.clone(), config);
+        let mut outcome = match engine.run(&goal, owned_selection.as_selection()).await {
+            Ok(outcome) => outcome,
+            Err(err) => {
+                let err_state = AgentState::Failed {
+                    goal: goal.clone(),
+                    reason: err.to_string(),
+                    completed_steps: Vec::new(),
+                };
+                if let Ok(err_json) = serde_json::to_value(&err_state) {
+                    let _ = AgentRunRepository::update_run_state(
+                        &state.db,
+                        run_rec.id,
+                        "failed",
+                        &err_json,
+                        None,
+                        None,
+                        Some(&err.to_string()),
+                    )
+                    .await;
+                }
+                if let Ok(ev) = Event::default()
+                    .event("error")
+                    .json_data(SseAgentErrorEnvelope {
+                        error: SseAgentErrorDetail {
+                            code: "AGENT_PLAN_ERROR",
+                            message: err.to_string(),
+                        },
+                    })
+                {
+                    let _ = tx.send(Ok(ev)).await;
+                }
+                return;
+            }
+        };
+
+        let pending_rec = match persist_plan_outcome(&state.db, run_rec.id, &mut outcome).await {
+            Ok(pending) => pending,
+            Err(err) => {
+                tracing::error!(error = %err, "Failed to persist agent run outcome");
+                return;
+            }
+        };
+
+        if let Ok(plan_ev) = Event::default().event("plan").json_data(&outcome.plan)
+            && tx.send(Ok(plan_ev)).await.is_err()
+        {
+            return;
+        }
+
+        for step_rec in outcome.state.completed_steps() {
+            if let Ok(step_ev) = Event::default().event("step_completed").json_data(step_rec)
+                && tx.send(Ok(step_ev)).await.is_err()
+            {
+                return;
+            }
+        }
+
+        if let Some(approval) = pending_rec {
+            if let Ok(appr_ev) =
+                Event::default()
+                    .event("approval_required")
+                    .json_data(SseApprovalRequiredPayload {
+                        run_id: run_rec.id,
+                        approval_id: approval.id,
+                        step_id: approval.step_id,
+                        tool_name: approval.tool_name,
+                        arguments: approval.arguments_json,
+                        reason: approval.reason,
+                    })
+            {
+                let _ = tx.send(Ok(appr_ev)).await;
+            }
+            return;
+        }
+
+        if let Some(answer) = &outcome.answer
+            && let Ok(delta_ev) = Event::default().event("delta").json_data(answer)
+            && tx.send(Ok(delta_ev)).await.is_err()
+        {
+            return;
+        }
+
+        if let Ok(done_ev) = Event::default().event("done").json_data(SseRunDonePayload {
+            run_id: run_rec.id,
+            status: outcome.state.label().to_string(),
+            steps: outcome.state.completed_steps().len(),
+        }) {
+            let _ = tx.send(Ok(done_ev)).await;
+        }
+    });
+
+    Ok(Sse::new(ReceiverStream::new(rx)).keep_alive(KeepAlive::default()))
+}
+
+/// GET /api/agent/runs/{id}
+pub async fn get_agent_run(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+) -> AppResult<Json<AgentRunDetail>> {
+    let detail = AgentRunRepository::get_run_detail(&state.db, id).await?;
+    Ok(Json(detail))
+}
+
+/// POST /api/agent/runs/{id}/approve — Atomically approves the pending high-risk tool gate
+/// and resumes deterministic execution from the exact checkpoint.
+pub async fn approve_agent_run(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+    Json(payload): Json<ApproveRunRequest>,
+) -> AppResult<Json<AgentRunResponse>> {
+    let selection = state.resolve_model_selection(payload.tier, payload.model.as_deref())?;
+    let (_run, agent_state, plan, pending) = load_paused_run(&state.db, id).await?;
+
+    let target_approval_id = payload.approval_id.unwrap_or(pending.id);
+    if target_approval_id != pending.id {
+        return Err(AppError::Conflict(format!(
+            "approval_id mismatch: expected {}, got {target_approval_id}",
+            pending.id
+        )));
+    }
+
+    let decided = AgentRunRepository::decide_approval(
+        &state.db,
+        id,
+        target_approval_id,
+        "approved",
+        payload.note.as_deref(),
+    )
+    .await?;
+
+    let engine = PlanAndExecuteEngine::new(
+        Arc::clone(&state.llm),
+        state.agent_tools.clone(),
+        PlanExecutionConfig::default(),
+    );
+    let mut outcome = engine
+        .resume_after_approval(agent_state, plan, &decided.id.to_string(), selection)
+        .await
+        .map_err(|err| AppError::Internal(err.into()))?;
+
+    let _ = persist_plan_outcome(&state.db, id, &mut outcome).await?;
+    let detail = AgentRunRepository::get_run_detail(&state.db, id).await?;
+    Ok(Json(AgentRunResponse {
+        run: detail.run,
+        steps: detail.steps,
+        pending_approval: detail.pending_approval,
+    }))
+}
+
+/// POST /api/agent/runs/{id}/reject — Atomically rejects the pending high-risk tool gate
+/// without executing the tool and transitions the persisted run to `failed`.
+pub async fn reject_agent_run(
+    State(state): State<AppState>,
+    Path(id): Path<Uuid>,
+    Json(payload): Json<RejectRunRequest>,
+) -> AppResult<Json<AgentRunResponse>> {
+    let (_run, agent_state, plan, pending) = load_paused_run(&state.db, id).await?;
+
+    let target_approval_id = payload.approval_id.unwrap_or(pending.id);
+    if target_approval_id != pending.id {
+        return Err(AppError::Conflict(format!(
+            "approval_id mismatch: expected {}, got {target_approval_id}",
+            pending.id
+        )));
+    }
+
+    let reason = payload
+        .reason
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Rejected by operator");
+
+    let decided = AgentRunRepository::decide_approval(
+        &state.db,
+        id,
+        target_approval_id,
+        "rejected",
+        Some(reason),
+    )
+    .await?;
+
+    let engine = PlanAndExecuteEngine::new(
+        Arc::clone(&state.llm),
+        state.agent_tools.clone(),
+        PlanExecutionConfig::default(),
+    );
+    let mut outcome = engine
+        .reject_pending_approval(agent_state, plan, &decided.id.to_string(), reason)
+        .map_err(|err| match err {
+            ai_agent::PlannerError::StateMachine(e) => AppError::Conflict(e.to_string()),
+            other => AppError::Internal(other.into()),
+        })?;
+
+    let _ = persist_plan_outcome(&state.db, id, &mut outcome).await?;
+    let detail = AgentRunRepository::get_run_detail(&state.db, id).await?;
+    Ok(Json(AgentRunResponse {
+        run: detail.run,
+        steps: detail.steps,
+        pending_approval: detail.pending_approval,
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -453,12 +986,24 @@ mod tests {
 
     struct ScriptedAgentProvider {
         responses: Mutex<VecDeque<ToolChatResponse>>,
+        structured_replies: Mutex<VecDeque<Value>>,
+        chat_replies: Mutex<VecDeque<String>>,
     }
 
     impl ScriptedAgentProvider {
         fn new(responses: Vec<ToolChatResponse>) -> Arc<Self> {
             Arc::new(Self {
                 responses: Mutex::new(VecDeque::from(responses)),
+                structured_replies: Mutex::new(VecDeque::new()),
+                chat_replies: Mutex::new(VecDeque::new()),
+            })
+        }
+
+        fn with_planner(structured: Vec<Value>, chats: Vec<&str>) -> Arc<Self> {
+            Arc::new(Self {
+                responses: Mutex::new(VecDeque::new()),
+                structured_replies: Mutex::new(VecDeque::from(structured)),
+                chat_replies: Mutex::new(chats.into_iter().map(str::to_string).collect()),
             })
         }
     }
@@ -476,7 +1021,14 @@ mod tests {
             _messages: &'a [ChatMessage<'a>],
             _selection: ModelSelection<'a>,
         ) -> BoxFuture<'a, anyhow::Result<String>> {
-            Box::pin(async { Ok(String::new()) })
+            Box::pin(async move {
+                Ok(self
+                    .chat_replies
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .unwrap_or_default())
+            })
         }
 
         fn chat_stream<'a>(
@@ -493,7 +1045,13 @@ mod tests {
             _schema: &'a Value,
             _selection: ModelSelection<'a>,
         ) -> BoxFuture<'a, anyhow::Result<Value>> {
-            Box::pin(async { anyhow::bail!("unused") })
+            Box::pin(async move {
+                self.structured_replies
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .ok_or_else(|| anyhow::anyhow!("no more scripted structured replies"))
+            })
         }
 
         fn chat_with_tools<'a>(
@@ -781,5 +1339,259 @@ mod tests {
         })
         .await
         .expect("in-flight tool future must be cancelled promptly after client disconnect");
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn hitl_run_pauses_emits_approval_required_and_resumes_on_approve(pool: PgPool) {
+        use ai_agent::{ToolRiskLevel, ToolSpec};
+        use http_body_util::BodyExt;
+        use std::sync::atomic::AtomicUsize;
+
+        struct DeployTool {
+            spec: ToolSpec,
+            calls: Arc<AtomicUsize>,
+        }
+        impl Tool for DeployTool {
+            fn spec(&self) -> &ToolSpec {
+                &self.spec
+            }
+            fn execute<'a>(
+                &'a self,
+                args: Value,
+            ) -> BoxFuture<'a, Result<ToolOutput, ToolExecutionError>> {
+                let calls = Arc::clone(&self.calls);
+                Box::pin(async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    Ok(ToolOutput::text(format!("deployed {}", args["env"])))
+                })
+            }
+        }
+
+        let exec_calls = Arc::new(AtomicUsize::new(0));
+        let mut registry = ToolRegistry::new();
+        registry
+            .register(Arc::new(DeployTool {
+                spec: ToolSpec {
+                    name: "deploy_service".to_string(),
+                    description: "Deploy target environment".to_string(),
+                    parameters_schema: json!({
+                        "type": "object",
+                        "properties": { "env": { "type": "string" } },
+                        "required": ["env"]
+                    }),
+                    risk_level: ToolRiskLevel::RequiresApproval,
+                },
+                calls: Arc::clone(&exec_calls),
+            }))
+            .unwrap();
+
+        let plan_json = json!({
+            "result": {
+                "plan_id": "plan-hitl-approve",
+                "goal": "Deploy staging",
+                "steps": [{
+                    "id": "s1",
+                    "title": "Deploy staging",
+                    "tool_name": "deploy_service",
+                    "arguments": { "env": "staging" },
+                    "depends_on": [],
+                    "read_only": false,
+                    "done_criteria": "Staging live"
+                }]
+            }
+        });
+        let provider = ScriptedAgentProvider::with_planner(
+            vec![plan_json],
+            vec!["Staging deployment completed after human approval."],
+        );
+        let state =
+            AppState::with_provider(test_config(), pool, provider).with_agent_tools(registry);
+        let app = build_app(state);
+
+        // 1. Start HITL streaming run -> pauses with approval_required without executing tool
+        let start_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/agent/runs/stream")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(json!({ "goal": "Deploy staging" }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(start_resp.status(), StatusCode::OK);
+
+        let mut events = BodyDataStream::new(start_resp.into_body()).eventsource();
+        let mut names = Vec::new();
+        let mut approval_payload = None;
+        while let Some(ev) = events.next().await {
+            let ev = ev.unwrap();
+            let val: Value = serde_json::from_str(&ev.data).unwrap();
+            if ev.event == "approval_required" {
+                approval_payload = Some(val);
+            }
+            names.push(ev.event);
+        }
+        assert_eq!(names, vec!["plan", "approval_required"]);
+        assert_eq!(exec_calls.load(Ordering::SeqCst), 0);
+
+        let approval_payload = approval_payload.unwrap();
+        let run_id = approval_payload["run_id"].as_str().unwrap();
+        let approval_id = approval_payload["approval_id"].as_str().unwrap();
+        assert_eq!(approval_payload["tool_name"], "deploy_service");
+
+        // 2. Approve & resume -> tool runs once and reaches completed
+        let approve_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("/api/agent/runs/{run_id}/approve"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({ "approval_id": approval_id, "note": "Ship it" }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(approve_resp.status(), StatusCode::OK);
+        let resumed: Value =
+            serde_json::from_slice(&approve_resp.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(resumed["run"]["status"], "completed");
+        assert_eq!(
+            resumed["run"]["final_answer"],
+            "Staging deployment completed after human approval."
+        );
+        assert!(resumed["pending_approval"].is_null());
+        assert_eq!(exec_calls.load(Ordering::SeqCst), 1);
+
+        // 3. Duplicate approve must return 409 Conflict and never re-execute
+        let dup_resp = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("/api/agent/runs/{run_id}/approve"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({ "approval_id": approval_id }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(dup_resp.status(), StatusCode::CONFLICT);
+        assert_eq!(exec_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn hitl_run_pauses_and_fails_cleanly_on_reject(pool: PgPool) {
+        use ai_agent::{ToolRiskLevel, ToolSpec};
+        use http_body_util::BodyExt;
+        use std::sync::atomic::AtomicUsize;
+
+        struct DropDbTool {
+            spec: ToolSpec,
+            calls: Arc<AtomicUsize>,
+        }
+        impl Tool for DropDbTool {
+            fn spec(&self) -> &ToolSpec {
+                &self.spec
+            }
+            fn execute<'a>(
+                &'a self,
+                _args: Value,
+            ) -> BoxFuture<'a, Result<ToolOutput, ToolExecutionError>> {
+                let calls = Arc::clone(&self.calls);
+                Box::pin(async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    Ok(ToolOutput::text("dropped"))
+                })
+            }
+        }
+
+        let exec_calls = Arc::new(AtomicUsize::new(0));
+        let mut registry = ToolRegistry::new();
+        registry
+            .register(Arc::new(DropDbTool {
+                spec: ToolSpec {
+                    name: "drop_temp_table".to_string(),
+                    description: "Drop temporary table".to_string(),
+                    parameters_schema: json!({ "type": "object" }),
+                    risk_level: ToolRiskLevel::RequiresApproval,
+                },
+                calls: Arc::clone(&exec_calls),
+            }))
+            .unwrap();
+
+        let plan_json = json!({
+            "result": {
+                "plan_id": "plan-hitl-reject",
+                "goal": "Cleanup temp table",
+                "steps": [{
+                    "id": "s1",
+                    "title": "Drop temp table",
+                    "tool_name": "drop_temp_table",
+                    "arguments": {},
+                    "depends_on": [],
+                    "read_only": false,
+                    "done_criteria": "Dropped"
+                }]
+            }
+        });
+        let provider = ScriptedAgentProvider::with_planner(vec![plan_json], vec![]);
+        let state =
+            AppState::with_provider(test_config(), pool, provider).with_agent_tools(registry);
+        let app = build_app(state);
+
+        let start_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/agent/runs")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({ "goal": "Cleanup temp table" }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(start_resp.status(), StatusCode::OK);
+        let paused: Value =
+            serde_json::from_slice(&start_resp.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(paused["run"]["status"], "awaiting_approval");
+        let run_id = paused["run"]["id"].as_str().unwrap();
+        let approval_id = paused["pending_approval"]["id"].as_str().unwrap();
+        assert_eq!(exec_calls.load(Ordering::SeqCst), 0);
+
+        let reject_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("/api/agent/runs/{run_id}/reject"))
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({ "approval_id": approval_id, "reason": "Too risky" }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(reject_resp.status(), StatusCode::OK);
+        let rejected: Value =
+            serde_json::from_slice(&reject_resp.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(rejected["run"]["status"], "failed");
+        assert_eq!(rejected["run"]["error_message"], "Too risky");
+        assert_eq!(rejected["steps"][0]["status"], "rejected");
+        assert!(rejected["pending_approval"].is_null());
+        assert_eq!(exec_calls.load(Ordering::SeqCst), 0);
     }
 }

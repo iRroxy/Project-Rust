@@ -266,7 +266,7 @@ impl PlanAndExecuteEngine {
         }
 
         let mut state = step(AgentState::idle(goal), AgentEvent::StartPlanning)?.next_state;
-        let mut plan = self.plan(goal, selection).await?;
+        let plan = self.plan(goal, selection).await?;
         let order = plan.validate()?;
         let first_step_id = plan.steps[order[0]].id.clone();
 
@@ -279,13 +279,112 @@ impl PlanAndExecuteEngine {
         )?
         .next_state;
 
-        let mut cursor = 0_usize;
+        self.execute_from_cursor(goal, state, plan, &order, 0, false, selection)
+            .await
+    }
+
+    /// Resume a paused [`AgentState::AwaitingApproval`] plan execution after an operator approves
+    /// `approval_id`, executing the approved step once and continuing through remaining steps.
+    pub async fn resume_after_approval(
+        &self,
+        state: AgentState,
+        plan: ExecutionPlan,
+        approval_id: &str,
+        selection: ModelSelection<'_>,
+    ) -> Result<PlanExecutionOutcome, PlannerError> {
+        let goal = state.goal().to_string();
+        let next_state = step(
+            state,
+            AgentEvent::Approve {
+                approval_id: approval_id.to_string(),
+            },
+        )?
+        .next_state;
+
+        let approved_step_id = match &next_state {
+            AgentState::Executing {
+                current_step_id, ..
+            } => current_step_id.clone(),
+            other => {
+                return Err(PlannerError::InvalidPlan(format!(
+                    "expected executing state after approval, got '{}'",
+                    other.label()
+                )));
+            }
+        };
+
+        let order = plan.validate()?;
+        let cursor = order
+            .iter()
+            .position(|&idx| plan.steps[idx].id == approved_step_id)
+            .ok_or_else(|| {
+                PlannerError::InvalidPlan(format!(
+                    "approved step '{approved_step_id}' not found in execution plan"
+                ))
+            })?;
+
+        self.execute_from_cursor(&goal, next_state, plan, &order, cursor, true, selection)
+            .await
+    }
+
+    /// Terminate a paused [`AgentState::AwaitingApproval`] plan execution after an operator rejects
+    /// `approval_id`, without executing the gated tool.
+    pub fn reject_pending_approval(
+        &self,
+        state: AgentState,
+        plan: ExecutionPlan,
+        approval_id: &str,
+        reason: &str,
+    ) -> Result<PlanExecutionOutcome, PlannerError> {
+        let reason_trimmed = reason.trim();
+        let final_reason = if reason_trimmed.is_empty() {
+            "Rejected by operator".to_string()
+        } else {
+            reason_trimmed.to_string()
+        };
+        let reflections_used = match &state {
+            AgentState::AwaitingApproval {
+                reflections_used, ..
+            } => *reflections_used,
+            _ => 0,
+        };
+
+        let next_state = step(
+            state,
+            AgentEvent::Reject {
+                approval_id: approval_id.to_string(),
+                reason: final_reason,
+            },
+        )?
+        .next_state;
+
+        Ok(PlanExecutionOutcome {
+            state: next_state,
+            plan,
+            answer: None,
+            pending_approval: None,
+            reflections_used,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn execute_from_cursor(
+        &self,
+        goal: &str,
+        mut state: AgentState,
+        mut plan: ExecutionPlan,
+        order: &[usize],
+        mut cursor: usize,
+        mut skip_approval_for_cursor: bool,
+        selection: ModelSelection<'_>,
+    ) -> Result<PlanExecutionOutcome, PlannerError> {
         while cursor < order.len() {
             let step_idx = order[cursor];
             let step_spec = plan.steps[step_idx].clone();
 
-            // Pre-execution HITL gate for high-risk tools
-            if let Some(tool_name) = step_spec.tool_name.as_deref()
+            // Pre-execution HITL gate for high-risk tools (skipped only for the explicitly approved step)
+            if !skip_approval_for_cursor
+                && let Some(tool_name) = step_spec.tool_name.as_deref()
                 && let Some(tool) = self.registry.get(tool_name)
                 && tool.spec().risk_level == ToolRiskLevel::RequiresApproval
             {
@@ -350,6 +449,7 @@ impl PlanAndExecuteEngine {
                     )?
                     .next_state;
                     cursor += 1;
+                    skip_approval_for_cursor = false;
                 }
                 Err(err_msg) => {
                     debug!(step_id = %step_spec.id, error = %err_msg, "Plan step execution failed");
@@ -437,6 +537,7 @@ impl PlanAndExecuteEngine {
                                     )?
                                     .next_state;
                                     cursor += 1;
+                                    skip_approval_for_cursor = false;
                                 }
                                 ReflectionAction::Abort => {
                                     warn!(
@@ -857,5 +958,40 @@ mod tests {
         let pending = out.pending_approval.expect("pending approval payload");
         assert_eq!(pending.tool_name, "deploy_env");
         assert_eq!(pending.step_id, "s1");
+
+        // Rejection path does not execute the tool and reaches Failed
+        let rejected = engine
+            .reject_pending_approval(
+                out.state.clone(),
+                out.plan.clone(),
+                &pending.approval_id,
+                "Not now",
+            )
+            .unwrap();
+        assert_eq!(rejected.state.label(), "failed");
+        assert!(!executed.load(Ordering::SeqCst));
+
+        // Approval path executes the gated tool once and reaches Completed
+        let llm_resume = ScriptedPlannerLlm::new(vec![], vec!["Staging deployment finished."]);
+        let resume_engine = PlanAndExecuteEngine::new(
+            llm_resume,
+            engine.registry.clone(),
+            PlanExecutionConfig::default(),
+        );
+        let resumed = resume_engine
+            .resume_after_approval(
+                out.state,
+                out.plan,
+                &pending.approval_id,
+                ModelSelection::Default,
+            )
+            .await
+            .unwrap();
+        assert!(executed.load(Ordering::SeqCst));
+        assert_eq!(resumed.state.label(), "completed");
+        assert_eq!(
+            resumed.answer.as_deref(),
+            Some("Staging deployment finished.")
+        );
     }
 }

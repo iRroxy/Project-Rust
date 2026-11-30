@@ -199,14 +199,14 @@
     2. 编写并发测试验证单步失败时的部分降级与整体延迟收益。
   - **验收 Commit**：`git commit -m "feat(agent): add JoinSet parallel sub-agent runner for independent read-only steps"`
 
-- [ ] **Day 85：持久化 Agent 运行状态与步骤轨迹（SQLx 迁移与仓储层）**
+- [x] **Day 85：持久化 Agent 运行状态与步骤轨迹（SQLx 迁移与仓储层）**
   - **10 min 速览**：设计可断点续跑的数据库表结构（`agent_runs`、`agent_steps`、`agent_approvals`）。
   - **30 min 实战**：
     1. 新增 SQLx 迁移脚本并在 `crates/db` 实现 `AgentRunRepository`。
     2. 同步刷新 `.sqlx/` 离线缓存并编写 `#[sqlx::test]` 持久化与恢复测试。
   - **验收 Commit**：`git commit -m "feat(db): add agent_runs, agent_steps, and approval persistence tables"`
 
-- [ ] **Day 86：实现高风险工具的人机协同挂起与审批恢复（Human-in-the-loop）**
+- [x] **Day 86：实现高风险工具的人机协同挂起与审批恢复（Human-in-the-loop）**
   - **10 min 速览**：掌握敏感动作拦截机制：挂起状态机 → 落库 `AwaitingApproval` → 用户确认后精确从断点恢复。
   - **30 min 实战**：
     1. 为工具增加风险级别（`ReadOnly` / `RequiresApproval`）；命中需审批工具时暂停执行并推送 `event: approval_required`。

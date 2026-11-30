@@ -192,6 +192,15 @@ pub fn build_app(state: AppState) -> Router {
         .route("/api/chat", post(chat))
         .route("/api/chat/rag/stream", post(rag::rag_chat_stream))
         .route("/api/agent/chat/stream", post(agent::agent_chat_stream))
+        .route("/api/agent/runs", post(agent::start_agent_run))
+        .route(
+            "/api/agent/runs/stream",
+            post(agent::start_agent_run_stream),
+        )
+        .route(
+            "/api/agent/runs/{id}/approve",
+            post(agent::approve_agent_run),
+        )
         .route("/mcp", post(mcp::mcp_post).get(mcp::mcp_sse))
         .route(
             "/api/documents/ingest",
@@ -237,6 +246,8 @@ pub fn build_app(state: AppState) -> Router {
         )
         .route("/api/search/vector", post(search::vector_search))
         .route("/api/search/hybrid", post(search::hybrid_search))
+        .route("/api/agent/runs/{id}", get(agent::get_agent_run))
+        .route("/api/agent/runs/{id}/reject", post(agent::reject_agent_run))
         .route("/api/stream-demo", get(stream::demo))
         .layer(TimeoutLayer::with_status_code(
             StatusCode::REQUEST_TIMEOUT,
