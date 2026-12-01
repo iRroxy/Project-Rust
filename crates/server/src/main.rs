@@ -7,6 +7,8 @@ mod error;
 mod mcp;
 mod rag;
 mod search;
+#[cfg(test)]
+mod security_audit;
 mod state;
 mod stream;
 
@@ -274,6 +276,10 @@ pub fn build_app(state: AppState) -> Router {
         .route(
             "/api/documents/parse-batch",
             post(documents::parse_documents_batch).layer(DefaultBodyLimit::max(10 * 1024 * 1024)),
+        )
+        .route(
+            "/api/documents/{*document_id}",
+            delete(documents::delete_document),
         )
         .route("/api/search/vector", post(search::vector_search))
         .route("/api/search/hybrid", post(search::hybrid_search))

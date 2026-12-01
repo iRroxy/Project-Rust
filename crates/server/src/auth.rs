@@ -435,6 +435,7 @@ pub async fn register(
     State(state): State<AppState>,
     Json(payload): Json<RegisterRequest>,
 ) -> AppResult<(StatusCode, Json<AuthResponse>)> {
+    state.config.effective_jwt_secret()?;
     let email = payload.email.trim().to_ascii_lowercase();
     if email.is_empty() || !email.contains('@') {
         return Err(AppError::BadRequest(
@@ -482,6 +483,7 @@ pub async fn login(
     State(state): State<AppState>,
     Json(payload): Json<LoginRequest>,
 ) -> AppResult<Json<AuthResponse>> {
+    state.config.effective_jwt_secret()?;
     let user = TenantRepository::get_user_by_email(&state.db, &payload.email)
         .await?
         .ok_or_else(|| AppError::Unauthorized("invalid email or password".to_string()))?;

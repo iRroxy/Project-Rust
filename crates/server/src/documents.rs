@@ -9,7 +9,11 @@ use ai_parser::{
     DiffCalculator, DocumentChunk, DocumentChunker, DocumentChunkerConfig, DocumentFingerprint,
     ParseError, ParsedDocument, RepositoryScanner, TokenizerEncoding, hash_text,
 };
-use axum::{Json, extract::State};
+use axum::{
+    Extension, Json,
+    extract::{Path, State},
+    http::StatusCode,
+};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
@@ -567,6 +571,25 @@ pub async fn ingest_document(
         total_time_ms,
         chunks: summary.chunks,
     }))
+}
+
+pub async fn delete_document(
+    State(state): State<AppState>,
+    Extension(ctx): Extension<TenantContext>,
+    Path(document_id): Path<String>,
+) -> AppResult<StatusCode> {
+    ctx.require_admin_or_owner()?;
+    let doc_id = document_id.trim();
+    if doc_id.is_empty() {
+        return Err(AppError::BadRequest("document_id cannot be empty".to_string()));
+    }
+
+    let deleted = ChunkRepository::delete_chunks_by_document(&state.db, ctx.tenant_id, doc_id).await?;
+    if deleted == 0 {
+        return Err(AppError::NotFound(format!("document '{doc_id}' not found")));
+    }
+
+    Ok(StatusCode::NO_CONTENT)
 }
 
 #[cfg(test)]

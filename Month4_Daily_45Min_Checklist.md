@@ -60,7 +60,7 @@
     3. 启动前后端联调并使用真实浏览器完成注册 → 登录 → 生成/吊销 API Key → 对话全流程 E2E 验收。
   - **验收 Commit**：`git commit -m "feat(web): add SaaS auth flow and API key management console"`
 
-- [ ] **Day 97（周末复盘）：第十三周 IDOR 越权渗透测试与多租户隔离审计**
+- [x] **Day 97（周末复盘）：第十三周 IDOR 越权渗透测试与多租户隔离审计**
   - **45 min 实战**：
     1. 编写跨租户 IDOR 自动化对抗测试套件（覆盖会话、消息、文档删除、混合检索、MCP 资源与 HITL Approve/Reject 断点）。
     2. 验证关闭 `DevDefault` 回退后的生产配置门禁（缺失 `JWT_SECRET` Fail-Closed）。

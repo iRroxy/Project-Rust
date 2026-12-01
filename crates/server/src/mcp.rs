@@ -140,7 +140,13 @@ async fn verify_mcp_auth(state: &AppState, headers: &HeaderMap) -> AppResult<Uui
 
     if state.config.is_production() {
         return Err(AppError::ServiceUnavailable(
-            "MCP_AUTH_TOKEN must be configured in production mode".to_string(),
+            "MCP_AUTH_TOKEN must be configured in production".to_string(),
+        ));
+    }
+
+    if state.config.auth_required {
+        return Err(AppError::Unauthorized(
+            "authentication required for MCP endpoint".to_string(),
         ));
     }
 
