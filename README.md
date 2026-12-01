@@ -294,8 +294,13 @@ docker compose up -d --build
 | **POST** | `/api/documents/ingest` | **全链路增量入库（解析 → 分块 → Blake3 Diff → 限流批量嵌入 → 原子 Upsert & 过期 GC）** |
 | **POST** | `/api/search/vector` | `pgvector` HNSW 语义余弦检索 |
 | **POST** | `/api/search/hybrid` | 双路并发召回（`pgvector` + `tsvector` GIN）与纯 Rust RRF 融合重排 |
+| **POST** | `/api/webhooks/billing` | 校验支付通知的 HMAC 签名，并幂等地完成入账与套餐升级 |
 
 `/api/agent/chat/stream` 可接收可选的 `memory` 对象。客户端生成并私下保存随机 UUID v4，在 `memory.key` 中复用它，即可跨对话召回该密钥下的相关记忆。只有同时传入 `memory.remember: true` 时，服务端才会在成功回答后尝试从本次用户消息提取偏好、项目约束或历史决策。相同文本按 Blake3 指纹去重。省略 `memory` 即关闭读写。
+
+支付通知使用 `X-Billing-Signature: t=<Unix 秒>,v1=<十六进制 HMAC>`。发送端使用 `BILLING_WEBHOOK_SECRET` 对时间戳、一个英文句点和原始请求体的拼接结果计算 HMAC-SHA256。生产环境要求密钥至少 32 字节，缺少有效密钥时返回 `503`。`BILLING_WEBHOOK_TOLERANCE_SECS` 默认允许时间戳与服务器时钟相差 300 秒。
+
+JSON 请求需要 `event_id`、`tenant_id` 和 `event_type`，事件类型支持 `checkout.completed` 与 `payment.succeeded`。提供 `intent_id` 时以该订单记录的套餐为准，否则须提供 `package_id`。`provider` 省略时默认为 `billing_webhook`。重试时保留事件 ID 和原始请求体字节，需要时用新时间戳重新签名。首次入账返回 `processed`，相同事件重投返回 `duplicate`，同一事件 ID 对应不同原始请求体或另一事件试图完成已关闭订单时返回 `409`。
 
 长期记忆使用服务端配置的结构化输出模型和 `1536` 维 embedding。传入 `remember: true` 会把当前消息提交给配置的 LLM 进行提取。切换 embedding 模型后，召回只使用与当前模型匹配的记录。
 

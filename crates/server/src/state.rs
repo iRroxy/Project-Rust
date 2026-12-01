@@ -162,6 +162,49 @@ impl RerankerConfig {
     }
 }
 
+const DEFAULT_BILLING_WEBHOOK_TOLERANCE_SECS: u64 = 300;
+const DEV_FALLBACK_BILLING_WEBHOOK_SECRET: &str = "dev-only-billing-webhook-secret-change-me-32b";
+
+pub struct BillingConfig {
+    pub webhook_secret: Option<String>,
+    pub webhook_tolerance_secs: u64,
+}
+
+impl Default for BillingConfig {
+    fn default() -> Self {
+        Self {
+            webhook_secret: None,
+            webhook_tolerance_secs: DEFAULT_BILLING_WEBHOOK_TOLERANCE_SECS,
+        }
+    }
+}
+
+impl BillingConfig {
+    pub fn from_env() -> Self {
+        Self {
+            webhook_secret: env::var("BILLING_WEBHOOK_SECRET")
+                .ok()
+                .filter(|secret| !secret.is_empty()),
+            webhook_tolerance_secs: env_non_empty("BILLING_WEBHOOK_TOLERANCE_SECS")
+                .and_then(|raw| raw.parse::<u64>().ok())
+                .filter(|&secs| secs > 0)
+                .unwrap_or(DEFAULT_BILLING_WEBHOOK_TOLERANCE_SECS),
+        }
+    }
+}
+
+impl fmt::Debug for BillingConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BillingConfig")
+            .field(
+                "webhook_secret",
+                &self.webhook_secret.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("webhook_tolerance_secs", &self.webhook_tolerance_secs)
+            .finish()
+    }
+}
+
 pub struct AppConfig {
     pub app_env: String,
     pub host: IpAddr,
@@ -181,6 +224,7 @@ pub struct AppConfig {
     pub embedding: EmbeddingConfig,
     pub reranker: RerankerConfig,
     pub rate_limit: RateLimitConfig,
+    pub billing: BillingConfig,
     pub database_url: String,
 }
 
@@ -214,6 +258,7 @@ impl fmt::Debug for AppConfig {
             .field("embedding", &self.embedding)
             .field("reranker", &self.reranker)
             .field("rate_limit", &self.rate_limit)
+            .field("billing", &self.billing)
             .field("database_url", &"[REDACTED]")
             .finish()
     }
@@ -289,6 +334,7 @@ impl AppConfig {
             embedding,
             reranker,
             rate_limit: RateLimitConfig::from_env(),
+            billing: BillingConfig::from_env(),
             database_url,
         }
     }
@@ -307,6 +353,19 @@ impl AppConfig {
                 "JWT_SECRET is not configured".to_string(),
             )),
             None => Ok(DEV_FALLBACK_JWT_SECRET),
+        }
+    }
+
+    pub fn effective_billing_webhook_secret(&self) -> AppResult<&str> {
+        match self.billing.webhook_secret.as_deref() {
+            Some(secret) if secret.len() >= 32 => Ok(secret),
+            Some(_) => Err(AppError::ServiceUnavailable(
+                "BILLING_WEBHOOK_SECRET must be at least 32 bytes".to_string(),
+            )),
+            None if self.is_production() => Err(AppError::ServiceUnavailable(
+                "BILLING_WEBHOOK_SECRET is not configured".to_string(),
+            )),
+            None => Ok(DEV_FALLBACK_BILLING_WEBHOOK_SECRET),
         }
     }
 }
@@ -773,6 +832,10 @@ mod tests {
                 redis_url: Some("redis://user:redis-secret@localhost:6379".to_string()),
                 ..RateLimitConfig::default()
             },
+            billing: BillingConfig {
+                webhook_secret: Some("billing-webhook-private-signing-key".to_string()),
+                ..BillingConfig::default()
+            },
             database_url: "postgres://user:dbpass@localhost:5432/db".to_string(),
         };
         let rendered = format!("{cfg:?}");
@@ -784,7 +847,9 @@ mod tests {
         assert!(!rendered.contains("super-secret-jwt-key"));
         assert!(!rendered.contains("dbpass"));
         assert!(!rendered.contains("redis-secret"));
+        assert!(!rendered.contains("billing-webhook-private-signing-key"));
         assert!(rendered.contains("redis_url: Some(\"[REDACTED]\")"));
+        assert!(rendered.contains("webhook_secret: Some(\"[REDACTED]\")"));
         assert!(rendered.contains("[REDACTED]"));
     }
 
@@ -832,6 +897,7 @@ mod tests {
                 embedding: EmbeddingConfig::default(),
                 reranker: RerankerConfig::default(),
                 rate_limit: crate::rate_limit::RateLimitConfig::default(),
+                billing: crate::state::BillingConfig::default(),
                 database_url: String::new(),
             },
             db,
@@ -900,6 +966,7 @@ mod tests {
                 embedding: EmbeddingConfig::default(),
                 reranker: RerankerConfig::default(),
                 rate_limit: crate::rate_limit::RateLimitConfig::default(),
+                billing: crate::state::BillingConfig::default(),
                 database_url: String::new(),
             },
             db,

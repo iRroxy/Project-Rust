@@ -194,6 +194,7 @@ fn audit_config() -> AppConfig {
         embedding: EmbeddingConfig::default(),
         reranker: RerankerConfig::default(),
         rate_limit: crate::rate_limit::RateLimitConfig::default(),
+        billing: crate::state::BillingConfig::default(),
         database_url: String::new(),
     }
 }
@@ -1018,6 +1019,7 @@ async fn production_rejects_bad_jwt_config_before_registration_or_login(pool: Pg
     let fallback = Credential::for_user(
         &AppConfig {
             jwt_secret: Some(DEV_JWT_SECRET.to_string()),
+            billing: crate::state::BillingConfig::default(),
             ..audit_config()
         },
         &owner,
@@ -1025,6 +1027,7 @@ async fn production_rejects_bad_jwt_config_before_registration_or_login(pool: Pg
     let before = signup_counts(&pool).await;
     let production_config = AppConfig {
         app_env: "production".to_string(),
+        billing: crate::state::BillingConfig::default(),
         ..audit_config()
     };
     assert!(production_config.is_production());
@@ -1033,6 +1036,7 @@ async fn production_rejects_bad_jwt_config_before_registration_or_login(pool: Pg
         let config = AppConfig {
             app_env: production_config.app_env.clone(),
             jwt_secret: secret.map(str::to_string),
+            billing: crate::state::BillingConfig::default(),
             ..audit_config()
         };
         assert!(matches!(

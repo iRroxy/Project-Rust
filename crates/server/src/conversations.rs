@@ -456,6 +456,7 @@ mod tests {
             embedding: crate::state::EmbeddingConfig::default(),
             reranker: crate::state::RerankerConfig::default(),
             rate_limit: crate::rate_limit::RateLimitConfig::default(),
+            billing: crate::state::BillingConfig::default(),
             database_url: String::new(),
         };
         build_app(AppState::new(config, pool))
@@ -591,6 +592,7 @@ mod tests {
             embedding: crate::state::EmbeddingConfig::default(),
             reranker: crate::state::RerankerConfig::default(),
             rate_limit: crate::rate_limit::RateLimitConfig::default(),
+            billing: crate::state::BillingConfig::default(),
             database_url: String::new(),
         };
         let app = build_app(AppState::new(config, pool.clone()));
@@ -1073,6 +1075,7 @@ mod tests {
             embedding: crate::state::EmbeddingConfig::default(),
             reranker: crate::state::RerankerConfig::default(),
             rate_limit: crate::rate_limit::RateLimitConfig::default(),
+            billing: crate::state::BillingConfig::default(),
             database_url: String::new(),
         };
         ai_db::message::save_message(&pool, conv.id, "user", &" x".repeat(600), None)

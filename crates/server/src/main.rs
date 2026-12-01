@@ -1,7 +1,7 @@
 mod agent;
 mod agent_memory;
 mod auth;
-mod billing;
+pub mod billing;
 mod conversations;
 mod documents;
 mod error;
@@ -208,6 +208,7 @@ pub fn build_app(state: AppState) -> Router {
             header::AUTHORIZATION,
             HeaderName::from_static("x-api-key"),
             HeaderName::from_static("idempotency-key"),
+            HeaderName::from_static("x-billing-signature"),
         ])
         .expose_headers([
             header::RETRY_AFTER,
@@ -222,6 +223,10 @@ pub fn build_app(state: AppState) -> Router {
         .route("/api/models", get(list_models))
         .route("/api/auth/register", post(auth::register))
         .route("/api/auth/login", post(auth::login))
+        .route(
+            "/api/webhooks/billing",
+            post(billing::handle_billing_webhook).layer(DefaultBodyLimit::max(256 * 1024)),
+        )
         .layer(TimeoutLayer::with_status_code(
             StatusCode::REQUEST_TIMEOUT,
             Duration::from_secs(30),
@@ -374,6 +379,7 @@ mod tests {
             embedding: crate::state::EmbeddingConfig::default(),
             reranker: crate::state::RerankerConfig::default(),
             rate_limit: crate::rate_limit::RateLimitConfig::default(),
+            billing: crate::state::BillingConfig::default(),
             database_url: "postgres://test:test@localhost:5432/test".to_string(),
         }
     }

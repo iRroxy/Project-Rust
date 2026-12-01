@@ -7,11 +7,14 @@ use ai_db::{
 use ai_parser::{TokenCounter, TokenizerEncoding};
 use axum::{
     Json,
+    body::Bytes,
     extract::{Query, State},
     http::{HeaderMap, StatusCode},
 };
+use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 use crate::{
@@ -104,6 +107,178 @@ pub struct IntentsQuery {
     limit: Option<i64>,
 }
 
+#[derive(Deserialize)]
+struct BillingWebhookPayload {
+    event_id: String,
+    event_type: String,
+    provider: Option<String>,
+    tenant_id: Uuid,
+    intent_id: Option<Uuid>,
+    package_id: Option<String>,
+}
+
+#[derive(Serialize)]
+pub struct BillingWebhookResponse {
+    status: &'static str,
+    duplicate: bool,
+    event_id: String,
+    tenant_id: Uuid,
+    plan_tier: String,
+    rpm_limit: i32,
+    token_balance: i64,
+    tokens_granted: i64,
+    intent_status: Option<String>,
+}
+
+const BILLING_SIGNATURE_HEADER: &str = "x-billing-signature";
+
+fn webhook_mac(secret: &str, timestamp: i64, raw_body: &[u8]) -> Hmac<Sha256> {
+    let mut mac =
+        Hmac::<Sha256>::new_from_slice(secret.as_bytes()).expect("HMAC accepts keys of any length");
+    mac.update(timestamp.to_string().as_bytes());
+    mac.update(b".");
+    mac.update(raw_body);
+    mac
+}
+
+/// Sign the exact bytes to be sent in a billing webhook request.
+pub fn sign_webhook_payload(secret: &str, timestamp: i64, raw_body: &[u8]) -> String {
+    let signature = hex::encode(
+        webhook_mac(secret, timestamp, raw_body)
+            .finalize()
+            .into_bytes(),
+    );
+    format!("t={timestamp},v1={signature}")
+}
+
+fn verify_webhook_signature(
+    secret: &str,
+    tolerance_secs: u64,
+    headers: &HeaderMap,
+    body: &[u8],
+) -> AppResult<()> {
+    let unauthorized = || AppError::Unauthorized("invalid billing webhook signature".to_string());
+    let values = headers.get_all(BILLING_SIGNATURE_HEADER);
+    let mut values = values.iter();
+    let header = values
+        .next()
+        .and_then(|value| value.to_str().ok())
+        .ok_or_else(unauthorized)?;
+    if values.next().is_some() {
+        return Err(unauthorized());
+    }
+
+    let fields = header.split(',').map(str::trim);
+    let mut timestamps = fields.clone().filter_map(|field| field.strip_prefix("t="));
+    let timestamp = timestamps
+        .next()
+        .and_then(|value| value.parse::<i64>().ok())
+        .ok_or_else(unauthorized)?;
+    if timestamps.next().is_some()
+        || chrono::Utc::now().timestamp().abs_diff(timestamp) > tolerance_secs
+    {
+        return Err(unauthorized());
+    }
+
+    let mac = webhook_mac(secret, timestamp, body);
+    if fields
+        .filter_map(|field| field.strip_prefix("v1="))
+        .any(|signature| {
+            hex::decode(signature).is_ok_and(|bytes| mac.clone().verify_slice(&bytes).is_ok())
+        })
+    {
+        Ok(())
+    } else {
+        Err(unauthorized())
+    }
+}
+
+fn billing_package(package_id: &str) -> AppResult<&'static BillingPackageInfo> {
+    BILLING_PACKAGES
+        .iter()
+        .find(|package| package.package_id == package_id.trim())
+        .ok_or_else(|| AppError::BadRequest("unknown billing package_id".to_string()))
+}
+
+pub async fn handle_billing_webhook(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> AppResult<Json<BillingWebhookResponse>> {
+    let secret = state.config.effective_billing_webhook_secret()?;
+    verify_webhook_signature(
+        secret,
+        state.config.billing.webhook_tolerance_secs,
+        &headers,
+        &body,
+    )?;
+
+    let bad_json = |_| AppError::BadRequest("invalid billing webhook JSON".to_string());
+    let payload: BillingWebhookPayload = serde_json::from_slice(&body).map_err(bad_json)?;
+    let event_type = payload.event_type.trim();
+    if !matches!(event_type, "checkout.completed" | "payment.succeeded") {
+        return Err(AppError::BadRequest(
+            "unsupported billing event_type".to_string(),
+        ));
+    }
+    if payload.event_id.trim().is_empty() {
+        return Err(AppError::BadRequest("event_id cannot be empty".to_string()));
+    }
+
+    let package = if let Some(intent_id) = payload.intent_id {
+        let intent = TenantRepository::get_billing_intent(&state.db, payload.tenant_id, intent_id)
+            .await?
+            .ok_or_else(|| AppError::NotFound("billing intent not found".to_string()))?;
+        if payload
+            .package_id
+            .as_deref()
+            .is_some_and(|id| id.trim() != intent.package_id)
+        {
+            return Err(AppError::BadRequest(
+                "package_id does not match the billing intent".to_string(),
+            ));
+        }
+        billing_package(&intent.package_id)?
+    } else {
+        let package_id = payload.package_id.as_deref().ok_or_else(|| {
+            AppError::BadRequest("either intent_id or package_id is required".to_string())
+        })?;
+        billing_package(package_id)?
+    };
+
+    let payload_hash = hex::encode(Sha256::digest(&body));
+    let payload_json = serde_json::from_slice(&body).map_err(bad_json)?;
+    let outcome = TenantRepository::apply_payment_webhook_event(
+        &state.db,
+        payload.provider.as_deref().unwrap_or("billing_webhook"),
+        &payload.event_id,
+        event_type,
+        payload.tenant_id,
+        payload.intent_id,
+        package.target_plan,
+        package.rpm_limit,
+        package.tokens_to_grant,
+        &payload_hash,
+        payload_json,
+    )
+    .await?;
+    Ok(Json(BillingWebhookResponse {
+        status: if outcome.duplicate {
+            "duplicate"
+        } else {
+            "processed"
+        },
+        duplicate: outcome.duplicate,
+        event_id: outcome.event.provider_event_id,
+        tenant_id: outcome.tenant.id,
+        plan_tier: outcome.tenant.plan_tier,
+        rpm_limit: outcome.tenant.rpm_limit,
+        token_balance: outcome.tenant.token_balance,
+        tokens_granted: package.tokens_to_grant,
+        intent_status: outcome.intent.map(|intent| intent.status),
+    }))
+}
+
 pub async fn get_billing_summary(
     State(state): State<AppState>,
     ctx: TenantContext,
@@ -188,10 +363,7 @@ pub async fn create_billing_intent(
             "idempotency_key is required via Idempotency-Key header or request body".to_string(),
         )
     })?;
-    let package = BILLING_PACKAGES
-        .iter()
-        .find(|package| package.package_id == payload.package_id.trim())
-        .ok_or_else(|| AppError::BadRequest("unknown billing package_id".to_string()))?;
+    let package = billing_package(&payload.package_id)?;
 
     let (intent, created) = TenantRepository::create_billing_intent(
         &state.db,
@@ -616,6 +788,315 @@ mod tests {
             serde_json::from_value(body["tenant"]["id"].clone()).unwrap(),
             body["access_token"].as_str().unwrap().to_owned(),
         )
+    }
+
+    const WEBHOOK_SECRET: &str = "billing-webhook-test-signing-secret";
+
+    fn webhook_app(pool: &PgPool, secret: Option<&str>) -> Router {
+        let mut config = test_config();
+        config.app_env = "production".to_owned();
+        config.auth_required = true;
+        config.jwt_secret = Some("billing-webhook-test-authentication-secret".to_owned());
+        config.billing.webhook_secret = secret.map(str::to_owned);
+        build_app(AppState::with_provider(
+            config,
+            pool.clone(),
+            Arc::new(BillingProvider(None)),
+        ))
+    }
+
+    async fn webhook_request(app: &Router, body: &str, signature: Option<HeaderValue>) -> Response {
+        let mut request =
+            Request::post("/api/webhooks/billing").header(header::CONTENT_TYPE, "application/json");
+        if let Some(signature) = signature {
+            request = request.header(BILLING_SIGNATURE_HEADER, signature);
+        }
+        app.clone()
+            .oneshot(request.body(Body::from(body.to_owned())).unwrap())
+            .await
+            .unwrap()
+    }
+
+    fn signed_header(secret: &str, timestamp: i64, body: &str) -> HeaderValue {
+        HeaderValue::from_str(&sign_webhook_payload(secret, timestamp, body.as_bytes())).unwrap()
+    }
+
+    #[test]
+    fn billing_webhook_signer_matches_an_independent_hmac_vector() {
+        assert_eq!(
+            sign_webhook_payload(WEBHOOK_SECRET, 1_700_000_000, b"{ }\n"),
+            "t=1700000000,v1=716fae1546d56c1070cd115f0ccd366681e1e80b3b361a848a222a631c48d20b"
+        );
+    }
+
+    #[tokio::test]
+    async fn billing_webhook_enforces_signature_and_body_limit_before_database_access() {
+        let db = ai_db::connect_lazy("postgres://test:test@127.0.0.1:1/test").unwrap();
+        let app = webhook_app(&db, Some(WEBHOOK_SECRET));
+        let now = chrono::Utc::now().timestamp();
+        let body = "{";
+        let signature = signed_header(WEBHOOK_SECRET, now, body);
+        for (body, signature, status) in [
+            (body, None, StatusCode::UNAUTHORIZED),
+            ("{ ", Some(signature.clone()), StatusCode::UNAUTHORIZED),
+            (
+                body,
+                Some(signed_header(WEBHOOK_SECRET, now - 600, body)),
+                StatusCode::UNAUTHORIZED,
+            ),
+            (
+                body,
+                Some(signed_header(WEBHOOK_SECRET, now + 600, body)),
+                StatusCode::UNAUTHORIZED,
+            ),
+            (body, Some(signature.clone()), StatusCode::BAD_REQUEST),
+        ] {
+            assert_eq!(
+                webhook_request(&app, body, signature).await.status(),
+                status
+            );
+        }
+        let oversized_body = " ".repeat(256 * 1024 + 1);
+        assert_eq!(
+            webhook_request(&app, &oversized_body, None).await.status(),
+            StatusCode::PAYLOAD_TOO_LARGE
+        );
+        for secret in [None, Some("too-short")] {
+            let unconfigured_app = webhook_app(&db, secret);
+            assert_eq!(
+                webhook_request(&unconfigured_app, body, Some(signature.clone()))
+                    .await
+                    .status(),
+                StatusCode::SERVICE_UNAVAILABLE
+            );
+        }
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn billing_webhook_verifies_hmac_timestamp_and_credits_idempotently(pool: PgPool) {
+        let app = webhook_app(&pool, Some(WEBHOOK_SECRET));
+        let (tenant_id, owner) = register_billing_owner(&app, "webhook-pro").await;
+        let response = billing_request(
+            &app,
+            &owner,
+            "/api/billing/intents",
+            Some(json!({"package_id": "pro_monthly"})),
+            Some(HeaderValue::from_static("webhook-pro-checkout")),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let intent: BillingIntentRecord =
+            serde_json::from_value(json_body(response).await["intent"].clone()).unwrap();
+        let payload = json!({
+            "event_id": "pro-delivery",
+            "event_type": "checkout.completed",
+            "tenant_id": tenant_id,
+            "intent_id": intent.id,
+        });
+        let body = serde_json::to_string_pretty(&payload).unwrap();
+        let tampered_body = format!("{body}\n");
+        let timestamp = chrono::Utc::now().timestamp();
+        let signature = signed_header(WEBHOOK_SECRET, timestamp, &body);
+        let before = TenantRepository::get_ledger_summary(&pool, tenant_id)
+            .await
+            .unwrap();
+
+        for (case, header) in [
+            ("missing header", None),
+            (
+                "non-UTF-8 header",
+                Some(HeaderValue::from_bytes(b"\xff").unwrap()),
+            ),
+            (
+                "missing timestamp",
+                Some(HeaderValue::from_static("v1=abcd")),
+            ),
+            (
+                "invalid timestamp",
+                Some(HeaderValue::from_static("t=invalid,v1=abcd")),
+            ),
+            (
+                "missing signature",
+                Some(HeaderValue::from_str(&format!("t={timestamp}")).unwrap()),
+            ),
+            (
+                "duplicate timestamp",
+                Some(
+                    HeaderValue::from_str(&format!(
+                        "t={timestamp},{}",
+                        signature.to_str().unwrap()
+                    ))
+                    .unwrap(),
+                ),
+            ),
+            (
+                "invalid hex",
+                Some(HeaderValue::from_str(&format!("t={timestamp},v1=not-hex")).unwrap()),
+            ),
+            (
+                "wrong secret",
+                Some(signed_header("different secret", timestamp, &body)),
+            ),
+            (
+                "stale timestamp",
+                Some(signed_header(WEBHOOK_SECRET, timestamp - 600, &body)),
+            ),
+            (
+                "future timestamp",
+                Some(signed_header(WEBHOOK_SECRET, timestamp + 600, &body)),
+            ),
+        ] {
+            assert_eq!(
+                webhook_request(&app, &body, header).await.status(),
+                StatusCode::UNAUTHORIZED,
+                "{case}"
+            );
+        }
+        assert_eq!(
+            webhook_request(&app, &tampered_body, Some(signature.clone()))
+                .await
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        for secret in [None, Some("too-short")] {
+            let unconfigured_app = webhook_app(&pool, secret);
+            let response = webhook_request(&unconfigured_app, &body, Some(signature.clone())).await;
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        }
+        let mut mismatched_package = payload.clone();
+        mismatched_package["package_id"] = json!("topup_100k");
+        for raw in ["{".to_owned(), mismatched_package.to_string()] {
+            let header = signed_header(WEBHOOK_SECRET, timestamp, &raw);
+            assert_eq!(
+                webhook_request(&app, &raw, Some(header)).await.status(),
+                StatusCode::BAD_REQUEST
+            );
+        }
+        assert_eq!(
+            TenantRepository::get_ledger_summary(&pool, tenant_id)
+                .await
+                .unwrap(),
+            before
+        );
+        assert_eq!(
+            TenantRepository::get_billing_intent(&pool, tenant_id, intent.id)
+                .await
+                .unwrap(),
+            Some(intent.clone())
+        );
+        let event_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM payment_events")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(event_count, 0);
+
+        // A valid v1 can accompany an invalid or old signature during rotation.
+        let signature =
+            HeaderValue::from_str(&format!("v1=abcd,{}", signature.to_str().unwrap())).unwrap();
+        let response = webhook_request(&app, &body, Some(signature.clone())).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let credited_balance = DEFAULT_FREE_STARTER_TOKENS + 1_000_000;
+        let mut expected = json!({
+            "status": "processed", "duplicate": false,
+            "event_id": "pro-delivery", "tenant_id": tenant_id,
+            "plan_tier": "pro", "rpm_limit": 120, "token_balance": credited_balance,
+            "tokens_granted": 1_000_000, "intent_status": "completed",
+        });
+        assert_eq!(json_body(response).await, expected);
+
+        let response = webhook_request(&app, &body, Some(signature)).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        expected["status"] = json!("duplicate");
+        expected["duplicate"] = json!(true);
+        assert_eq!(json_body(response).await, expected);
+
+        let mut new_event = payload;
+        new_event["event_id"] = json!("second-pro-delivery");
+        for raw in [new_event.to_string(), tampered_body] {
+            let header = signed_header(WEBHOOK_SECRET, timestamp, &raw);
+            assert_eq!(
+                webhook_request(&app, &raw, Some(header)).await.status(),
+                StatusCode::CONFLICT
+            );
+        }
+
+        let summary = billing_request(&app, &owner, "/api/billing/summary", None, None).await;
+        assert_eq!(summary.status(), StatusCode::OK);
+        let summary = json_body(summary).await;
+        assert_eq!(summary["reconciled"], true);
+        assert_eq!(summary["token_balance"], credited_balance);
+        assert_eq!(summary["ledger_summary"]["total_purchased"], 1_000_000);
+        assert_eq!(
+            summary["ledger_summary"]["total_entries"],
+            before.total_entries + 1
+        );
+        let completed = TenantRepository::get_billing_intent(&pool, tenant_id, intent.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(completed.status, "completed");
+        assert!(completed.completed_at.is_some());
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn billing_webhook_recovers_tenant_from_402_to_active_chat(pool: PgPool) {
+        let app = webhook_app(&pool, Some(WEBHOOK_SECRET));
+        let (tenant_id, owner) = register_billing_owner(&app, "webhook-topup").await;
+        let conversation = ai_db::conversations::create_conversation(&pool, tenant_id, None)
+            .await
+            .unwrap()
+            .id;
+        let spent = DEFAULT_FREE_STARTER_TOKENS - 10;
+        TenantRepository::reserve_tokens(&pool, tenant_id, None, spent, "drain", json!({}))
+            .await
+            .unwrap();
+        TenantRepository::commit_tokens(&pool, tenant_id, None, spent, "drain", json!({}))
+            .await
+            .unwrap();
+        let chat_path = format!("/api/conversations/{conversation}/chat");
+        let response = billing_request(
+            &app,
+            &owner,
+            &chat_path,
+            Some(json!({"prompt": PROMPT})),
+            None,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::PAYMENT_REQUIRED);
+
+        let body = json!({
+            "event_id": "topup-delivery",
+            "event_type": "payment.succeeded",
+            "tenant_id": tenant_id,
+            "package_id": "topup_100k",
+        })
+        .to_string();
+        let header = signed_header(WEBHOOK_SECRET, chrono::Utc::now().timestamp(), &body);
+        let response = webhook_request(&app, &body, Some(header)).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let credited = json_body(response).await;
+        assert_eq!(credited["token_balance"], 100_010);
+        assert_eq!(credited["tokens_granted"], 100_000);
+        assert!(credited["intent_status"].is_null());
+
+        let response = billing_request(
+            &app,
+            &owner,
+            &chat_path,
+            Some(json!({"prompt": PROMPT})),
+            None,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let summary = billing_request(&app, &owner, "/api/billing/summary", None, None).await;
+        assert_eq!(summary.status(), StatusCode::OK);
+        let summary = json_body(summary).await;
+        assert_eq!(summary["reconciled"], true);
+        assert_eq!(
+            summary["token_balance"],
+            100_010 - count_tokens(PROMPT) - count_tokens(FINAL_ANSWER)
+        );
+        assert_eq!(summary["ledger_summary"]["total_purchased"], 100_000);
     }
 
     #[sqlx::test(migrations = "../../migrations")]

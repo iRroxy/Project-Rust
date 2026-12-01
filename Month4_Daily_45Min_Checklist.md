@@ -100,7 +100,7 @@
     2. 实现幂等下单 Intent 创建端点与结构化流水明细返回。
   - **验收 Commit**：`git commit -m "feat(billing): add tenant billing summary and token ledger endpoints"`
 
-- [ ] **Day 102：支付平台 Webhook（HMAC-SHA256 签名校验 + 幂等事件去重）**
+- [x] **Day 102：支付平台 Webhook（HMAC-SHA256 签名校验 + 幂等事件去重）**
   - **10 min 速览**：掌握 Stripe / LemonSqueezy 风格 Webhook 的防重放时间戳校验、常量时间 HMAC 比对与 `payment_events` 幂等表设计。
   - **30 min 实战**：
     1. 新增 `payment_events` 迁移与 `POST /api/webhooks/billing` 端点（读取原始请求字节流校验 `HMAC-SHA256`）。

@@ -129,6 +129,29 @@ pub struct BillingIntentRecord {
     pub updated_at: DateTime<Utc>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow, PartialEq, Eq)]
+pub struct PaymentEventRecord {
+    pub id: Uuid,
+    pub provider: String,
+    pub provider_event_id: String,
+    pub event_type: String,
+    pub tenant_id: Uuid,
+    pub intent_id: Option<Uuid>,
+    pub payload_hash: String,
+    pub payload_json: Value,
+    pub processed_at: DateTime<Utc>,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug)]
+pub struct PaymentWebhookOutcome {
+    pub event: PaymentEventRecord,
+    pub duplicate: bool,
+    pub tenant: TenantRecord,
+    pub ledger_entry: Option<TokenLedgerEntry>,
+    pub intent: Option<BillingIntentRecord>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TokenSettlementResult {
     pub commit_entry: TokenLedgerEntry,
@@ -200,6 +223,15 @@ fn normalize_non_empty(raw: &str, field: &str, max_len: usize) -> Result<String,
         )));
     }
     Ok(trimmed.to_string())
+}
+
+fn plan_rank(plan: &str) -> Option<u8> {
+    match plan {
+        "free" => Some(0),
+        "pro" => Some(1),
+        "enterprise" => Some(2),
+        _ => None,
+    }
 }
 
 struct LedgerReservation<'a> {
@@ -1020,13 +1052,203 @@ impl TenantRepository {
         tenant_id: Uuid,
         intent_id: Uuid,
     ) -> Result<Option<BillingIntentRecord>, TenantRepoError> {
+        Self::get_billing_intent_on(pool, tenant_id, intent_id).await
+    }
+
+    async fn get_billing_intent_on<'e>(
+        executor: impl sqlx::PgExecutor<'e>,
+        tenant_id: Uuid,
+        intent_id: Uuid,
+    ) -> Result<Option<BillingIntentRecord>, TenantRepoError> {
         Ok(sqlx::query_as::<_, BillingIntentRecord>(
             "SELECT * FROM billing_intents WHERE tenant_id = $1 AND id = $2",
         )
         .bind(tenant_id)
         .bind(intent_id)
-        .fetch_optional(pool)
+        .fetch_optional(executor)
         .await?)
+    }
+
+    /// Fulfill one payment and record its effects atomically.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn apply_payment_webhook_event(
+        pool: &PgPool,
+        provider: &str,
+        provider_event_id: &str,
+        event_type: &str,
+        tenant_id: Uuid,
+        intent_id: Option<Uuid>,
+        target_plan: &str,
+        target_rpm_limit: i32,
+        tokens_to_grant: i64,
+        payload_hash: &str,
+        payload_json: Value,
+    ) -> Result<PaymentWebhookOutcome, TenantRepoError> {
+        for (value, field, max_len) in [
+            (provider, "provider", 64),
+            (provider_event_id, "provider_event_id", 128),
+            (event_type, "event_type", 64),
+            (payload_hash, "payload_hash", 128),
+        ] {
+            if value.trim().is_empty() || value.len() > max_len || value.contains('\0') {
+                return Err(TenantRepoError::InvalidInput(format!(
+                    "{field} must contain 1 to {max_len} bytes and no NUL"
+                )));
+            }
+        }
+        let target_rank = plan_rank(target_plan)
+            .ok_or_else(|| TenantRepoError::InvalidInput("invalid target_plan".to_string()))?;
+        if target_rpm_limit <= 0 || tokens_to_grant <= 0 {
+            return Err(TenantRepoError::InvalidInput(
+                "target_rpm_limit and tokens_to_grant must be positive".to_string(),
+            ));
+        }
+
+        let reference_id = format!("payment_event:{provider_event_id}");
+        let mut tx = pool.begin().await?;
+        let tenant =
+            sqlx::query_as::<_, TenantRecord>("SELECT * FROM tenants WHERE id = $1 FOR UPDATE")
+                .bind(tenant_id)
+                .fetch_optional(&mut *tx)
+                .await?
+                .ok_or_else(|| TenantRepoError::NotFound("tenant not found".to_string()))?;
+
+        if let Some(event) = sqlx::query_as::<_, PaymentEventRecord>(
+            "SELECT * FROM payment_events WHERE provider_event_id = $1",
+        )
+        .bind(provider_event_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        {
+            if event.tenant_id != tenant_id || event.payload_hash != payload_hash {
+                return Err(TenantRepoError::Conflict(
+                    "provider_event_id already exists with a different payload".to_string(),
+                ));
+            }
+            let ledger_entry = sqlx::query_as::<_, TokenLedgerEntry>(
+                "SELECT * FROM token_ledger WHERE tenant_id = $1 AND entry_type = 'purchase' AND reference_id = $2",
+            )
+            .bind(tenant_id)
+            .bind(&reference_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+            let intent = if let Some(intent_id) = event.intent_id {
+                Self::get_billing_intent_on(&mut *tx, tenant_id, intent_id).await?
+            } else {
+                None
+            };
+            tx.commit().await?;
+            return Ok(PaymentWebhookOutcome {
+                event,
+                duplicate: true,
+                tenant,
+                ledger_entry,
+                intent,
+            });
+        }
+
+        let intent = if let Some(intent_id) = intent_id {
+            let intent = sqlx::query_as::<_, BillingIntentRecord>(
+                "SELECT * FROM billing_intents WHERE id = $1 AND tenant_id = $2 FOR UPDATE",
+            )
+            .bind(intent_id)
+            .bind(tenant_id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or_else(|| TenantRepoError::NotFound("billing intent not found".to_string()))?;
+            if intent.status != "pending" {
+                return Err(TenantRepoError::Conflict(
+                    "billing intent has already been processed or closed".to_string(),
+                ));
+            }
+            if intent.tokens_to_grant != tokens_to_grant || intent.target_plan != target_plan {
+                return Err(TenantRepoError::Conflict(
+                    "payment does not match the billing intent's plan and token grant".to_string(),
+                ));
+            }
+            Some(
+                sqlx::query_as::<_, BillingIntentRecord>(
+                    "UPDATE billing_intents SET status = 'completed', completed_at = NOW(), updated_at = NOW() WHERE id = $1 RETURNING *",
+                )
+                .bind(intent_id)
+                .fetch_one(&mut *tx)
+                .await?,
+            )
+        } else {
+            None
+        };
+
+        let event = sqlx::query_as::<_, PaymentEventRecord>(
+            r#"
+            INSERT INTO payment_events (provider, provider_event_id, event_type, tenant_id, intent_id, payload_hash, payload_json)
+            VALUES ($1, $2, $3, $4, $5, $6, $7)
+            RETURNING *
+            "#,
+        )
+        .bind(provider)
+        .bind(provider_event_id)
+        .bind(event_type)
+        .bind(tenant_id)
+        .bind(intent_id)
+        .bind(payload_hash)
+        .bind(payload_json)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|err| map_sqlx_err(err, "provider_event_id or billing intent has already been processed"))?;
+
+        let next_plan =
+            if target_rank > plan_rank(&tenant.plan_tier).expect("tenants.plan_tier constraint") {
+                target_plan
+            } else {
+                &tenant.plan_tier
+            };
+        let next_rpm = tenant.rpm_limit.max(target_rpm_limit);
+        let updated_tenant = sqlx::query_as::<_, TenantRecord>(
+            r#"
+            UPDATE tenants SET plan_tier = $1, rpm_limit = $2, token_balance = token_balance + $3, updated_at = NOW()
+            WHERE id = $4 RETURNING *
+            "#,
+        )
+        .bind(next_plan)
+        .bind(next_rpm)
+        .bind(tokens_to_grant)
+        .bind(tenant_id)
+        .fetch_one(&mut *tx)
+        .await?;
+
+        let ledger_entry = sqlx::query_as::<_, TokenLedgerEntry>(
+            r#"
+            INSERT INTO token_ledger (tenant_id, user_id, entry_type, delta, balance_after, reference_id, metadata)
+            VALUES ($1, $2, 'purchase', $3, $4, $5, $6)
+            RETURNING *
+            "#,
+        )
+        .bind(tenant_id)
+        .bind(intent.as_ref().and_then(|intent| intent.user_id))
+        .bind(tokens_to_grant)
+        .bind(updated_tenant.token_balance)
+        .bind(reference_id)
+        .bind(json!({
+            "provider": provider,
+            "provider_event_id": provider_event_id,
+            "event_type": event_type,
+            "intent_id": intent_id,
+            "previous_plan": tenant.plan_tier,
+            "new_plan": updated_tenant.plan_tier,
+            "previous_rpm_limit": tenant.rpm_limit,
+            "new_rpm_limit": updated_tenant.rpm_limit,
+        }))
+        .fetch_one(&mut *tx)
+        .await?;
+        tx.commit().await?;
+
+        Ok(PaymentWebhookOutcome {
+            event,
+            duplicate: false,
+            tenant: updated_tenant,
+            ledger_entry: Some(ledger_entry),
+            intent,
+        })
     }
 
     pub async fn list_ledger(
@@ -1257,6 +1479,213 @@ mod tests {
             vec![newer, first]
         );
         assert_balance(&pool, tenant, 100).await;
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn payment_webhook_fulfills_once_and_preserves_higher_plan(pool: PgPool) {
+        let tenant_id = billing_tenant(&pool, 100_000).await;
+        let (pro_intent, _) = TenantRepository::create_billing_intent(
+            &pool,
+            tenant_id,
+            None,
+            "pro-order",
+            "pro_monthly",
+            "pro",
+            1_000_000,
+            2900,
+            "usd",
+        )
+        .await
+        .unwrap();
+        let payload = json!({ "intent_id": pro_intent.id, "package_id": "pro_monthly" });
+        let deliver = |event_id, payload_hash| {
+            TenantRepository::apply_payment_webhook_event(
+                &pool,
+                "test_provider",
+                event_id,
+                "checkout.completed",
+                tenant_id,
+                Some(pro_intent.id),
+                "pro",
+                120,
+                1_000_000,
+                payload_hash,
+                payload.clone(),
+            )
+        };
+
+        // Concurrent deliveries must return the same event and purchase row.
+        let (first, second) = tokio::join!(
+            deliver("event-pro", "pro-hash"),
+            deliver("event-pro", "pro-hash"),
+        );
+        let (first, second) = (first.unwrap(), second.unwrap());
+        let (fresh, replay) = if first.duplicate {
+            (second, first)
+        } else {
+            (first, second)
+        };
+        assert!(!fresh.duplicate);
+        assert!(replay.duplicate);
+        assert_eq!(fresh.tenant.plan_tier, "pro");
+        assert_eq!(fresh.tenant.rpm_limit, 120);
+        assert_eq!(fresh.tenant.token_balance, 1_100_000);
+        assert_eq!(fresh.event.tenant_id, tenant_id);
+        assert_eq!(fresh.event.intent_id, Some(pro_intent.id));
+        assert_eq!(fresh.event.payload_hash, "pro-hash");
+        assert_eq!(fresh.event.payload_json, payload);
+        assert_eq!(replay.event, fresh.event);
+        assert_eq!(replay.tenant.token_balance, fresh.tenant.token_balance);
+        assert_eq!(replay.intent, fresh.intent);
+        let completed = fresh.intent.unwrap();
+        assert_eq!(completed.status, "completed");
+        assert!(completed.completed_at.is_some());
+        let purchase = fresh.ledger_entry.unwrap();
+        assert_eq!(purchase.entry_type, "purchase");
+        assert_eq!(
+            purchase.reference_id.as_deref(),
+            Some("payment_event:event-pro")
+        );
+        assert_eq!(purchase.delta, 1_000_000);
+        assert_eq!(purchase.balance_after, 1_100_000);
+        assert_eq!(replay.ledger_entry.unwrap().id, purchase.id);
+        assert_eq!(
+            purchase.metadata,
+            json!({
+                "provider": "test_provider",
+                "provider_event_id": "event-pro",
+                "event_type": "checkout.completed",
+                "intent_id": pro_intent.id,
+                "previous_plan": "free",
+                "new_plan": "pro",
+                "previous_rpm_limit": 30,
+                "new_rpm_limit": 120,
+            })
+        );
+        assert_balance(&pool, tenant_id, 1_100_000).await;
+
+        assert!(matches!(
+            deliver("event-pro", "mismatched-hash").await,
+            Err(TenantRepoError::Conflict(message))
+                if message == "provider_event_id already exists with a different payload"
+        ));
+        assert!(matches!(
+            deliver("another-pro-event", "different-pro-hash").await,
+            Err(TenantRepoError::Conflict(message))
+                if message == "billing intent has already been processed or closed"
+        ));
+        assert_balance(&pool, tenant_id, 1_100_000).await;
+        let before_topup = TenantRepository::get_ledger_summary(&pool, tenant_id)
+            .await
+            .unwrap();
+        assert_eq!(before_topup.total_purchased, 1_000_000);
+        assert_eq!(before_topup.total_entries, 2);
+
+        let (topup_intent, _) = TenantRepository::create_billing_intent(
+            &pool,
+            tenant_id,
+            None,
+            "topup-order",
+            "topup_100k",
+            "free",
+            100_000,
+            500,
+            "usd",
+        )
+        .await
+        .unwrap();
+        let topup = TenantRepository::apply_payment_webhook_event(
+            &pool,
+            "test_provider",
+            "event-topup",
+            "payment.succeeded",
+            tenant_id,
+            Some(topup_intent.id),
+            "free",
+            30,
+            100_000,
+            "topup-hash",
+            json!({ "intent_id": topup_intent.id, "package_id": "topup_100k" }),
+        )
+        .await
+        .unwrap();
+        assert!(!topup.duplicate);
+        assert_eq!(topup.tenant.plan_tier, "pro");
+        assert_eq!(topup.tenant.rpm_limit, 120);
+        assert_eq!(topup.ledger_entry.unwrap().delta, 100_000);
+        assert_eq!(topup.intent.unwrap().status, "completed");
+        assert_balance(&pool, tenant_id, 1_200_000).await;
+
+        let event_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM payment_events")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(event_count, 2);
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn payment_webhook_rolls_back_when_purchase_ledger_insert_fails(pool: PgPool) {
+        let tenant_id = billing_tenant(&pool, 100_000).await;
+        let (intent, _) = TenantRepository::create_billing_intent(
+            &pool,
+            tenant_id,
+            None,
+            "pro-order",
+            "pro_monthly",
+            "pro",
+            1_000_000,
+            2900,
+            "usd",
+        )
+        .await
+        .unwrap();
+
+        // Occupy the ledger reference to fail the last write in fulfillment.
+        sqlx::query(
+            "INSERT INTO token_ledger (tenant_id, entry_type, delta, balance_after, reference_id)
+             VALUES ($1, 'purchase', 0, 100000, 'payment_event:event-pro')",
+        )
+        .bind(tenant_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let result = TenantRepository::apply_payment_webhook_event(
+            &pool,
+            "test_provider",
+            "event-pro",
+            "checkout.completed",
+            tenant_id,
+            Some(intent.id),
+            "pro",
+            120,
+            1_000_000,
+            "pro-hash",
+            json!({}),
+        )
+        .await;
+        assert!(matches!(
+            result,
+            Err(TenantRepoError::Database(sqlx::Error::Database(error)))
+                if error.code().as_deref() == Some("23505")
+        ));
+        assert_eq!(
+            TenantRepository::get_billing_intent(&pool, tenant_id, intent.id)
+                .await
+                .unwrap(),
+            Some(intent)
+        );
+        let tenant = TenantRepository::get_tenant(&pool, tenant_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(tenant.plan_tier, "free");
+        assert_eq!(tenant.rpm_limit, 30);
+        assert_balance(&pool, tenant_id, 100_000).await;
+        let event_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM payment_events")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(event_count, 0);
     }
 
     async fn billing_tenant(pool: &PgPool, balance: i64) -> Uuid {
