@@ -36,7 +36,7 @@
     3. 在 `main.rs` 挂载中间件并允许 `X-API-Key` CORS 请求头，跑通匿名开发模式与强制鉴权模式集成测试。
   - **验收 Commit**：`git commit -m "feat(auth): add TenantContext extractor and tenant_auth_middleware"`
 
-- [ ] **Day 94：核心业务表 `tenant_id` 外键迁移与查询层租户隔离**
+- [x] **Day 94：核心业务表 `tenant_id` 外键迁移与查询层租户隔离**
   - **10 min 速览**：梳理所有业务表（`conversations`、`document_chunks`、`agent_runs`、`user_memories`）向多租户平滑迁移与复合主键/索引调整方案。
   - **30 min 实战**：
     1. 新增 SQLx 迁移为业务表补充 `tenant_id` 列（默认回填至 `DEFAULT_TENANT_ID`）与租户前缀索引。

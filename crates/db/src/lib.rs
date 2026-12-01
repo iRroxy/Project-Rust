@@ -50,6 +50,35 @@ pub async fn run_migrations(pool: &PgPool) -> Result<(), sqlx::migrate::MigrateE
 mod tests {
     use super::*;
 
+    pub(crate) async fn create_test_tenant(pool: &PgPool) -> uuid::Uuid {
+        let slug = uuid::Uuid::new_v4().to_string();
+        sqlx::query_scalar("INSERT INTO tenants (slug, name) VALUES ($1, $1) RETURNING id")
+            .bind(slug)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
+    #[test]
+    fn embedded_migrations_include_business_table_tenant_foreign_keys() {
+        let migration = MIGRATOR
+            .iter()
+            .find(|m| m.description == "add tenant id to business tables")
+            .expect("business table tenant migration must be embedded");
+
+        for table in [
+            "conversations",
+            "document_chunks",
+            "agent_runs",
+            "user_memories",
+        ] {
+            assert!(migration.sql.contains(&format!(
+                "ALTER TABLE {table} ADD COLUMN tenant_id UUID NOT NULL DEFAULT \
+                 '00000000-0000-0000-0000-000000000000' REFERENCES tenants(id) ON DELETE CASCADE"
+            )));
+        }
+    }
+
     #[test]
     fn embedded_migrations_include_pgvector_and_fulltext_gin() {
         let pgvector_migration = MIGRATOR

@@ -92,7 +92,9 @@ mod test {
 
     #[sqlx::test(migrations = "../../migrations")]
     async fn save_get_recent(pool: PgPool) {
-        let conv = create_conversation(&pool, Some("chat")).await.unwrap();
+        let conv = create_conversation(&pool, crate::DEFAULT_TENANT_ID, Some("chat"))
+            .await
+            .unwrap();
 
         for i in 1..=5 {
             let saved = save_message(&pool, conv.id, "user", &format!("msg {i}"), Some(i))
@@ -108,7 +110,9 @@ mod test {
             .await
             .unwrap();
         }
-        let other = create_conversation(&pool, Some("other")).await.unwrap();
+        let other = create_conversation(&pool, crate::DEFAULT_TENANT_ID, Some("other"))
+            .await
+            .unwrap();
         save_message(&pool, other.id, "user", "not this conversation", None)
             .await
             .unwrap();
@@ -128,7 +132,7 @@ mod test {
 
     #[sqlx::test(migrations = "../../migrations")]
     async fn tied_timestamps_have_stable_order(pool: PgPool) {
-        let conv = create_conversation(&pool, Some("timestamp ties"))
+        let conv = create_conversation(&pool, crate::DEFAULT_TENANT_ID, Some("timestamp ties"))
             .await
             .unwrap();
         for i in [3, 1, 5, 2, 4] {

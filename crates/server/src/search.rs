@@ -93,6 +93,7 @@ pub async fn vector_search(
     let embedding_identity = state.embeddings.embedding_identity();
     let hits = ChunkRepository::search_similar_chunks_filtered(
         &state.db,
+        ai_db::DEFAULT_TENANT_ID,
         &query_vector,
         payload.top_k,
         payload.min_similarity,
@@ -369,9 +370,14 @@ mod tests {
             });
         }
         let identity = provider.embedding_identity();
-        ChunkRepository::batch_insert_chunks_with_identity(&pool, &chunks, Some(&identity))
-            .await
-            .unwrap();
+        ChunkRepository::batch_insert_chunks_with_identity(
+            &pool,
+            ai_db::DEFAULT_TENANT_ID,
+            &chunks,
+            Some(&identity),
+        )
+        .await
+        .unwrap();
 
         let mismatched_text = "pgvector HNSW cosine vector search from stale embedding model";
         let mismatched_chunk = NewDocumentChunk {
@@ -385,6 +391,7 @@ mod tests {
         };
         ChunkRepository::batch_insert_chunks_with_identity(
             &pool,
+            ai_db::DEFAULT_TENANT_ID,
             &[mismatched_chunk],
             Some("other-model-identity"),
         )

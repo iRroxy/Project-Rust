@@ -49,11 +49,16 @@ call the registered tools before answering accurately and concisely.";
 #[derive(Clone)]
 pub struct PgDocumentChunkStore {
     db: PgPool,
+    tenant_id: Uuid,
 }
 
 impl PgDocumentChunkStore {
     pub fn new(db: PgPool) -> Self {
-        Self { db }
+        Self::new_for_tenant(db, ai_db::DEFAULT_TENANT_ID)
+    }
+
+    pub fn new_for_tenant(db: PgPool, tenant_id: Uuid) -> Self {
+        Self { db, tenant_id }
     }
 }
 
@@ -65,13 +70,14 @@ impl DocumentChunkStore for PgDocumentChunkStore {
         limit: usize,
     ) -> BoxFuture<'a, Result<DocumentChunkPage, ToolExecutionError>> {
         Box::pin(async move {
-            let rows = ChunkRepository::list_chunks_by_document(&self.db, document_id)
-                .await
-                .map_err(|err| {
-                    ToolExecutionError::Recoverable(format!(
-                        "failed to list chunks for '{document_id}': {err}"
-                    ))
-                })?;
+            let rows =
+                ChunkRepository::list_chunks_by_document(&self.db, self.tenant_id, document_id)
+                    .await
+                    .map_err(|err| {
+                        ToolExecutionError::Recoverable(format!(
+                            "failed to list chunks for '{document_id}': {err}"
+                        ))
+                    })?;
 
             let total_chunks = rows.len();
             let slice = if offset >= total_chunks || limit == 0 {
@@ -555,6 +561,7 @@ async fn write_plan_outcome(
         };
         AgentRunRepository::upsert_step(
             &mut *connection,
+            ai_db::DEFAULT_TENANT_ID,
             NewAgentStep {
                 run_id,
                 step_id: rec.step_id.clone(),
@@ -573,6 +580,7 @@ async fn write_plan_outcome(
     let pending_approval = if let Some(mut pending) = outcome.pending_approval.take() {
         let approval_rec = AgentRunRepository::create_approval(
             &mut *connection,
+            ai_db::DEFAULT_TENANT_ID,
             NewAgentApproval {
                 run_id,
                 step_id: pending.step_id.clone(),
@@ -607,6 +615,7 @@ async fn write_plan_outcome(
 
         AgentRunRepository::upsert_step(
             &mut *connection,
+            ai_db::DEFAULT_TENANT_ID,
             NewAgentStep {
                 run_id,
                 step_id: pending.step_id.clone(),
@@ -638,6 +647,7 @@ async fn write_plan_outcome(
 
     AgentRunRepository::update_run_state(
         connection,
+        ai_db::DEFAULT_TENANT_ID,
         run_id,
         outcome.state.label(),
         &state_json,
@@ -656,8 +666,17 @@ async fn record_start_failure(pool: &PgPool, run_id: Uuid, goal: &str, reason: &
         reason: reason.to_owned(),
         completed_steps: Vec::new(),
     };
-    let saved = sqlx::query("UPDATE agent_runs SET status = 'failed', state_json = $2, error_message = $3, updated_at = NOW() WHERE id = $1 AND status = 'planning'")
-        .bind(run_id).bind(json!(failed)).bind(reason).execute(pool).await;
+    let saved = sqlx::query(
+        "UPDATE agent_runs
+         SET status = 'failed', state_json = $3, error_message = $4, updated_at = NOW()
+         WHERE id = $1 AND tenant_id = $2 AND status = 'planning'",
+    )
+    .bind(run_id)
+    .bind(ai_db::DEFAULT_TENANT_ID)
+    .bind(json!(failed))
+    .bind(reason)
+    .execute(pool)
+    .await;
     if let Err(err) = saved {
         tracing::error!(%run_id, error = %err, "Failed to save agent run failure");
     }
@@ -681,7 +700,7 @@ async fn load_paused_run(
         run,
         pending_approval,
         ..
-    } = AgentRunRepository::get_run_detail(pool, run_id).await?;
+    } = AgentRunRepository::get_run_detail(pool, ai_db::DEFAULT_TENANT_ID, run_id).await?;
     if run.status != "awaiting_approval" {
         return Err(AppError::Conflict(format!(
             "agent run {run_id} is in status '{}', expected 'awaiting_approval'",
@@ -736,6 +755,7 @@ pub async fn start_agent_run(
     let run_rec = AgentRunRepository::create_run(
         &state.db,
         NewAgentRun {
+            tenant_id: ai_db::DEFAULT_TENANT_ID,
             goal: goal.to_string(),
             status: "planning".to_string(),
             state_json: initial_json,
@@ -764,7 +784,8 @@ pub async fn start_agent_run(
         .await;
         return Err(err);
     }
-    let detail = AgentRunRepository::get_run_detail(&state.db, run_rec.id).await?;
+    let detail =
+        AgentRunRepository::get_run_detail(&state.db, ai_db::DEFAULT_TENANT_ID, run_rec.id).await?;
     Ok(Json(AgentRunResponse {
         run: detail.run,
         steps: detail.steps,
@@ -803,6 +824,7 @@ pub async fn start_agent_run_stream(
     let run_rec = AgentRunRepository::create_run(
         &state.db,
         NewAgentRun {
+            tenant_id: ai_db::DEFAULT_TENANT_ID,
             goal: goal.clone(),
             status: "planning".to_string(),
             state_json: initial_json,
@@ -924,7 +946,8 @@ pub async fn get_agent_run(
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
 ) -> AppResult<Json<AgentRunDetail>> {
-    let detail = AgentRunRepository::get_run_detail(&state.db, id).await?;
+    let detail =
+        AgentRunRepository::get_run_detail(&state.db, ai_db::DEFAULT_TENANT_ID, id).await?;
     Ok(Json(detail))
 }
 
@@ -970,6 +993,7 @@ async fn finish_approved_run(
     let mut transaction = state.db.begin().await?;
     AgentRunRepository::decide_approval_on(
         &mut transaction,
+        ai_db::DEFAULT_TENANT_ID,
         id,
         target_approval_id,
         "approved",
@@ -978,6 +1002,7 @@ async fn finish_approved_run(
     .await?;
     AgentRunRepository::update_run_state(
         &mut *transaction,
+        ai_db::DEFAULT_TENANT_ID,
         id,
         executing.label(),
         &executing_json,
@@ -1040,11 +1065,13 @@ async fn finish_approved_run(
         };
         let save_failure: AppResult<()> = async {
             let mut transaction = state.db.begin().await?;
-            let current: Value =
-                sqlx::query_scalar("SELECT state_json FROM agent_runs WHERE id = $1 FOR UPDATE")
-                    .bind(id)
-                    .fetch_one(&mut *transaction)
-                    .await?;
+            let current: Value = sqlx::query_scalar(
+                "SELECT state_json FROM agent_runs WHERE id = $1 AND tenant_id = $2 FOR UPDATE",
+            )
+            .bind(id)
+            .bind(ai_db::DEFAULT_TENANT_ID)
+            .fetch_one(&mut *transaction)
+            .await?;
             // A connection error during commit can mask an already saved outcome.
             if current == executing_json {
                 write_plan_outcome(&mut transaction, id, &mut failed).await?;
@@ -1058,7 +1085,8 @@ async fn finish_approved_run(
         }
         return Err(err);
     }
-    let detail = AgentRunRepository::get_run_detail(&state.db, id).await?;
+    let detail =
+        AgentRunRepository::get_run_detail(&state.db, ai_db::DEFAULT_TENANT_ID, id).await?;
     Ok(Json(AgentRunResponse {
         run: detail.run,
         steps: detail.steps,
@@ -1105,6 +1133,7 @@ pub async fn reject_agent_run(
     let mut transaction = state.db.begin().await?;
     AgentRunRepository::decide_approval_on(
         &mut transaction,
+        ai_db::DEFAULT_TENANT_ID,
         id,
         target_approval_id,
         "rejected",
@@ -1113,7 +1142,8 @@ pub async fn reject_agent_run(
     .await?;
     let _ = write_plan_outcome(&mut transaction, id, &mut outcome).await?;
     transaction.commit().await?;
-    let detail = AgentRunRepository::get_run_detail(&state.db, id).await?;
+    let detail =
+        AgentRunRepository::get_run_detail(&state.db, ai_db::DEFAULT_TENANT_ID, id).await?;
     Ok(Json(AgentRunResponse {
         run: detail.run,
         steps: detail.steps,

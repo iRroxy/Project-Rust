@@ -500,9 +500,13 @@ mod tests {
 
     #[sqlx::test(migrations = "../../migrations")]
     async fn test_conversation_and_messages_api(pool: ai_db::PgPool) {
-        let conv = ai_db::conversations::create_conversation(&pool, Some("api test"))
-            .await
-            .unwrap();
+        let conv = ai_db::conversations::create_conversation(
+            &pool,
+            ai_db::DEFAULT_TENANT_ID,
+            Some("api test"),
+        )
+        .await
+        .unwrap();
         let user = ai_db::message::save_message(&pool, conv.id, "user", "hi", None)
             .await
             .unwrap();
@@ -587,12 +591,20 @@ mod tests {
 
     #[sqlx::test(migrations = "../../migrations")]
     async fn test_message_history_limits_and_isolation(pool: ai_db::PgPool) {
-        let conv = ai_db::conversations::create_conversation(&pool, Some("history"))
-            .await
-            .unwrap();
-        let other = ai_db::conversations::create_conversation(&pool, Some("other"))
-            .await
-            .unwrap();
+        let conv = ai_db::conversations::create_conversation(
+            &pool,
+            ai_db::DEFAULT_TENANT_ID,
+            Some("history"),
+        )
+        .await
+        .unwrap();
+        let other = ai_db::conversations::create_conversation(
+            &pool,
+            ai_db::DEFAULT_TENANT_ID,
+            Some("other"),
+        )
+        .await
+        .unwrap();
         let app = test_app_with_pool(pool.clone());
 
         let req = Request::builder()

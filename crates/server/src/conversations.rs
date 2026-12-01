@@ -42,7 +42,9 @@ pub async fn create_conversation(
         .as_deref()
         .map(str::trim)
         .filter(|t| !t.is_empty());
-    let conversation = ai_db::conversations::create_conversation(&state.db, title).await?;
+    let conversation =
+        ai_db::conversations::create_conversation(&state.db, ai_db::DEFAULT_TENANT_ID, title)
+            .await?;
     Ok((StatusCode::CREATED, Json(conversation)))
 }
 
@@ -50,7 +52,8 @@ pub async fn create_conversation(
 pub async fn list_conversations(
     State(state): State<AppState>,
 ) -> AppResult<Json<Vec<Conversation>>> {
-    let conversations = ai_db::conversations::list_conversations(&state.db).await?;
+    let conversations =
+        ai_db::conversations::list_conversations(&state.db, ai_db::DEFAULT_TENANT_ID).await?;
     Ok(Json(conversations))
 }
 
@@ -59,7 +62,7 @@ pub async fn delete_conversation(
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
 ) -> AppResult<StatusCode> {
-    if ai_db::conversations::delete_conversation(&state.db, id).await? {
+    if ai_db::conversations::delete_conversation(&state.db, ai_db::DEFAULT_TENANT_ID, id).await? {
         Ok(StatusCode::NO_CONTENT)
     } else {
         Err(AppError::NotFound(format!("conversation {id} not found")))
@@ -78,7 +81,7 @@ pub async fn list_messages(
     Query(query): Query<MessagesQuery>,
 ) -> AppResult<Json<Vec<Message>>> {
     // 会话不存在要返回 404,而不是 200 + 空数组
-    if ai_db::conversations::get_conversation(&state.db, id)
+    if ai_db::conversations::get_conversation(&state.db, ai_db::DEFAULT_TENANT_ID, id)
         .await?
         .is_none()
     {
@@ -134,7 +137,7 @@ async fn prepare_chat<'request>(
     if prompt.is_empty() {
         return Err(AppError::BadRequest("prompt cannot be empty".to_string()));
     }
-    if ai_db::conversations::get_conversation(&state.db, id)
+    if ai_db::conversations::get_conversation(&state.db, ai_db::DEFAULT_TENANT_ID, id)
         .await?
         .is_none()
     {
@@ -319,9 +322,13 @@ mod tests {
 
     #[sqlx::test(migrations = "../../migrations")]
     async fn chat_rejects_invalid_input_without_writes(pool: ai_db::PgPool) {
-        let conv = ai_db::conversations::create_conversation(&pool, Some("invalid input"))
-            .await
-            .unwrap();
+        let conv = ai_db::conversations::create_conversation(
+            &pool,
+            ai_db::DEFAULT_TENANT_ID,
+            Some("invalid input"),
+        )
+        .await
+        .unwrap();
         let app = test_app(pool.clone(), String::new(), String::new());
         for (path, body, expected) in [
             (
@@ -417,9 +424,13 @@ mod tests {
                 .unwrap();
         });
 
-        let conv = ai_db::conversations::create_conversation(&pool, Some("routing"))
-            .await
-            .unwrap();
+        let conv = ai_db::conversations::create_conversation(
+            &pool,
+            ai_db::DEFAULT_TENANT_ID,
+            Some("routing"),
+        )
+        .await
+        .unwrap();
         let config = AppConfig {
             app_env: "test".to_string(),
             host: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
@@ -482,9 +493,13 @@ mod tests {
             axum::serve(listener, provider).await.unwrap();
         });
 
-        let conv = ai_db::conversations::create_conversation(&pool, Some("provider failure"))
-            .await
-            .unwrap();
+        let conv = ai_db::conversations::create_conversation(
+            &pool,
+            ai_db::DEFAULT_TENANT_ID,
+            Some("provider failure"),
+        )
+        .await
+        .unwrap();
         let app = test_app(
             pool.clone(),
             format!("http://{address}"),
@@ -592,7 +607,7 @@ mod tests {
 
     #[sqlx::test(migrations = "../../migrations")]
     async fn stream_emits_before_completion_and_done_confirms_saved_reply(pool: ai_db::PgPool) {
-        let conv = ai_db::conversations::create_conversation(&pool, None)
+        let conv = ai_db::conversations::create_conversation(&pool, ai_db::DEFAULT_TENANT_ID, None)
             .await
             .unwrap();
         let gate = Arc::new(Notify::new());
@@ -647,9 +662,10 @@ mod tests {
     #[sqlx::test(migrations = "../../migrations")]
     async fn stream_failure_does_not_persist_partial_reply(pool: ai_db::PgPool) {
         for tail in ["", "data: not-json\n\n"] {
-            let conv = ai_db::conversations::create_conversation(&pool, None)
-                .await
-                .unwrap();
+            let conv =
+                ai_db::conversations::create_conversation(&pool, ai_db::DEFAULT_TENANT_ID, None)
+                    .await
+                    .unwrap();
             let (app, _provider) = streaming_app(pool.clone(), FIRST_CHUNK, tail, None).await;
             tokio::time::timeout(Duration::from_secs(10), async {
                 let response = app.oneshot(stream_request(conv.id)).await.unwrap();
@@ -676,7 +692,7 @@ mod tests {
 
     #[sqlx::test(migrations = "../../migrations")]
     async fn stream_persistence_failure_never_reports_done(pool: ai_db::PgPool) {
-        let conv = ai_db::conversations::create_conversation(&pool, None)
+        let conv = ai_db::conversations::create_conversation(&pool, ai_db::DEFAULT_TENANT_ID, None)
             .await
             .unwrap();
         let gate = Arc::new(Notify::new());
@@ -689,7 +705,7 @@ mod tests {
             tokio::pin!(events);
             assert_eq!(events.next().await.unwrap().unwrap().event, "delta");
             assert!(
-                ai_db::conversations::delete_conversation(&pool, conv.id)
+                ai_db::conversations::delete_conversation(&pool, ai_db::DEFAULT_TENANT_ID, conv.id)
                     .await
                     .unwrap()
             );
@@ -715,9 +731,10 @@ mod tests {
                 false,
             ),
         ] {
-            let conv = ai_db::conversations::create_conversation(&pool, None)
-                .await
-                .unwrap();
+            let conv =
+                ai_db::conversations::create_conversation(&pool, ai_db::DEFAULT_TENANT_ID, None)
+                    .await
+                    .unwrap();
             let gate = Arc::new(Notify::new());
             let (app, provider) = streaming_app(pool.clone(), first, LAST_CHUNKS, Some(gate)).await;
 
@@ -770,7 +787,7 @@ mod tests {
 
     #[sqlx::test(migrations = "../../migrations")]
     async fn disconnect_after_upstream_completion_keeps_full_reply(pool: ai_db::PgPool) {
-        let conv = ai_db::conversations::create_conversation(&pool, None)
+        let conv = ai_db::conversations::create_conversation(&pool, ai_db::DEFAULT_TENANT_ID, None)
             .await
             .unwrap();
         let gate = Arc::new(Notify::new());
@@ -841,6 +858,7 @@ mod tests {
         let identity = provider.embedding_identity();
         ChunkRepository::batch_insert_chunks_with_identity(
             &pool,
+            ai_db::DEFAULT_TENANT_ID,
             &[NewDocumentChunk {
                 document_id: "docs/hybrid_rag.md".to_string(),
                 chunk_index: 0,
@@ -887,9 +905,13 @@ mod tests {
             axum::serve(listener, upstream).await.unwrap();
         });
 
-        let conv = ai_db::conversations::create_conversation(&pool, Some("rag stream"))
-            .await
-            .unwrap();
+        let conv = ai_db::conversations::create_conversation(
+            &pool,
+            ai_db::DEFAULT_TENANT_ID,
+            Some("rag stream"),
+        )
+        .await
+        .unwrap();
         let config = AppConfig {
             app_env: "test".to_string(),
             host: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
@@ -983,9 +1005,13 @@ mod tests {
             citations_pkt.citations[0].content
         );
 
-        ChunkRepository::delete_chunks_by_document(&pool, "docs/hybrid_rag.md")
-            .await
-            .unwrap();
+        ChunkRepository::delete_chunks_by_document(
+            &pool,
+            ai_db::DEFAULT_TENANT_ID,
+            "docs/hybrid_rag.md",
+        )
+        .await
+        .unwrap();
         let history_request = Request::builder()
             .uri(format!("/api/conversations/{}/messages", conv.id))
             .body(Body::empty())

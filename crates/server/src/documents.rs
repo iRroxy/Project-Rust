@@ -467,6 +467,7 @@ pub async fn ingest_document(
     let summary = loop {
         let reusable_hashes: HashSet<_> = ChunkRepository::list_chunk_hashes_by_document(
             &state.db,
+            ai_db::DEFAULT_TENANT_ID,
             &document_id,
             Some(&embedding_identity),
         )
@@ -509,6 +510,7 @@ pub async fn ingest_document(
         let upsert_started = Instant::now();
         let result = ChunkRepository::sync_document_chunks(
             &state.db,
+            ai_db::DEFAULT_TENANT_ID,
             &document_id,
             &embedding_identity,
             &new_chunks,
@@ -988,9 +990,13 @@ pub fn normalize_unit_vector(values: &mut [f32]) {
             .unwrap();
         let reingest_resp = app.clone().oneshot(reingest_md).await.unwrap();
         assert_eq!(reingest_resp.status(), StatusCode::OK);
-        let stored_md = ChunkRepository::list_chunks_by_document(&pool, "docs/architecture.md")
-            .await
-            .unwrap();
+        let stored_md = ChunkRepository::list_chunks_by_document(
+            &pool,
+            ai_db::DEFAULT_TENANT_ID,
+            "docs/architecture.md",
+        )
+        .await
+        .unwrap();
         assert_eq!(stored_md.len(), md_ingested.upserted_rows);
 
         // 3. Ingest Rust source file via HTTP.
@@ -1115,10 +1121,14 @@ pub fn normalize_unit_vector(values: &mut [f32]) {
         );
 
         // Confirm keyword search for the deleted legacy token returns zero hits.
-        let stale_hits =
-            ChunkRepository::search_keyword_chunks(&pool, "Legacy_Obsolete_Token_XYZ_999", 5)
-                .await
-                .unwrap();
+        let stale_hits = ChunkRepository::search_keyword_chunks(
+            &pool,
+            ai_db::DEFAULT_TENANT_ID,
+            "Legacy_Obsolete_Token_XYZ_999",
+            5,
+        )
+        .await
+        .unwrap();
         assert!(stale_hits.is_empty());
     }
 
@@ -1262,9 +1272,15 @@ pub fn normalize_unit_vector(values: &mut [f32]) {
 
         let mut query_vector = vec![0.0; EMBEDDING_DIMENSIONS];
         query_vector[1] = 1.0;
-        let hits = ChunkRepository::search_similar_chunks(&pool, &query_vector, 1, 0.9)
-            .await
-            .unwrap();
+        let hits = ChunkRepository::search_similar_chunks(
+            &pool,
+            ai_db::DEFAULT_TENANT_ID,
+            &query_vector,
+            1,
+            0.9,
+        )
+        .await
+        .unwrap();
         assert_eq!(hits[0].id, first.chunks[0].id);
 
         // Simulate a row that was created before the migration.

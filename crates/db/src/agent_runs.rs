@@ -9,6 +9,8 @@ use uuid::Uuid;
 #[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
 pub struct AgentRunRecord {
     pub id: Uuid,
+    #[serde(default)]
+    pub tenant_id: Uuid,
     pub goal: String,
     pub status: String,
     pub state_json: Value,
@@ -62,6 +64,7 @@ pub struct AgentRunDetail {
 /// Input payload for creating a new row in `agent_runs`.
 #[derive(Debug, Clone)]
 pub struct NewAgentRun {
+    pub tenant_id: Uuid,
     pub goal: String,
     pub status: String,
     pub state_json: Value,
@@ -137,10 +140,11 @@ impl AgentRunRepository {
 
         let row = sqlx::query_as::<_, AgentRunRecord>(
             r#"
-            INSERT INTO agent_runs (goal, status, state_json, plan_json)
-            VALUES ($1, $2, $3, $4)
+            INSERT INTO agent_runs (tenant_id, goal, status, state_json, plan_json)
+            VALUES ($1, $2, $3, $4, $5)
             RETURNING
                 id,
+                tenant_id,
                 goal,
                 status,
                 state_json,
@@ -151,6 +155,7 @@ impl AgentRunRepository {
                 updated_at
             "#,
         )
+        .bind(input.tenant_id)
         .bind(goal)
         .bind(input.status.trim())
         .bind(&input.state_json)
@@ -163,12 +168,14 @@ impl AgentRunRepository {
 
     pub async fn get_run<'e>(
         executor: impl PgExecutor<'e>,
+        tenant_id: Uuid,
         run_id: Uuid,
     ) -> Result<AgentRunRecord, AgentRunRepoError> {
         sqlx::query_as::<_, AgentRunRecord>(
             r#"
             SELECT
                 id,
+                tenant_id,
                 goal,
                 status,
                 state_json,
@@ -178,10 +185,11 @@ impl AgentRunRepository {
                 created_at,
                 updated_at
             FROM agent_runs
-            WHERE id = $1
+            WHERE id = $1 AND tenant_id = $2
             "#,
         )
         .bind(run_id)
+        .bind(tenant_id)
         .fetch_optional(executor)
         .await?
         .ok_or_else(|| AgentRunRepoError::NotFound(format!("agent run {run_id} not found")))
@@ -189,6 +197,7 @@ impl AgentRunRepository {
 
     pub async fn list_runs(
         pool: &PgPool,
+        tenant_id: Uuid,
         limit: i64,
     ) -> Result<Vec<AgentRunRecord>, AgentRunRepoError> {
         let bounded = limit.clamp(1, 200);
@@ -196,6 +205,7 @@ impl AgentRunRepository {
             r#"
             SELECT
                 id,
+                tenant_id,
                 goal,
                 status,
                 state_json,
@@ -205,18 +215,22 @@ impl AgentRunRepository {
                 created_at,
                 updated_at
             FROM agent_runs
+            WHERE tenant_id = $1
             ORDER BY updated_at DESC, created_at DESC
-            LIMIT $1
+            LIMIT $2
             "#,
         )
+        .bind(tenant_id)
         .bind(bounded)
         .fetch_all(pool)
         .await?;
         Ok(rows)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn update_run_state<'e>(
         executor: impl PgExecutor<'e>,
+        tenant_id: Uuid,
         run_id: Uuid,
         status: &str,
         state_json: &Value,
@@ -234,15 +248,16 @@ impl AgentRunRepository {
             r#"
             UPDATE agent_runs
             SET
-                status = $2,
-                state_json = $3,
-                plan_json = COALESCE($4, plan_json),
-                final_answer = COALESCE($5, final_answer),
-                error_message = $6,
+                status = $3,
+                state_json = $4,
+                plan_json = COALESCE($5, plan_json),
+                final_answer = COALESCE($6, final_answer),
+                error_message = $7,
                 updated_at = NOW()
-            WHERE id = $1
+            WHERE id = $1 AND tenant_id = $2
             RETURNING
                 id,
+                tenant_id,
                 goal,
                 status,
                 state_json,
@@ -254,6 +269,7 @@ impl AgentRunRepository {
             "#,
         )
         .bind(run_id)
+        .bind(tenant_id)
         .bind(status.trim())
         .bind(state_json)
         .bind(plan_json)
@@ -268,6 +284,7 @@ impl AgentRunRepository {
 
     pub async fn upsert_step<'e>(
         executor: impl PgExecutor<'e>,
+        tenant_id: Uuid,
         input: NewAgentStep,
     ) -> Result<AgentStepRecord, AgentRunRepoError> {
         let step_id = input.step_id.trim();
@@ -295,7 +312,9 @@ impl AgentRunRepository {
                 output,
                 duration_ms
             )
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+            SELECT r.id, $3, $4, $5, $6, $7, $8, $9, $10
+            FROM agent_runs r
+            WHERE r.id = $1 AND r.tenant_id = $2
             ON CONFLICT (run_id, step_id) DO UPDATE
             SET
                 step_index = EXCLUDED.step_index,
@@ -322,6 +341,7 @@ impl AgentRunRepository {
             "#,
         )
         .bind(input.run_id)
+        .bind(tenant_id)
         .bind(step_id)
         .bind(input.step_index)
         .bind(input.title.trim())
@@ -330,37 +350,31 @@ impl AgentRunRepository {
         .bind(input.status.trim())
         .bind(input.output.as_deref())
         .bind(input.duration_ms)
-        .fetch_one(executor)
-        .await?;
+        .fetch_optional(executor)
+        .await?
+        .ok_or_else(|| {
+            AgentRunRepoError::NotFound(format!("agent run {} not found", input.run_id))
+        })?;
 
         Ok(row)
     }
 
     pub async fn list_steps<'e>(
         executor: impl PgExecutor<'e>,
+        tenant_id: Uuid,
         run_id: Uuid,
     ) -> Result<Vec<AgentStepRecord>, AgentRunRepoError> {
         let rows = sqlx::query_as::<_, AgentStepRecord>(
             r#"
-            SELECT
-                id,
-                run_id,
-                step_id,
-                step_index,
-                title,
-                tool_name,
-                arguments_json,
-                status,
-                output,
-                duration_ms,
-                created_at,
-                updated_at
-            FROM agent_steps
-            WHERE run_id = $1
-            ORDER BY step_index ASC, created_at ASC
+            SELECT s.*
+            FROM agent_steps s
+            INNER JOIN agent_runs r ON r.id = s.run_id
+            WHERE s.run_id = $1 AND r.tenant_id = $2
+            ORDER BY s.step_index ASC, s.created_at ASC
             "#,
         )
         .bind(run_id)
+        .bind(tenant_id)
         .fetch_all(executor)
         .await?;
         Ok(rows)
@@ -368,6 +382,7 @@ impl AgentRunRepository {
 
     pub async fn create_approval<'e>(
         executor: impl PgExecutor<'e>,
+        tenant_id: Uuid,
         input: NewAgentApproval,
     ) -> Result<AgentApprovalRecord, AgentRunRepoError> {
         if input.step_id.trim().is_empty() || input.tool_name.trim().is_empty() {
@@ -379,7 +394,9 @@ impl AgentRunRepository {
         let row = sqlx::query_as::<_, AgentApprovalRecord>(
             r#"
             INSERT INTO agent_approvals (run_id, step_id, tool_name, arguments_json, reason)
-            VALUES ($1, $2, $3, $4, $5)
+            SELECT r.id, $3, $4, $5, $6
+            FROM agent_runs r
+            WHERE r.id = $1 AND r.tenant_id = $2
             RETURNING
                 id,
                 run_id,
@@ -394,40 +411,37 @@ impl AgentRunRepository {
             "#,
         )
         .bind(input.run_id)
+        .bind(tenant_id)
         .bind(input.step_id.trim())
         .bind(input.tool_name.trim())
         .bind(&input.arguments_json)
         .bind(input.reason.trim())
-        .fetch_one(executor)
-        .await?;
+        .fetch_optional(executor)
+        .await?
+        .ok_or_else(|| {
+            AgentRunRepoError::NotFound(format!("agent run {} not found", input.run_id))
+        })?;
 
         Ok(row)
     }
 
     pub async fn get_pending_approval<'e>(
         executor: impl PgExecutor<'e>,
+        tenant_id: Uuid,
         run_id: Uuid,
     ) -> Result<Option<AgentApprovalRecord>, AgentRunRepoError> {
         let row = sqlx::query_as::<_, AgentApprovalRecord>(
             r#"
-            SELECT
-                id,
-                run_id,
-                step_id,
-                tool_name,
-                arguments_json,
-                reason,
-                status,
-                decision_note,
-                decided_at,
-                created_at
-            FROM agent_approvals
-            WHERE run_id = $1 AND status = 'pending'
-            ORDER BY created_at DESC
+            SELECT a.*
+            FROM agent_approvals a
+            INNER JOIN agent_runs r ON r.id = a.run_id
+            WHERE a.run_id = $1 AND r.tenant_id = $2 AND a.status = 'pending'
+            ORDER BY a.created_at DESC
             LIMIT 1
             "#,
         )
         .bind(run_id)
+        .bind(tenant_id)
         .fetch_optional(executor)
         .await?;
         Ok(row)
@@ -439,17 +453,27 @@ impl AgentRunRepository {
     /// high-risk tools cannot be executed more than once.
     pub async fn decide_approval(
         pool: &PgPool,
+        tenant_id: Uuid,
         run_id: Uuid,
         approval_id: Uuid,
         decision: &str,
         note: Option<&str>,
     ) -> Result<AgentApprovalRecord, AgentRunRepoError> {
         let mut connection = pool.acquire().await?;
-        Self::decide_approval_on(&mut connection, run_id, approval_id, decision, note).await
+        Self::decide_approval_on(
+            &mut connection,
+            tenant_id,
+            run_id,
+            approval_id,
+            decision,
+            note,
+        )
+        .await
     }
 
     pub async fn decide_approval_on(
         connection: &mut PgConnection,
+        tenant_id: Uuid,
         run_id: Uuid,
         approval_id: Uuid,
         decision: &str,
@@ -464,27 +488,20 @@ impl AgentRunRepository {
 
         let updated = sqlx::query_as::<_, AgentApprovalRecord>(
             r#"
-            UPDATE agent_approvals
+            UPDATE agent_approvals a
             SET
-                status = $3,
-                decision_note = $4,
+                status = $4,
+                decision_note = $5,
                 decided_at = NOW()
-            WHERE id = $1 AND run_id = $2 AND status = 'pending'
-            RETURNING
-                id,
-                run_id,
-                step_id,
-                tool_name,
-                arguments_json,
-                reason,
-                status,
-                decision_note,
-                decided_at,
-                created_at
+            FROM agent_runs r
+            WHERE a.id = $1 AND a.run_id = $2 AND r.id = a.run_id
+              AND r.tenant_id = $3 AND a.status = 'pending'
+            RETURNING a.*
             "#,
         )
         .bind(approval_id)
         .bind(run_id)
+        .bind(tenant_id)
         .bind(decision)
         .bind(note)
         .fetch_optional(&mut *connection)
@@ -494,12 +511,16 @@ impl AgentRunRepository {
             return Ok(record);
         }
 
-        let existing_status: Option<String> =
-            sqlx::query_scalar("SELECT status FROM agent_approvals WHERE id = $1 AND run_id = $2")
-                .bind(approval_id)
-                .bind(run_id)
-                .fetch_optional(&mut *connection)
-                .await?;
+        let existing_status: Option<String> = sqlx::query_scalar(
+            "SELECT a.status FROM agent_approvals a
+             INNER JOIN agent_runs r ON r.id = a.run_id
+             WHERE a.id = $1 AND a.run_id = $2 AND r.tenant_id = $3",
+        )
+        .bind(approval_id)
+        .bind(run_id)
+        .bind(tenant_id)
+        .fetch_optional(&mut *connection)
+        .await?;
 
         match existing_status {
             None => Err(AgentRunRepoError::NotFound(format!(
@@ -513,15 +534,17 @@ impl AgentRunRepository {
 
     pub async fn get_run_detail(
         pool: &PgPool,
+        tenant_id: Uuid,
         run_id: Uuid,
     ) -> Result<AgentRunDetail, AgentRunRepoError> {
         let mut snapshot = pool.begin().await?;
         sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
             .execute(&mut *snapshot)
             .await?;
-        let run = Self::get_run(&mut *snapshot, run_id).await?;
-        let steps = Self::list_steps(&mut *snapshot, run_id).await?;
-        let pending_approval = Self::get_pending_approval(&mut *snapshot, run_id).await?;
+        let run = Self::get_run(&mut *snapshot, tenant_id, run_id).await?;
+        let steps = Self::list_steps(&mut *snapshot, tenant_id, run_id).await?;
+        let pending_approval =
+            Self::get_pending_approval(&mut *snapshot, tenant_id, run_id).await?;
         snapshot.commit().await?;
         Ok(AgentRunDetail {
             run,
@@ -534,7 +557,7 @@ impl AgentRunRepository {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::MIGRATOR;
+    use crate::{DEFAULT_TENANT_ID, MIGRATOR, tests::create_test_tenant};
     use serde_json::json;
 
     #[test]
@@ -549,10 +572,161 @@ mod tests {
     }
 
     #[sqlx::test(migrations = "../../migrations")]
+    async fn agent_runs_are_isolated_by_tenant(pool: PgPool) {
+        let tenant_a = DEFAULT_TENANT_ID;
+        let tenant_b = create_test_tenant(&pool).await;
+        let state = json!({"state": "awaiting_approval"});
+        let run = AgentRunRepository::create_run(
+            &pool,
+            NewAgentRun {
+                tenant_id: tenant_a,
+                goal: "Deploy staging".into(),
+                status: "awaiting_approval".into(),
+                state_json: state.clone(),
+                plan_json: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(run.tenant_id, tenant_a);
+        let step = NewAgentStep {
+            run_id: run.id,
+            step_id: "deploy".into(),
+            step_index: 0,
+            title: "Deploy staging".into(),
+            tool_name: Some("deploy_env".into()),
+            arguments_json: json!({"target": "staging"}),
+            status: "awaiting_approval".into(),
+            output: None,
+            duration_ms: 0,
+        };
+        let approval = NewAgentApproval {
+            run_id: run.id,
+            step_id: step.step_id.clone(),
+            tool_name: "deploy_env".into(),
+            arguments_json: step.arguments_json.clone(),
+            reason: "Mutates staging".into(),
+        };
+        let saved_step = AgentRunRepository::upsert_step(&pool, tenant_a, step.clone())
+            .await
+            .unwrap();
+        let saved_approval = AgentRunRepository::create_approval(&pool, tenant_a, approval.clone())
+            .await
+            .unwrap();
+
+        assert_eq!(
+            AgentRunRepository::list_runs(&pool, tenant_a, 10)
+                .await
+                .unwrap()[0]
+                .id,
+            run.id
+        );
+        assert!(
+            AgentRunRepository::list_runs(&pool, tenant_b, 10)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(matches!(
+            AgentRunRepository::get_run(&pool, tenant_b, run.id).await,
+            Err(AgentRunRepoError::NotFound(_))
+        ));
+        assert!(matches!(
+            AgentRunRepository::get_run_detail(&pool, tenant_b, run.id).await,
+            Err(AgentRunRepoError::NotFound(_))
+        ));
+        assert!(matches!(
+            AgentRunRepository::update_run_state(
+                &pool,
+                tenant_b,
+                run.id,
+                "failed",
+                &json!({"state": "failed"}),
+                None,
+                None,
+                None,
+            )
+            .await,
+            Err(AgentRunRepoError::NotFound(_))
+        ));
+        assert!(
+            AgentRunRepository::list_steps(&pool, tenant_b, run.id)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(matches!(
+            AgentRunRepository::upsert_step(
+                &pool,
+                tenant_b,
+                NewAgentStep {
+                    title: "foreign edit".into(),
+                    ..step
+                },
+            )
+            .await,
+            Err(AgentRunRepoError::NotFound(_))
+        ));
+        assert!(matches!(
+            AgentRunRepository::create_approval(&pool, tenant_b, approval).await,
+            Err(AgentRunRepoError::NotFound(_))
+        ));
+        assert!(
+            AgentRunRepository::get_pending_approval(&pool, tenant_b, run.id)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(matches!(
+            AgentRunRepository::decide_approval(
+                &pool,
+                tenant_b,
+                run.id,
+                saved_approval.id,
+                "rejected",
+                None,
+            )
+            .await,
+            Err(AgentRunRepoError::NotFound(_))
+        ));
+
+        let detail = AgentRunRepository::get_run_detail(&pool, tenant_a, run.id)
+            .await
+            .unwrap();
+        assert_eq!(detail.run.state_json, state);
+        assert_eq!(detail.steps.len(), 1);
+        assert_eq!(detail.steps[0].title, saved_step.title);
+        assert_eq!(detail.pending_approval.unwrap().id, saved_approval.id);
+        AgentRunRepository::decide_approval(
+            &pool,
+            tenant_a,
+            run.id,
+            saved_approval.id,
+            "approved",
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            AgentRunRepository::decide_approval(
+                &pool,
+                tenant_b,
+                run.id,
+                saved_approval.id,
+                "rejected",
+                None,
+            )
+            .await,
+            Err(AgentRunRepoError::NotFound(_))
+        ));
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
     async fn agent_run_repository_persists_checkpoints_steps_and_atomic_approvals(pool: PgPool) {
         let run = AgentRunRepository::create_run(
             &pool,
             NewAgentRun {
+                tenant_id: crate::DEFAULT_TENANT_ID,
                 goal: "Deploy staging".to_string(),
                 status: "planning".to_string(),
                 state_json: json!({ "state": "planning", "goal": "Deploy staging", "revision": 0 }),
@@ -565,6 +739,7 @@ mod tests {
 
         AgentRunRepository::upsert_step(
             &pool,
+            crate::DEFAULT_TENANT_ID,
             NewAgentStep {
                 run_id: run.id,
                 step_id: "s1".to_string(),
@@ -582,6 +757,7 @@ mod tests {
 
         let approval = AgentRunRepository::create_approval(
             &pool,
+            crate::DEFAULT_TENANT_ID,
             NewAgentApproval {
                 run_id: run.id,
                 step_id: "s2".to_string(),
@@ -596,6 +772,7 @@ mod tests {
 
         let paused = AgentRunRepository::update_run_state(
             &pool,
+            crate::DEFAULT_TENANT_ID,
             run.id,
             "awaiting_approval",
             &json!({ "state": "awaiting_approval", "goal": "Deploy staging" }),
@@ -607,7 +784,7 @@ mod tests {
         .unwrap();
         assert_eq!(paused.status, "awaiting_approval");
 
-        let detail = AgentRunRepository::get_run_detail(&pool, run.id)
+        let detail = AgentRunRepository::get_run_detail(&pool, crate::DEFAULT_TENANT_ID, run.id)
             .await
             .unwrap();
         assert_eq!(detail.steps.len(), 1);
@@ -616,6 +793,7 @@ mod tests {
         // Approve once succeeds; second attempt is rejected as InvalidState
         let decided = AgentRunRepository::decide_approval(
             &pool,
+            crate::DEFAULT_TENANT_ID,
             run.id,
             approval.id,
             "approved",
@@ -626,10 +804,16 @@ mod tests {
         assert_eq!(decided.status, "approved");
         assert!(decided.decided_at.is_some());
 
-        let dup_err =
-            AgentRunRepository::decide_approval(&pool, run.id, approval.id, "approved", None)
-                .await
-                .unwrap_err();
+        let dup_err = AgentRunRepository::decide_approval(
+            &pool,
+            crate::DEFAULT_TENANT_ID,
+            run.id,
+            approval.id,
+            "approved",
+            None,
+        )
+        .await
+        .unwrap_err();
         assert!(matches!(dup_err, AgentRunRepoError::InvalidState(_)));
     }
 }

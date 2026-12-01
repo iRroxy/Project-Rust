@@ -381,6 +381,7 @@ fn deduplicate_chunks(chunks: &[NewDocumentChunk]) -> (Vec<&NewDocumentChunk>, u
 
 async fn upsert_chunk_batches(
     conn: &mut PgConnection,
+    tenant_id: Uuid,
     chunks: &[&NewDocumentChunk],
     embedding_identity: Option<&str>,
     mut persisted: Option<&mut Vec<StoredDocumentChunk>>,
@@ -388,6 +389,7 @@ async fn upsert_chunk_batches(
     let mut sql = String::from(
         r#"
     INSERT INTO document_chunks (
+        tenant_id,
         document_id,
         chunk_index,
         content,
@@ -398,6 +400,7 @@ async fn upsert_chunk_batches(
         embedding_identity
     )
     SELECT
+        $1,
         u.document_id,
         u.chunk_index,
         u.content,
@@ -405,15 +408,15 @@ async fn upsert_chunk_batches(
         u.content_hash,
         u.token_count,
         u.embedding::vector(1536),
-        $8::text
+        $9::text
     FROM UNNEST(
-        $1::text[],
-        $2::int4[],
-        $3::text[],
-        $4::jsonb[],
-        $5::text[],
-        $6::int4[],
-        $7::text[]
+        $2::text[],
+        $3::int4[],
+        $4::text[],
+        $5::jsonb[],
+        $6::text[],
+        $7::int4[],
+        $8::text[]
     ) AS u(
         document_id,
         chunk_index,
@@ -423,7 +426,7 @@ async fn upsert_chunk_batches(
         token_count,
         embedding
     )
-    ON CONFLICT (document_id, content_hash) DO UPDATE
+    ON CONFLICT (tenant_id, document_id, content_hash) DO UPDATE
     SET
         chunk_index = EXCLUDED.chunk_index,
         content     = EXCLUDED.content,
@@ -466,6 +469,7 @@ async fn upsert_chunk_batches(
         }
 
         let query = sqlx::query(&sql)
+            .bind(tenant_id)
             .bind(&document_ids)
             .bind(&chunk_indices)
             .bind(&contents)
@@ -500,9 +504,13 @@ fn require_non_empty<'a>(field: &str, value: &'a str) -> Result<&'a str, ChunkRe
     Ok(trimmed)
 }
 
-async fn lock_document(conn: &mut PgConnection, document_id: &str) -> Result<(), ChunkRepoError> {
+async fn lock_document(
+    conn: &mut PgConnection,
+    tenant_id: Uuid,
+    document_id: &str,
+) -> Result<(), ChunkRepoError> {
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
-        .bind(document_id)
+        .bind(format!("{tenant_id}:{document_id}"))
         .execute(conn)
         .await?;
     Ok(())
@@ -510,13 +518,15 @@ async fn lock_document(conn: &mut PgConnection, document_id: &str) -> Result<(),
 
 async fn delete_stale_chunks<'e>(
     executor: impl Executor<'e, Database = Postgres>,
+    tenant_id: Uuid,
     document_id: &str,
     valid_hashes: &[String],
 ) -> Result<u64, ChunkRepoError> {
     // With an empty array, ANY is false for every hash, deleting the whole document.
     let result = sqlx::query(
-        "DELETE FROM document_chunks WHERE document_id = $1 AND NOT (content_hash = ANY($2::text[]))",
+        "DELETE FROM document_chunks WHERE tenant_id = $1 AND document_id = $2 AND NOT (content_hash = ANY($3::text[]))",
     )
+    .bind(tenant_id)
     .bind(document_id)
     .bind(valid_hashes)
     .execute(executor)
@@ -529,21 +539,23 @@ pub struct ChunkRepository;
 
 impl ChunkRepository {
     /// Bulk upsert document chunks using PostgreSQL `UNNEST(...)` with
-    /// `ON CONFLICT (document_id, content_hash) DO UPDATE`.
+    /// `ON CONFLICT (tenant_id, document_id, content_hash) DO UPDATE`.
     ///
     /// - Validates every chunk and embedding dimension (`1536`) before opening a transaction.
     /// - Deduplicates `(document_id, content_hash)` inside the batch to prevent SQLSTATE `21000`.
     /// - Executes sub-batches of up to [`DEFAULT_UPSERT_BATCH_SIZE`] inside a single atomic transaction.
     pub async fn batch_insert_chunks(
         pool: &PgPool,
+        tenant_id: Uuid,
         chunks: &[NewDocumentChunk],
     ) -> Result<BatchUpsertSummary, ChunkRepoError> {
-        Self::batch_insert_chunks_with_identity(pool, chunks, None).await
+        Self::batch_insert_chunks_with_identity(pool, tenant_id, chunks, None).await
     }
 
     /// Bulk upsert document chunks while tagging each stored vector with `embedding_identity`.
     pub async fn batch_insert_chunks_with_identity(
         pool: &PgPool,
+        tenant_id: Uuid,
         chunks: &[NewDocumentChunk],
         embedding_identity: Option<&str>,
     ) -> Result<BatchUpsertSummary, ChunkRepoError> {
@@ -568,12 +580,13 @@ impl ChunkRepository {
 
         let mut tx = pool.begin().await?;
         for doc_id in doc_ids {
-            lock_document(&mut tx, doc_id).await?;
+            lock_document(&mut tx, tenant_id, doc_id).await?;
         }
         let mut persisted: Vec<StoredDocumentChunk> = Vec::with_capacity(unique_chunks.len());
 
         let upserted_rows = upsert_chunk_batches(
             &mut tx,
+            tenant_id,
             &unique_chunks,
             embedding_identity,
             Some(&mut persisted),
@@ -596,17 +609,27 @@ impl ChunkRepository {
     /// filtering out candidates below `min_similarity`.
     pub async fn search_similar_chunks(
         pool: &PgPool,
+        tenant_id: Uuid,
         query_vector: &[f32],
         limit: usize,
         min_similarity: f32,
     ) -> Result<Vec<SimilarChunk>, ChunkRepoError> {
-        Self::search_similar_chunks_filtered(pool, query_vector, limit, min_similarity, None, None)
-            .await
+        Self::search_similar_chunks_filtered(
+            pool,
+            tenant_id,
+            query_vector,
+            limit,
+            min_similarity,
+            None,
+            None,
+        )
+        .await
     }
 
     /// Perform Top-K cosine similarity search with optional `document_id` and `embedding_identity` filters.
     pub async fn search_similar_chunks_filtered(
         pool: &PgPool,
+        tenant_id: Uuid,
         query_vector: &[f32],
         limit: usize,
         min_similarity: f32,
@@ -623,7 +646,7 @@ impl ChunkRepository {
         let doc_filter = document_id.map(str::trim).filter(|s| !s.is_empty());
         let identity_filter = embedding_identity.map(str::trim).filter(|s| !s.is_empty());
 
-        // Ordering by `embedding <=> $1::vector(1536) ASC LIMIT $2` inside the CTE allows
+        // Ordering by `embedding <=> $2::vector(1536) ASC LIMIT $3` inside the CTE allows
         // PostgreSQL to utilize `idx_document_chunks_embedding_hnsw` (vector_cosine_ops),
         // then applies the similarity threshold cleanly on the candidate set.
         let rows: Vec<SimilarChunk> = sqlx::query_as(
@@ -639,12 +662,13 @@ impl ChunkRepository {
                     token_count,
                     created_at,
                     updated_at,
-                    (embedding <=> $1::vector(1536))::float8 AS cosine_distance
+                    (embedding <=> $2::vector(1536))::float8 AS cosine_distance
                 FROM document_chunks
-                WHERE ($4::text IS NULL OR document_id = $4)
-                  AND ($5::text IS NULL OR embedding_identity = $5)
-                ORDER BY embedding <=> $1::vector(1536) ASC
-                LIMIT $2
+                WHERE tenant_id = $1
+                  AND ($5::text IS NULL OR document_id = $5)
+                  AND ($6::text IS NULL OR embedding_identity = $6)
+                ORDER BY embedding <=> $2::vector(1536) ASC
+                LIMIT $3
             )
             SELECT
                 id,
@@ -659,10 +683,11 @@ impl ChunkRepository {
                 cosine_distance,
                 (1.0::float8 - cosine_distance) AS similarity
             FROM nearest
-            WHERE cosine_distance <= $3::float8
+            WHERE cosine_distance <= $4::float8
             ORDER BY cosine_distance ASC, id ASC
             "#,
         )
+        .bind(tenant_id)
         .bind(&query_literal)
         .bind(clamped_limit)
         .bind(max_distance)
@@ -682,15 +707,17 @@ impl ChunkRepository {
     /// strict `websearch_to_tsquery` boost via length-normalized `ts_rank_cd(..., 32)`.
     pub async fn search_keyword_chunks(
         pool: &PgPool,
+        tenant_id: Uuid,
         query_text: &str,
         limit: usize,
     ) -> Result<Vec<KeywordChunk>, ChunkRepoError> {
-        Self::search_keyword_chunks_filtered(pool, query_text, limit, None).await
+        Self::search_keyword_chunks_filtered(pool, tenant_id, query_text, limit, None).await
     }
 
     /// Perform Top-K full-text keyword search with an optional `document_id` scope filter.
     pub async fn search_keyword_chunks_filtered(
         pool: &PgPool,
+        tenant_id: Uuid,
         query_text: &str,
         limit: usize,
         document_id: Option<&str>,
@@ -708,11 +735,11 @@ impl ChunkRepository {
             r#"
             WITH q AS (
                 SELECT
-                    websearch_to_tsquery('simple', $1) AS strict_q,
+                    websearch_to_tsquery('simple', $2) AS strict_q,
                     CASE
-                        WHEN numnode(plainto_tsquery('simple', $1)) > 0
-                        THEN replace(plainto_tsquery('simple', $1)::text, ' & ', ' | ')::tsquery
-                        ELSE plainto_tsquery('simple', $1)
+                        WHEN numnode(plainto_tsquery('simple', $2)) > 0
+                        THEN replace(plainto_tsquery('simple', $2)::text, ' & ', ' | ')::tsquery
+                        ELSE plainto_tsquery('simple', $2)
                     END AS relaxed_q
             )
             SELECT
@@ -735,12 +762,14 @@ impl ChunkRepository {
                 ) AS keyword_score
             FROM document_chunks c
             CROSS JOIN q
-            WHERE c.tsv_content @@ q.relaxed_q
-              AND ($3::text IS NULL OR c.document_id = $3)
+            WHERE c.tenant_id = $1
+              AND c.tsv_content @@ q.relaxed_q
+              AND ($4::text IS NULL OR c.document_id = $4)
             ORDER BY keyword_score DESC, c.id ASC
-            LIMIT $2
+            LIMIT $3
             "#,
         )
+        .bind(tenant_id)
         .bind(&normalized)
         .bind(clamped_limit)
         .bind(doc_filter)
@@ -753,6 +782,7 @@ impl ChunkRepository {
     /// List all stored chunks belonging to a single document, ordered by `chunk_index`.
     pub async fn list_chunks_by_document(
         pool: &PgPool,
+        tenant_id: Uuid,
         document_id: &str,
     ) -> Result<Vec<StoredDocumentChunk>, ChunkRepoError> {
         let rows: Vec<StoredDocumentChunk> = sqlx::query_as(
@@ -768,10 +798,11 @@ impl ChunkRepository {
                 created_at,
                 updated_at
             FROM document_chunks
-            WHERE document_id = $1
+            WHERE tenant_id = $1 AND document_id = $2
             ORDER BY chunk_index ASC, created_at ASC
             "#,
         )
+        .bind(tenant_id)
         .bind(document_id)
         .fetch_all(pool)
         .await?;
@@ -782,9 +813,10 @@ impl ChunkRepository {
     /// Delete all stored chunks belonging to a single document and return the affected row count.
     pub async fn delete_chunks_by_document(
         pool: &PgPool,
+        tenant_id: Uuid,
         document_id: &str,
     ) -> Result<u64, ChunkRepoError> {
-        Self::clean_stale_chunks(pool, document_id, &[] as &[&str]).await
+        Self::clean_stale_chunks(pool, tenant_id, document_id, &[] as &[&str]).await
     }
 
     /// Fetch only the stored Blake3 `content_hash` values for a document (avoids transferring
@@ -792,6 +824,7 @@ impl ChunkRepository {
     /// When an embedding identity is supplied, legacy and other models' vectors are excluded.
     pub async fn list_chunk_hashes_by_document(
         pool: &PgPool,
+        tenant_id: Uuid,
         document_id: &str,
         embedding_identity: Option<&str>,
     ) -> Result<Vec<String>, ChunkRepoError> {
@@ -801,10 +834,12 @@ impl ChunkRepository {
             r#"
             SELECT content_hash
             FROM document_chunks
-            WHERE document_id = $1 AND ($2::text IS NULL OR embedding_identity = $2)
+            WHERE tenant_id = $1 AND document_id = $2
+              AND ($3::text IS NULL OR embedding_identity = $3)
             ORDER BY chunk_index ASC, created_at ASC
             "#,
         )
+        .bind(tenant_id)
         .bind(doc_id)
         .bind(embedding_identity)
         .fetch_all(pool)
@@ -817,10 +852,11 @@ impl ChunkRepository {
     /// is no longer present in `valid_hashes`.
     ///
     /// - When `valid_hashes` is empty (after trimming), deletes all chunks for `document_id`.
-    /// - Never affects chunks belonging to other `document_id` values.
+    /// - Affects only chunks for the supplied tenant and document.
     /// - Returns the number of deleted stale rows.
     pub async fn clean_stale_chunks<S: AsRef<str>>(
         pool: &PgPool,
+        tenant_id: Uuid,
         document_id: &str,
         valid_hashes: &[S],
     ) -> Result<u64, ChunkRepoError> {
@@ -828,8 +864,8 @@ impl ChunkRepository {
 
         let normalized = normalize_valid_hashes(valid_hashes);
         let mut tx = pool.begin().await?;
-        lock_document(&mut tx, doc_id).await?;
-        let deleted = delete_stale_chunks(&mut *tx, doc_id, &normalized).await?;
+        lock_document(&mut tx, tenant_id, doc_id).await?;
+        let deleted = delete_stale_chunks(&mut *tx, tenant_id, doc_id, &normalized).await?;
         tx.commit().await?;
         Ok(deleted)
     }
@@ -841,6 +877,7 @@ impl ChunkRepository {
     /// 4. Return the clean post-sync chunk list ordered by `chunk_index`
     pub async fn sync_document_chunks<S: AsRef<str>>(
         pool: &PgPool,
+        tenant_id: Uuid,
         document_id: &str,
         embedding_identity: &str,
         upsert_chunks: &[NewDocumentChunk],
@@ -883,9 +920,15 @@ impl ChunkRepository {
 
         let mut tx = pool.begin().await?;
         // Serialize writes for this document, including when the document has no rows yet.
-        lock_document(&mut tx, doc_id).await?;
-        let upserted_rows =
-            upsert_chunk_batches(&mut tx, &unique_upserts, Some(embedding_identity), None).await?;
+        lock_document(&mut tx, tenant_id, doc_id).await?;
+        let upserted_rows = upsert_chunk_batches(
+            &mut tx,
+            tenant_id,
+            &unique_upserts,
+            Some(embedding_identity),
+            None,
+        )
+        .await?;
 
         // Refresh shifted chunk_index / metadata for unchanged chunks (keeping stored embeddings intact).
         let mut metadata_refreshed_rows = 0_u64;
@@ -907,9 +950,9 @@ impl ChunkRepository {
                     chunk_index = u.chunk_index,
                     metadata    = u.metadata,
                     updated_at  = now()
-                FROM UNNEST($2::text[], $3::int4[], $4::jsonb[])
+                FROM UNNEST($3::text[], $4::int4[], $5::jsonb[])
                     AS u(content_hash, chunk_index, metadata)
-                WHERE c.document_id = $1
+                WHERE c.tenant_id = $1 AND c.document_id = $2
                   AND c.content_hash = u.content_hash
                   AND (
                       c.chunk_index IS DISTINCT FROM u.chunk_index
@@ -917,6 +960,7 @@ impl ChunkRepository {
                   )
                 "#,
             )
+            .bind(tenant_id)
             .bind(doc_id)
             .bind(&hashes)
             .bind(&indices)
@@ -927,7 +971,8 @@ impl ChunkRepository {
             metadata_refreshed_rows += res.rows_affected();
         }
 
-        let stale_deleted_rows = delete_stale_chunks(&mut *tx, doc_id, &normalized_valid).await?;
+        let stale_deleted_rows =
+            delete_stale_chunks(&mut *tx, tenant_id, doc_id, &normalized_valid).await?;
 
         let chunks: Vec<StoredDocumentChunk> = sqlx::query_as(
             r#"
@@ -942,10 +987,11 @@ impl ChunkRepository {
                 created_at,
                 updated_at
             FROM document_chunks
-            WHERE document_id = $1 AND embedding_identity = $2
+            WHERE tenant_id = $1 AND document_id = $2 AND embedding_identity = $3
             ORDER BY chunk_index ASC, created_at ASC
             "#,
         )
+        .bind(tenant_id)
         .bind(doc_id)
         .bind(embedding_identity)
         .fetch_all(&mut *tx)
@@ -973,6 +1019,7 @@ impl ChunkRepository {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tests::create_test_tenant;
     use serde_json::json;
 
     fn sample_embedding(x: f32, y: f32) -> Vec<f32> {
@@ -1125,7 +1172,7 @@ mod tests {
         let lazy_pool = crate::connect_lazy("postgres://user:pass@127.0.0.1:5432/nonexistent")
             .expect("lazy pool creation should not connect");
 
-        let empty = ChunkRepository::batch_insert_chunks(&lazy_pool, &[])
+        let empty = ChunkRepository::batch_insert_chunks(&lazy_pool, crate::DEFAULT_TENANT_ID, &[])
             .await
             .unwrap();
         assert_eq!(empty.input_count, 0);
@@ -1134,9 +1181,10 @@ mod tests {
 
         let mut bad_dim = sample_chunk("doc-1", 0, "h1", "hello");
         bad_dim.embedding = vec![0.1; 768];
-        let err = ChunkRepository::batch_insert_chunks(&lazy_pool, &[bad_dim])
-            .await
-            .expect_err("wrong dimension must fail before touching PostgreSQL");
+        let err =
+            ChunkRepository::batch_insert_chunks(&lazy_pool, crate::DEFAULT_TENANT_ID, &[bad_dim])
+                .await
+                .expect_err("wrong dimension must fail before touching PostgreSQL");
         assert!(matches!(
             err,
             ChunkRepoError::DimensionMismatch {
@@ -1147,29 +1195,167 @@ mod tests {
         ));
 
         // limit = 0 short-circuits cleanly for both vector and keyword search.
-        let zero_limit =
-            ChunkRepository::search_similar_chunks(&lazy_pool, &sample_embedding(1.0, 0.0), 0, 0.5)
-                .await
-                .unwrap();
+        let zero_limit = ChunkRepository::search_similar_chunks(
+            &lazy_pool,
+            crate::DEFAULT_TENANT_ID,
+            &sample_embedding(1.0, 0.0),
+            0,
+            0.5,
+        )
+        .await
+        .unwrap();
         assert!(zero_limit.is_empty());
 
-        let zero_kw = ChunkRepository::search_keyword_chunks(&lazy_pool, "E0599", 0)
-            .await
-            .unwrap();
+        let zero_kw = ChunkRepository::search_keyword_chunks(
+            &lazy_pool,
+            crate::DEFAULT_TENANT_ID,
+            "E0599",
+            0,
+        )
+        .await
+        .unwrap();
         assert!(zero_kw.is_empty());
 
         // Blank keyword query fails before touching PostgreSQL.
-        let kw_err = ChunkRepository::search_keyword_chunks(&lazy_pool, "   ", 5)
-            .await
-            .expect_err("empty keyword query must fail before DB");
+        let kw_err =
+            ChunkRepository::search_keyword_chunks(&lazy_pool, crate::DEFAULT_TENANT_ID, "   ", 5)
+                .await
+                .expect_err("empty keyword query must fail before DB");
         assert!(matches!(kw_err, ChunkRepoError::InvalidQuery(_)));
 
         // Zero-norm query vector fails before touching PostgreSQL.
         let zero_vec = vec![0.0_f32; EMBEDDING_DIMENSIONS];
-        let search_err = ChunkRepository::search_similar_chunks(&lazy_pool, &zero_vec, 5, 0.5)
-            .await
-            .expect_err("zero query vector must fail before DB");
+        let search_err = ChunkRepository::search_similar_chunks(
+            &lazy_pool,
+            crate::DEFAULT_TENANT_ID,
+            &zero_vec,
+            5,
+            0.5,
+        )
+        .await
+        .expect_err("zero query vector must fail before DB");
         assert!(matches!(search_err, ChunkRepoError::InvalidQuery(_)));
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn chunks_are_isolated_by_tenant(pool: PgPool) {
+        let tenant_a = crate::DEFAULT_TENANT_ID;
+        let tenant_b = create_test_tenant(&pool).await;
+        let doc = "docs/shared.md";
+        let identity = "shared-model";
+        let mut a = [
+            sample_chunk(doc, 0, "shared", "sharedterm tenant A"),
+            sample_chunk(doc, 1, "a-only", "obsolete tenant A"),
+        ];
+        let mut b = [
+            sample_chunk(doc, 0, "shared", "sharedterm tenant B"),
+            sample_chunk(doc, 1, "b-only", "extra tenant B"),
+        ];
+        a[0].embedding = sample_embedding(1.0, 0.0);
+        b[0].embedding = sample_embedding(0.8, 0.6);
+        b[1].embedding = sample_embedding(0.0, 1.0);
+
+        let a_rows =
+            ChunkRepository::batch_insert_chunks_with_identity(&pool, tenant_a, &a, Some(identity))
+                .await
+                .unwrap()
+                .chunks;
+        let b_rows =
+            ChunkRepository::batch_insert_chunks_with_identity(&pool, tenant_b, &b, Some(identity))
+                .await
+                .unwrap()
+                .chunks;
+        let a_shared = a_rows
+            .iter()
+            .find(|row| row.content_hash == "shared")
+            .unwrap();
+        let b_shared = b_rows
+            .iter()
+            .find(|row| row.content_hash == "shared")
+            .unwrap();
+        assert_ne!(a_shared.id, b_shared.id);
+
+        let vector_hits = ChunkRepository::search_similar_chunks_filtered(
+            &pool,
+            tenant_b,
+            &sample_embedding(1.0, 0.0),
+            1,
+            0.5,
+            Some(doc),
+            Some(identity),
+        )
+        .await
+        .unwrap();
+        assert_eq!(vector_hits.len(), 1);
+        assert_eq!(vector_hits[0].id, b_shared.id);
+
+        let keyword_hits = ChunkRepository::search_keyword_chunks_filtered(
+            &pool,
+            tenant_b,
+            "sharedterm",
+            10,
+            Some(doc),
+        )
+        .await
+        .unwrap();
+        assert_eq!(keyword_hits.len(), 1);
+        assert_eq!(keyword_hits[0].id, b_shared.id);
+
+        let hashes =
+            ChunkRepository::list_chunk_hashes_by_document(&pool, tenant_b, doc, Some(identity))
+                .await
+                .unwrap();
+        assert_eq!(hashes, ["shared", "b-only"]);
+
+        let synced = ChunkRepository::sync_document_chunks(
+            &pool,
+            tenant_a,
+            doc,
+            identity,
+            &[sample_chunk(doc, 0, "new", "replacement tenant A")],
+            &[UnchangedChunkMetadata {
+                content_hash: "shared".into(),
+                chunk_index: 2,
+                metadata: json!({"synced": true}),
+            }],
+            &["new", "shared"],
+        )
+        .await
+        .unwrap();
+        assert_eq!(synced.upserted_rows, 1);
+        assert_eq!(synced.metadata_refreshed_rows, 1);
+        assert_eq!(synced.stale_deleted_rows, 1);
+        assert_eq!(synced.chunks.len(), 2);
+        assert_eq!(synced.chunks[1].id, a_shared.id);
+        assert_eq!(synced.chunks[1].chunk_index, 2);
+        assert_eq!(synced.chunks[1].metadata, json!({"synced": true}));
+
+        assert_eq!(
+            ChunkRepository::delete_chunks_by_document(&pool, tenant_a, doc)
+                .await
+                .unwrap(),
+            2
+        );
+        assert!(
+            ChunkRepository::list_chunks_by_document(&pool, tenant_a, doc)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let remaining = ChunkRepository::list_chunks_by_document(&pool, tenant_b, doc)
+            .await
+            .unwrap();
+        assert_eq!(remaining.len(), 2);
+        for actual in remaining {
+            let original = b_rows
+                .iter()
+                .find(|row| row.content_hash == actual.content_hash)
+                .unwrap();
+            assert_eq!(actual.id, original.id);
+            assert_eq!(actual.chunk_index, original.chunk_index);
+            assert_eq!(actual.content, original.content);
+            assert_eq!(actual.metadata, original.metadata);
+        }
     }
 
     #[sqlx::test(migrations = "../../migrations")]
@@ -1181,16 +1367,21 @@ mod tests {
             sample_chunk("docs/rag.md", 0, "blake3-aaa", "deduped chunk 0"),
         ];
 
-        let first = ChunkRepository::batch_insert_chunks(&pool, &initial_batch)
-            .await
-            .unwrap();
+        let first =
+            ChunkRepository::batch_insert_chunks(&pool, crate::DEFAULT_TENANT_ID, &initial_batch)
+                .await
+                .unwrap();
         assert_eq!(first.input_count, 3);
         assert_eq!(first.deduplicated_count, 1);
         assert_eq!(first.upserted_rows, 2);
 
-        let listed = ChunkRepository::list_chunks_by_document(&pool, "docs/rag.md")
-            .await
-            .unwrap();
+        let listed = ChunkRepository::list_chunks_by_document(
+            &pool,
+            crate::DEFAULT_TENANT_ID,
+            "docs/rag.md",
+        )
+        .await
+        .unwrap();
         assert_eq!(listed.len(), 2);
         assert_eq!(listed[0].content, "deduped chunk 0");
         assert_eq!(listed[1].content, "initial chunk 1");
@@ -1202,9 +1393,10 @@ mod tests {
         updated.token_count = 99;
         updated.embedding = sample_embedding(0.9, 0.1);
 
-        let second = ChunkRepository::batch_insert_chunks(&pool, &[updated])
-            .await
-            .unwrap();
+        let second =
+            ChunkRepository::batch_insert_chunks(&pool, crate::DEFAULT_TENANT_ID, &[updated])
+                .await
+                .unwrap();
         assert_eq!(second.upserted_rows, 1);
         assert_eq!(second.chunks[0].id, original_id);
         assert_eq!(second.chunks[0].chunk_index, 2);
@@ -1212,9 +1404,13 @@ mod tests {
         assert_eq!(second.chunks[0].token_count, 99);
         assert_eq!(second.chunks[0].metadata["updated"], true);
 
-        let deleted = ChunkRepository::delete_chunks_by_document(&pool, "docs/rag.md")
-            .await
-            .unwrap();
+        let deleted = ChunkRepository::delete_chunks_by_document(
+            &pool,
+            crate::DEFAULT_TENANT_ID,
+            "docs/rag.md",
+        )
+        .await
+        .unwrap();
         assert_eq!(deleted, 2);
     }
 
@@ -1232,16 +1428,26 @@ mod tests {
         let mut opposite = sample_chunk("doc-b", 1, "h-opposite", "opposite match");
         opposite.embedding = sample_embedding(-1.0, 0.0);
 
-        ChunkRepository::batch_insert_chunks(&pool, &[exact, close, orthogonal, opposite])
-            .await
-            .unwrap();
+        ChunkRepository::batch_insert_chunks(
+            &pool,
+            crate::DEFAULT_TENANT_ID,
+            &[exact, close, orthogonal, opposite],
+        )
+        .await
+        .unwrap();
 
         let query = sample_embedding(1.0, 0.0);
 
         // Threshold 0.5 should return exact (~1.0) then close (~0.8) only.
-        let hits = ChunkRepository::search_similar_chunks(&pool, &query, 10, 0.5)
-            .await
-            .unwrap();
+        let hits = ChunkRepository::search_similar_chunks(
+            &pool,
+            crate::DEFAULT_TENANT_ID,
+            &query,
+            10,
+            0.5,
+        )
+        .await
+        .unwrap();
         assert_eq!(hits.len(), 2);
         assert_eq!(hits[0].content, "exact match");
         assert!((hits[0].similarity - 1.0).abs() < 1e-5);
@@ -1250,15 +1456,17 @@ mod tests {
         assert!((hits[1].similarity - 0.8).abs() < 1e-5);
 
         // Top-1 limit returns only exact match.
-        let top1 = ChunkRepository::search_similar_chunks(&pool, &query, 1, 0.0)
-            .await
-            .unwrap();
+        let top1 =
+            ChunkRepository::search_similar_chunks(&pool, crate::DEFAULT_TENANT_ID, &query, 1, 0.0)
+                .await
+                .unwrap();
         assert_eq!(top1.len(), 1);
         assert_eq!(top1[0].content, "exact match");
 
         // Document scope filter returns only doc-b's matching chunk.
         let scoped = ChunkRepository::search_similar_chunks_filtered(
             &pool,
+            crate::DEFAULT_TENANT_ID,
             &query,
             10,
             0.5,
@@ -1274,18 +1482,29 @@ mod tests {
         // Embedding identity filter isolates vectors by originating provider configuration.
         let mut model_a = sample_chunk("doc-model", 0, "h-model-a", "model a vector");
         model_a.embedding = sample_embedding(1.0, 0.0);
-        ChunkRepository::batch_insert_chunks_with_identity(&pool, &[model_a], Some("model-a"))
-            .await
-            .unwrap();
+        ChunkRepository::batch_insert_chunks_with_identity(
+            &pool,
+            crate::DEFAULT_TENANT_ID,
+            &[model_a],
+            Some("model-a"),
+        )
+        .await
+        .unwrap();
 
         let mut model_b = sample_chunk("doc-model", 1, "h-model-b", "model b vector");
         model_b.embedding = sample_embedding(1.0, 0.0);
-        ChunkRepository::batch_insert_chunks_with_identity(&pool, &[model_b], Some("model-b"))
-            .await
-            .unwrap();
+        ChunkRepository::batch_insert_chunks_with_identity(
+            &pool,
+            crate::DEFAULT_TENANT_ID,
+            &[model_b],
+            Some("model-b"),
+        )
+        .await
+        .unwrap();
 
         let filtered_a = ChunkRepository::search_similar_chunks_filtered(
             &pool,
+            crate::DEFAULT_TENANT_ID,
             &query,
             10,
             0.5,
@@ -1321,22 +1540,32 @@ mod tests {
             ),
         ];
 
-        ChunkRepository::batch_insert_chunks(&pool, &chunks)
+        ChunkRepository::batch_insert_chunks(&pool, crate::DEFAULT_TENANT_ID, &chunks)
             .await
             .unwrap();
 
         // Exact error code query ranks the exact-match chunk first.
-        let code_hits = ChunkRepository::search_keyword_chunks(&pool, "SQLSTATE 21000", 5)
-            .await
-            .unwrap();
+        let code_hits = ChunkRepository::search_keyword_chunks(
+            &pool,
+            crate::DEFAULT_TENANT_ID,
+            "SQLSTATE 21000",
+            5,
+        )
+        .await
+        .unwrap();
         assert_eq!(code_hits.len(), 1);
         assert_eq!(code_hits[0].content_hash, "h-err-21000");
         assert!(code_hits[0].keyword_score > 0.0);
 
         // Multi-term query boosts full match above partial match.
-        let multi_hits = ChunkRepository::search_keyword_chunks(&pool, "PostgreSQL 21000", 5)
-            .await
-            .unwrap();
+        let multi_hits = ChunkRepository::search_keyword_chunks(
+            &pool,
+            crate::DEFAULT_TENANT_ID,
+            "PostgreSQL 21000",
+            5,
+        )
+        .await
+        .unwrap();
         assert_eq!(multi_hits.len(), 2);
         assert_eq!(multi_hits[0].content_hash, "h-err-21000");
         assert!(multi_hits[0].keyword_score > multi_hits[1].keyword_score);
@@ -1344,6 +1573,7 @@ mod tests {
         // Scoped document filter isolates Rust file symbol match.
         let scoped = ChunkRepository::search_keyword_chunks_filtered(
             &pool,
+            crate::DEFAULT_TENANT_ID,
             "reciprocal_rank_fusion",
             5,
             Some("crates/core/src/rrf.rs"),
@@ -1389,44 +1619,70 @@ mod tests {
             sample_chunk("docs/guide.md", 2, "h3", "Section 3 kept"),
             sample_chunk("docs/other.md", 0, "h-other", "Other document untouched"),
         ];
-        ChunkRepository::batch_insert_chunks(&pool, &chunks)
+        ChunkRepository::batch_insert_chunks(&pool, crate::DEFAULT_TENANT_ID, &chunks)
             .await
             .unwrap();
 
         // Keep only h1 and h3 for docs/guide.md -> h2 must be deleted; docs/other.md untouched.
-        let deleted = ChunkRepository::clean_stale_chunks(&pool, "docs/guide.md", &["h1", "h3"])
-            .await
-            .unwrap();
+        let deleted = ChunkRepository::clean_stale_chunks(
+            &pool,
+            crate::DEFAULT_TENANT_ID,
+            "docs/guide.md",
+            &["h1", "h3"],
+        )
+        .await
+        .unwrap();
         assert_eq!(deleted, 1);
 
-        let guide_hashes =
-            ChunkRepository::list_chunk_hashes_by_document(&pool, "docs/guide.md", None)
-                .await
-                .unwrap();
+        let guide_hashes = ChunkRepository::list_chunk_hashes_by_document(
+            &pool,
+            crate::DEFAULT_TENANT_ID,
+            "docs/guide.md",
+            None,
+        )
+        .await
+        .unwrap();
         assert_eq!(guide_hashes, vec!["h1", "h3"]);
 
-        let other_hashes =
-            ChunkRepository::list_chunk_hashes_by_document(&pool, "docs/other.md", None)
-                .await
-                .unwrap();
+        let other_hashes = ChunkRepository::list_chunk_hashes_by_document(
+            &pool,
+            crate::DEFAULT_TENANT_ID,
+            "docs/other.md",
+            None,
+        )
+        .await
+        .unwrap();
         assert_eq!(other_hashes, vec!["h-other"]);
 
         // Passing empty valid_hashes clears all chunks for target document only.
-        let cleared = ChunkRepository::clean_stale_chunks(&pool, "docs/guide.md", &[] as &[&str])
-            .await
-            .unwrap();
+        let cleared = ChunkRepository::clean_stale_chunks(
+            &pool,
+            crate::DEFAULT_TENANT_ID,
+            "docs/guide.md",
+            &[] as &[&str],
+        )
+        .await
+        .unwrap();
         assert_eq!(cleared, 2);
         assert!(
-            ChunkRepository::list_chunks_by_document(&pool, "docs/guide.md")
-                .await
-                .unwrap()
-                .is_empty()
+            ChunkRepository::list_chunks_by_document(
+                &pool,
+                crate::DEFAULT_TENANT_ID,
+                "docs/guide.md"
+            )
+            .await
+            .unwrap()
+            .is_empty()
         );
         assert_eq!(
-            ChunkRepository::list_chunks_by_document(&pool, "docs/other.md")
-                .await
-                .unwrap()
-                .len(),
+            ChunkRepository::list_chunks_by_document(
+                &pool,
+                crate::DEFAULT_TENANT_ID,
+                "docs/other.md"
+            )
+            .await
+            .unwrap()
+            .len(),
             1
         );
     }
@@ -1442,6 +1698,7 @@ mod tests {
 
         ChunkRepository::sync_document_chunks(
             &pool,
+            crate::DEFAULT_TENANT_ID,
             "src/engine.rs",
             "test-model",
             &[v1_keep, v1_stale],
@@ -1463,6 +1720,7 @@ mod tests {
 
         let summary = ChunkRepository::sync_document_chunks(
             &pool,
+            crate::DEFAULT_TENANT_ID,
             "src/engine.rs",
             "test-model",
             &[v2_new],
@@ -1483,16 +1741,26 @@ mod tests {
         assert_eq!(summary.chunks[1].metadata["line_range"]["start"], 20);
 
         // Stale chunk must be completely absent from both keyword and vector search.
-        let stale_kw = ChunkRepository::search_keyword_chunks(&pool, "obsolete_legacy", 5)
-            .await
-            .unwrap();
+        let stale_kw = ChunkRepository::search_keyword_chunks(
+            &pool,
+            crate::DEFAULT_TENANT_ID,
+            "obsolete_legacy",
+            5,
+        )
+        .await
+        .unwrap();
         assert!(stale_kw.is_empty());
 
         // Unchanged chunk's original embedding (1.0, 0.0) must still be intact & searchable.
-        let keep_hits =
-            ChunkRepository::search_similar_chunks(&pool, &sample_embedding(1.0, 0.0), 1, 0.9)
-                .await
-                .unwrap();
+        let keep_hits = ChunkRepository::search_similar_chunks(
+            &pool,
+            crate::DEFAULT_TENANT_ID,
+            &sample_embedding(1.0, 0.0),
+            1,
+            0.9,
+        )
+        .await
+        .unwrap();
         assert_eq!(keep_hits.len(), 1);
         assert_eq!(keep_hits[0].content_hash, "h-keep");
     }

@@ -21,6 +21,7 @@ use axum::{
 };
 use std::{convert::Infallible, sync::Arc};
 use tokio_stream::{Stream, StreamExt as _};
+use uuid::Uuid;
 
 const MAX_CATALOG_DOCUMENTS: i64 = 200;
 
@@ -28,11 +29,16 @@ const MAX_CATALOG_DOCUMENTS: i64 = 200;
 #[derive(Clone)]
 pub struct PgDocumentCatalog {
     db: PgPool,
+    tenant_id: Uuid,
 }
 
 impl PgDocumentCatalog {
     pub fn new(db: PgPool) -> Self {
-        Self { db }
+        Self::new_for_tenant(db, ai_db::DEFAULT_TENANT_ID)
+    }
+
+    pub fn new_for_tenant(db: PgPool, tenant_id: Uuid) -> Self {
+        Self { db, tenant_id }
     }
 }
 
@@ -40,8 +46,10 @@ impl DocumentCatalog for PgDocumentCatalog {
     fn list_document_ids(&self) -> BoxFuture<'_, Result<Vec<String>, JsonRpcError>> {
         Box::pin(async move {
             sqlx::query_scalar::<_, String>(
-                "SELECT DISTINCT document_id FROM document_chunks ORDER BY document_id ASC LIMIT $1",
+                "SELECT DISTINCT document_id FROM document_chunks
+                 WHERE tenant_id = $1 ORDER BY document_id ASC LIMIT $2",
             )
+            .bind(self.tenant_id)
             .bind(MAX_CATALOG_DOCUMENTS)
             .fetch_all(&self.db)
             .await

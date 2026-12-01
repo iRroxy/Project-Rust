@@ -57,6 +57,7 @@ impl AgentMemory {
             let query = state.embeddings.embed_one(prompt).await?;
             let matches = user_memories::recall(
                 &state.db,
+                ai_db::DEFAULT_TENANT_ID,
                 &self.scope_hash,
                 &state.embeddings.embedding_identity(),
                 &query,
@@ -123,6 +124,7 @@ impl AgentMemory {
                 .collect();
             user_memories::archive(
                 &state.db,
+                ai_db::DEFAULT_TENANT_ID,
                 &self.scope_hash,
                 &state.embeddings.embedding_identity(),
                 &records,

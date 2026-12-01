@@ -6,6 +6,8 @@ use uuid::Uuid;
 #[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
 pub struct Conversation {
     pub id: Uuid,
+    #[serde(default)]
+    pub tenant_id: Uuid,
     pub title: Option<String>,
     pub created_at: DateTime<Utc>,
 }

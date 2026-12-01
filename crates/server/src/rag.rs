@@ -22,6 +22,7 @@ use serde::{Deserialize, Serialize};
 use std::{convert::Infallible, sync::Arc};
 use tokio::sync::mpsc;
 use tokio_stream::{Stream, wrappers::ReceiverStream};
+use uuid::Uuid;
 
 /// Default number of RRF-fused candidate chunks passed to [`ContextAssembler`].
 pub const DEFAULT_RAG_TOP_K: usize = 8;
@@ -46,11 +47,16 @@ fn default_rag_rrf_k() -> usize {
 #[derive(Clone)]
 pub struct PgVectorRetriever {
     db: PgPool,
+    tenant_id: Uuid,
 }
 
 impl PgVectorRetriever {
     pub fn new(db: PgPool) -> Self {
-        Self { db }
+        Self::new_for_tenant(db, ai_db::DEFAULT_TENANT_ID)
+    }
+
+    pub fn new_for_tenant(db: PgPool, tenant_id: Uuid) -> Self {
+        Self { db, tenant_id }
     }
 }
 
@@ -62,6 +68,7 @@ impl VectorRetriever for PgVectorRetriever {
         Box::pin(async move {
             let hits = ChunkRepository::search_similar_chunks_filtered(
                 &self.db,
+                self.tenant_id,
                 &params.query_vector,
                 params.limit,
                 params.min_similarity,
@@ -80,11 +87,16 @@ impl VectorRetriever for PgVectorRetriever {
 #[derive(Clone)]
 pub struct PgKeywordRetriever {
     db: PgPool,
+    tenant_id: Uuid,
 }
 
 impl PgKeywordRetriever {
     pub fn new(db: PgPool) -> Self {
-        Self { db }
+        Self::new_for_tenant(db, ai_db::DEFAULT_TENANT_ID)
+    }
+
+    pub fn new_for_tenant(db: PgPool, tenant_id: Uuid) -> Self {
+        Self { db, tenant_id }
     }
 }
 
@@ -96,6 +108,7 @@ impl KeywordRetriever for PgKeywordRetriever {
         Box::pin(async move {
             let hits = ChunkRepository::search_keyword_chunks_filtered(
                 &self.db,
+                self.tenant_id,
                 &params.query_text,
                 params.limit,
                 params.document_id.as_deref(),
