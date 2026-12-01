@@ -107,7 +107,7 @@
     2. 同事务完成事件去重入库、租户套餐升级（`plan_tier` / `rpm_limit`）与 Token 余额 `purchase` 流水到账。
   - **验收 Commit**：`git commit -m "feat(billing): add HMAC-verified idempotent payment webhook handler"`
 
-- [ ] **Day 103：前端配额耗尽/限流交互引导、账本抽屉与套餐升级闭环**
+- [x] **Day 103：前端配额耗尽/限流交互引导、账本抽屉与套餐升级闭环**
   - **10 min 速览**：设计 `402` 余额不足与 `429` 限流冷却倒计时的无打扰 UI 提示与账本明细视图。
   - **30 min 实战**：
     1. 在前端展示实时 Token 余额与账本明细卡片，拦截 `402`/`429` 并显示清晰引导。

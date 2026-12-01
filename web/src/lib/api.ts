@@ -9,10 +9,17 @@ import type {
   ApiErrorResponse,
   ApiKeyRecord,
   AuthResponse,
+  BillingIntentRecord,
+  BillingLedgerParams,
+  BillingSummaryResponse,
+  BillingWebhookPayload,
+  BillingWebhookResponse,
   ChunkDocumentRequest,
   ChunkDocumentResponse,
   Conversation,
   CreateApiKeyResponse,
+  CreateBillingIntentRequest,
+  CreateBillingIntentResponse,
   LoginRequest,
   MeResponse,
   Message,
@@ -20,22 +27,69 @@ import type {
   ModelTier,
   ParseBatchResponse,
   ParseDocumentResponse,
+  QuotaAlertState,
   RagOptions,
+  RateLimitMeta,
   RegisterRequest,
   StreamCitationsPayload,
   StreamDonePayload,
   TechReport,
+  TokenLedgerPage,
 } from "@/types/api";
 import { clearAccessToken, getAccessToken } from "@/lib/auth-storage";
 
 export const API_BASE =
   process.env.NEXT_PUBLIC_API_BASE?.replace(/\/$/, "") || "http://127.0.0.1:3000";
 
+const BILLING_WEBHOOK_PATH = "/api/webhooks/billing";
+
 export class ApiError extends Error {
-  constructor(message: string, readonly status: number, readonly code?: string) {
+  constructor(
+    message: string,
+    readonly status: number,
+    readonly code?: string,
+    readonly retryAfterSecs?: number,
+    readonly rateLimit?: RateLimitMeta,
+  ) {
     super(message);
     this.name = "ApiError";
   }
+}
+
+export function isBillingAlertError(error: unknown): error is ApiError {
+  return error instanceof ApiError && (error.status === 402 || error.status === 429);
+}
+
+type BillingAlertListener = (alert: QuotaAlertState, sessionToken: string | null) => void;
+const billingAlertListeners = new Set<BillingAlertListener>();
+
+export function subscribeBillingAlerts(listener: BillingAlertListener): () => void {
+  billingAlertListeners.add(listener);
+  return () => { billingAlertListeners.delete(listener); };
+}
+
+function parseHeaderInteger(value: string | null): number | undefined {
+  if (value === null || !/^\d+$/.test(value.trim())) return undefined;
+  const number = Number(value);
+  return Number.isSafeInteger(number) ? number : undefined;
+}
+
+function readRateLimitHeaders(headers: Headers, receivedAtMs: number) {
+  const retryAfter = headers.get("Retry-After");
+  const retryDateMs = retryAfter && /^[a-z]{3,9}[, ]/i.test(retryAfter) ? Date.parse(retryAfter) : NaN;
+  const retryAfterSecs = parseHeaderInteger(retryAfter)
+    ?? (Number.isFinite(retryDateMs) ? Math.max(0, Math.ceil((retryDateMs - receivedAtMs) / 1000)) : undefined);
+  const degraded = headers.get("X-RateLimit-Degraded")?.trim().toLowerCase();
+  const rateLimit: RateLimitMeta = {
+    limit: parseHeaderInteger(headers.get("X-RateLimit-Limit")),
+    remaining: parseHeaderInteger(headers.get("X-RateLimit-Remaining")),
+    resetAfterSecs: parseHeaderInteger(headers.get("X-RateLimit-Reset")),
+    degraded: degraded === "true" || degraded === "false" ? degraded === "true" : undefined,
+  };
+  return {
+    retryAfterSecs,
+    rateLimit: Object.values(rateLimit).some((value) => value !== undefined) ? rateLimit : undefined,
+  };
 }
 
 type UnauthorizedHandler = (info: { path: string; hadToken: boolean }) => void;
@@ -62,15 +116,28 @@ async function responseError(
   signal?: AbortSignal | null,
   fallback = "Request failed",
 ): Promise<ApiError> {
+  const receivedAtMs = Date.now();
+  const { retryAfterSecs, rateLimit } = readRateLimitHeaders(res.headers, receivedAtMs);
   const err = (await res.json().catch(() => null)) as ApiErrorResponse | null;
-  // A late failure from an old tenant must not clear the current session.
-  if (res.status === 401 && path !== "/api/auth/login" && path !== "/api/auth/register"
-    && !signal?.aborted && getAccessToken() === sessionToken) {
-    const hadToken = Boolean(getAccessToken());
-    clearAccessToken();
-    unauthorizedHandler?.({ path, hadToken });
+  const message = err?.error?.message || `${fallback}: ${res.status}`;
+  if (!signal?.aborted && getAccessToken() === sessionToken) {
+    if (res.status === 401 && path !== "/api/auth/login" && path !== "/api/auth/register"
+      && path !== BILLING_WEBHOOK_PATH) {
+      clearAccessToken();
+      unauthorizedHandler?.({ path, hadToken: Boolean(sessionToken) });
+    } else if (res.status === 402 || res.status === 429) {
+      const delaySecs = retryAfterSecs ?? rateLimit?.resetAfterSecs;
+      const alert: QuotaAlertState = res.status === 402
+        ? { status: 402, message }
+        : { status: 429, message, rateLimit, retryAtMs: delaySecs === undefined
+          ? undefined
+          : receivedAtMs + delaySecs * 1000 };
+      for (const listener of billingAlertListeners) {
+        listener(alert, sessionToken);
+      }
+    }
   }
-  return new ApiError(err?.error?.message || `${fallback}: ${res.status}`, res.status, err?.error?.code);
+  return new ApiError(message, res.status, err?.error?.code, retryAfterSecs, rateLimit);
 }
 
 export type ModelRoutingOption =
@@ -96,6 +163,58 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   return res.json();
 }
 
+export function isDevBillingWebhookAvailable(): boolean {
+  try {
+    const url = new URL(API_BASE);
+    return ["http:", "https:"].includes(url.protocol)
+      && ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname);
+  } catch {
+    return false;
+  }
+}
+
+async function simulateDevBillingWebhook(
+  intent: Pick<BillingIntentRecord, "id" | "tenant_id" | "package_id">,
+  signal?: AbortSignal,
+): Promise<BillingWebhookResponse> {
+  if (!isDevBillingWebhookAvailable() || !globalThis.crypto?.subtle) {
+    throw new Error("Webhook 模拟需要本地 API 和支持 Web Crypto 的安全上下文。");
+  }
+  const sessionToken = getAccessToken();
+  const payload: BillingWebhookPayload = {
+    event_id: `demo_checkout_${intent.id}`,
+    event_type: "checkout.completed",
+    provider: "demo_checkout",
+    tenant_id: intent.tenant_id,
+    intent_id: intent.id,
+    package_id: intent.package_id,
+  };
+  const body = JSON.stringify(payload);
+  const timestamp = Math.floor(Date.now() / 1000);
+  const encoder = new TextEncoder();
+  const key = await crypto.subtle.importKey(
+    "raw",
+    encoder.encode(process.env.NEXT_PUBLIC_BILLING_WEBHOOK_DEV_SECRET
+      || "dev-only-billing-webhook-secret-change-me-32b"),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"],
+  );
+  const mac = await crypto.subtle.sign("HMAC", key, encoder.encode(`${timestamp}.${body}`));
+  const signature = Array.from(new Uint8Array(mac), (byte) => byte.toString(16).padStart(2, "0")).join("");
+  const response = await fetch(`${API_BASE}${BILLING_WEBHOOK_PATH}`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "X-Billing-Signature": `t=${timestamp},v1=${signature}`,
+    },
+    body,
+    signal,
+  });
+  if (!response.ok) throw await responseError(response, BILLING_WEBHOOK_PATH, sessionToken, signal);
+  return response.json();
+}
+
 export const api = {
   register: (payload: RegisterRequest) =>
     request<AuthResponse>("/api/auth/register", { method: "POST", body: JSON.stringify(payload) }),
@@ -112,6 +231,30 @@ export const api = {
 
   revokeApiKey: (id: string, signal?: AbortSignal) =>
     request<void>(`/api/auth/api-keys/${encodeURIComponent(id)}`, { method: "DELETE", signal }),
+
+  getBillingSummary: (signal?: AbortSignal) =>
+    request<BillingSummaryResponse>("/api/billing/summary", { signal, cache: "no-store" }),
+
+  getBillingLedger: ({ limit = 10, offset = 0, entry_type }: BillingLedgerParams = {}, signal?: AbortSignal) => {
+    const query = new URLSearchParams({ limit: String(limit), offset: String(offset) });
+    if (entry_type) query.set("entry_type", entry_type);
+    return request<TokenLedgerPage>(`/api/billing/ledger?${query}`, { signal, cache: "no-store" });
+  },
+
+  createBillingIntent: (packageId: string, idempotencyKey: string, signal?: AbortSignal) => {
+    const payload: CreateBillingIntentRequest = { package_id: packageId, idempotency_key: idempotencyKey };
+    return request<CreateBillingIntentResponse>("/api/billing/intents", {
+      method: "POST",
+      headers: { "Idempotency-Key": idempotencyKey },
+      body: JSON.stringify(payload),
+      signal,
+    });
+  },
+
+  listBillingIntents: (limit = 20, signal?: AbortSignal) =>
+    request<BillingIntentRecord[]>(`/api/billing/intents?limit=${encodeURIComponent(limit)}`, { signal, cache: "no-store" }),
+
+  simulateDevBillingWebhook,
 
   getAgentRun: (id: string, signal?: AbortSignal) =>
     request<AgentRunSnapshot>(`/api/agent/runs/${encodeURIComponent(id)}`, { signal }),

@@ -25,8 +25,9 @@ import { ScrollArea } from "@/components/ui/scroll-area";
 import { Separator } from "@/components/ui/separator";
 import { ChunkInspector } from "@/components/ChunkInspector";
 import { useAuth } from "@/components/AuthProvider";
+import { QuotaBanner } from "@/components/QuotaBanner";
 import { WorkspaceAuthBar } from "@/components/WorkspaceAuthBar";
-import { api } from "@/lib/api";
+import { api, isBillingAlertError } from "@/lib/api";
 import { getAccessToken } from "@/lib/auth-storage";
 import type {
   CodeSymbol,
@@ -144,7 +145,7 @@ export default function DocumentsPage() {
 }
 
 function DocumentsWorkspace() {
-  const { status, token, isRedirecting } = useAuth();
+  const { status, token, isRedirecting, quotaAlert } = useAuth();
   const ready = status !== "loading" && !isRedirecting;
   const [entries, setEntries] = useState<ParsedEntry[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
@@ -221,7 +222,7 @@ function DocumentsWorkspace() {
         }
       }
     } catch (err: unknown) {
-      if (signal.aborted || getAccessToken() !== token) return;
+      if (signal.aborted || getAccessToken() !== token || isBillingAlertError(err)) return;
       const msg = err instanceof Error ? err.message : String(err);
       setErrorMsg(`解析失败: ${msg}`);
     } finally {
@@ -342,6 +343,8 @@ function DocumentsWorkspace() {
           <WorkspaceAuthBar />
         </div>
       </header>
+
+      {quotaAlert && <div className="shrink-0 px-4 py-2"><QuotaBanner /></div>}
 
       {/* Main Split Content */}
       <div className="flex flex-1 overflow-hidden">

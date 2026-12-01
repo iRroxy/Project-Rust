@@ -4,6 +4,7 @@ import { useCallback, useEffect, useRef, useState, type FormEvent } from "react"
 import Link from "next/link";
 import { ArrowLeft, KeyRound } from "lucide-react";
 import { useAuth } from "@/components/AuthProvider";
+import { QuotaBanner } from "@/components/QuotaBanner";
 import { WorkspaceAuthBar } from "@/components/WorkspaceAuthBar";
 import { Badge } from "@/components/ui/badge";
 import { Button, buttonVariants } from "@/components/ui/button";
@@ -25,6 +26,7 @@ function WorkspaceQuota({ tenant, user, refreshSession }: {
   user: UserRecord | null;
   refreshSession: () => Promise<void>;
 }) {
+  const { openBillingDrawer } = useAuth();
   const [refreshing, setRefreshing] = useState(false);
   const [feedback, setFeedback] = useState<{ message: string; failed?: boolean } | null>(null);
 
@@ -45,9 +47,12 @@ function WorkspaceQuota({ tenant, user, refreshSession }: {
     <Card className="p-4 sm:p-5">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <h2 className="text-sm font-semibold">工作区与配额</h2>
-        <Button type="button" variant="outline" size="sm" disabled={refreshing} onClick={() => void handleRefresh()}>
-          {refreshing ? "刷新中…" : "刷新状态"}
-        </Button>
+        <div className="flex flex-wrap gap-2">
+          <Button type="button" size="sm" aria-haspopup="dialog" onClick={openBillingDrawer}>账单与配额</Button>
+          <Button type="button" variant="outline" size="sm" disabled={refreshing} onClick={() => void handleRefresh()}>
+            {refreshing ? "刷新中…" : "刷新状态"}
+          </Button>
+        </div>
       </div>
       <dl className="grid gap-4 text-sm sm:grid-cols-2 lg:grid-cols-3">
         <div className="min-w-0">
@@ -334,6 +339,7 @@ export default function ApiKeysPage() {
       </header>
 
       <main className="mx-auto w-full max-w-5xl space-y-4 px-4 py-6 sm:px-6">
+        <QuotaBanner />
         {auth.status === "loading" || auth.isRedirecting ? (
           <p role="status" className="text-sm text-muted-foreground">
             {auth.isRedirecting && "正在前往登录页面…"}

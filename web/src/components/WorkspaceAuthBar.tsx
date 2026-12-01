@@ -1,12 +1,13 @@
 "use client";
 
 import Link from "next/link";
+import { Wallet } from "lucide-react";
 import { useAuth } from "@/components/AuthProvider";
 import { Badge } from "@/components/ui/badge";
 import { Button, buttonVariants } from "@/components/ui/button";
 
 export function WorkspaceAuthBar() {
-  const { status, tenant, user, logout, restoreFailed, refreshSession } = useAuth();
+  const { status, tenant, user, logout, restoreFailed, refreshSession, openBillingDrawer } = useAuth();
 
   return (
     <div role="group" className="flex min-w-0 flex-wrap items-center gap-1.5" aria-label="工作区账户">
@@ -15,10 +16,12 @@ export function WorkspaceAuthBar() {
           <span className="max-w-40 truncate px-1 text-xs font-medium" title={tenant.name}>
             {tenant.name}
           </span>
-          <Badge variant="secondary">{tenant.plan_tier.toUpperCase()}</Badge>
-          <Badge variant="outline" className="font-mono tabular-nums">
-            {tenant.token_balance.toLocaleString()} tokens
-          </Badge>
+          <Button type="button" variant="outline" size="sm" aria-haspopup="dialog" onClick={openBillingDrawer}>
+            <Wallet aria-hidden="true" className="size-3.5" />
+            <span className="sr-only">账单与配额</span>
+            <span className="uppercase">{tenant.plan_tier}</span>
+            <span className="font-mono tabular-nums">{tenant.token_balance.toLocaleString("zh-CN")} tokens</span>
+          </Button>
           <Link href="/settings/api-keys" className={buttonVariants({ size: "sm", variant: "ghost" })}>
             API Keys
           </Link>

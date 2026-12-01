@@ -30,8 +30,9 @@ import { CitationDrawer } from "@/components/CitationDrawer";
 import { ToolCallTraceCard } from "@/components/ToolCallTraceCard";
 import { AgentRunPanel } from "@/components/AgentRunPanel";
 import { useAuth } from "@/components/AuthProvider";
+import { QuotaBanner } from "@/components/QuotaBanner";
 import { WorkspaceAuthBar } from "@/components/WorkspaceAuthBar";
-import { api, streamAgentChat, streamConversationChat } from "@/lib/api";
+import { api, isBillingAlertError, streamAgentChat, streamConversationChat } from "@/lib/api";
 import { getAccessToken } from "@/lib/auth-storage";
 import { cn } from "@/lib/utils";
 import { useAgentRuns } from "@/lib/useAgentRuns";
@@ -63,7 +64,7 @@ export default function WorkspacePage() {
 }
 
 function Workspace() {
-  const { status, tenant, token, isRedirecting } = useAuth();
+  const { status, tenant, token, isRedirecting, refreshSession, quotaAlert } = useAuth();
   const ready = status !== "loading" && !isRedirecting;
   const [conversations, setConversations] = useState<Conversation[]>([]);
   const [activeId, setActiveId] = useState<string | null>(null);
@@ -297,6 +298,23 @@ function Workspace() {
     if (!ready || !mutationSignal || getAccessToken() !== token || !prompt || isStreaming
       || isAnalyzing || (agentRunMode && agentRuns.blocksNewRun)) return;
 
+    function syncBalance(signal: AbortSignal) {
+      if (!signal.aborted && getAccessToken() === token) {
+        void refreshSession().catch(() => {
+          // Keep the chat result available if the separate session refresh fails.
+        });
+      }
+    }
+
+    function reportSendError(error: unknown, context: string, signal: AbortSignal) {
+      if (signal.aborted || getAccessToken() !== token) return;
+      if (isBillingAlertError(error)) {
+        if (error.status === 402) syncBalance(signal);
+        return;
+      }
+      setErrorMsg(`${context}: ${error instanceof Error ? error.message : String(error)}`);
+    }
+
     setErrorMsg(null);
     setInput("");
 
@@ -322,8 +340,7 @@ function Workspace() {
         }
       } catch (err: unknown) {
         if (!controller.signal.aborted) {
-          const msg = err instanceof Error ? err.message : String(err);
-          setErrorMsg(`结构化分析失败: ${msg}`);
+          reportSendError(err, "结构化分析失败", controller.signal);
           setInput(prompt);
         }
       } finally {
@@ -455,6 +472,7 @@ function Workspace() {
               );
             },
             onDone: (donePayload) => {
+              syncBalance(controller.signal);
               if (activeIdRef.current !== activeId) return;
               setMessages((prev) =>
                 prev.map((m) =>
@@ -471,7 +489,7 @@ function Workspace() {
             },
             onError: (err) => {
               if (activeIdRef.current !== activeId) return;
-              setErrorMsg(`Agent 执行异常: ${err.message}`);
+              reportSendError(err, "Agent 执行异常", controller.signal);
               if (!receivedAnyDelta && !receivedAnyToolCall) {
                 setMessages((prev) =>
                   prev.filter((m) => m.id !== userMsgId && m.id !== assistantMsgId)
@@ -520,8 +538,7 @@ function Workspace() {
         currentConvId = newConv.id;
       } catch (err: unknown) {
         if (mutationSignal.aborted || getAccessToken() !== token) return;
-        const msg = err instanceof Error ? err.message : String(err);
-        setErrorMsg(`创建会话失败: ${msg}`);
+        reportSendError(err, "创建会话失败", mutationSignal);
         setInput(prompt);
         return;
       }
@@ -587,6 +604,7 @@ function Workspace() {
             );
           },
           onDone: (donePayload) => {
+            syncBalance(controller.signal);
             if (activeIdRef.current !== currentConvId) return;
             const resolvedId = donePayload.message_id || assistantMsgId;
             setMessages((prev) =>
@@ -614,7 +632,7 @@ function Workspace() {
           },
           onError: (err) => {
             if (activeIdRef.current !== currentConvId) return;
-            setErrorMsg(`流式输出异常: ${err.message}`);
+            reportSendError(err, "流式输出异常", controller.signal);
             if (!receivedAnyDelta) {
               setMessages((prev) =>
                 prev.filter((m) => m.id !== userMsgId && m.id !== assistantMsgId)
@@ -645,7 +663,7 @@ function Workspace() {
   const agentRunBlocked = agentRunMode && agentRuns.blocksNewRun;
 
   return (
-    <div className="flex h-screen w-full overflow-hidden bg-background text-foreground">
+    <div className="flex h-dvh w-full overflow-hidden bg-background text-foreground">
       {/* 1. Left Sidebar */}
       <aside className="flex w-64 flex-col border-r bg-muted/20">
         <div className="flex items-center justify-between border-b p-3">
@@ -835,6 +853,8 @@ function Workspace() {
             <WorkspaceAuthBar />
           </div>
         </header>
+
+        {quotaAlert && <div className="shrink-0 px-4 pt-2"><QuotaBanner /></div>}
 
         {/* Messages Scroll Area */}
         <div className="flex-1 overflow-y-auto p-4 sm:p-6">

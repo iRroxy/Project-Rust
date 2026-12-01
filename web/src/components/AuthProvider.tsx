@@ -2,9 +2,10 @@
 
 import { createContext, useCallback, useContext, useEffect, useRef, useState, type ReactNode } from "react";
 import { usePathname, useRouter } from "next/navigation";
-import { api, setUnauthorizedHandler } from "@/lib/api";
+import { BillingDrawer } from "@/components/BillingDrawer";
+import { api, setUnauthorizedHandler, subscribeBillingAlerts } from "@/lib/api";
 import { ACCESS_TOKEN_STORAGE_KEY, clearAccessToken, getAccessToken, setAccessToken } from "@/lib/auth-storage";
-import type { AuthMethod, AuthResponse, LoginRequest, RegisterRequest, TenantRecord, UserRecord } from "@/types/api";
+import type { AuthMethod, AuthResponse, LoginRequest, QuotaAlertState, RegisterRequest, TenantRecord, UserRecord } from "@/types/api";
 
 interface Session {
   status: "loading" | "authenticated" | "anonymous";
@@ -22,6 +23,13 @@ interface AuthContextValue extends Session {
   register: (payload: RegisterRequest) => Promise<void>;
   logout: () => void;
   refreshSession: () => Promise<void>;
+  billingOpen: boolean;
+  openBillingDrawer: () => void;
+  closeBillingDrawer: () => void;
+  quotaAlert: QuotaAlertState | null;
+  dismissQuotaAlert: () => void;
+  billingRevision: number;
+  refreshBilling: (creditConfirmed?: boolean) => Promise<void>;
 }
 
 const emptySession = {
@@ -38,12 +46,26 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [session, setSession] = useState<Session>({ ...emptySession, status: "loading", authRevision: 0 });
   const [redirectFrom, setRedirectFrom] = useState<string | null>(null);
   const [restoreFailed, setRestoreFailed] = useState(false);
+  const [billingDrawerSession, setBillingDrawerSession] = useState<number | null>(null);
+  const [billingRevision, setBillingRevision] = useState(0);
+  const [billingAlert, setBillingAlert] = useState<{ alert: QuotaAlertState; token: string | null } | null>(null);
   const sessionRequest = useRef<AbortController | null>(null);
   const pathname = usePathname();
   const router = useRouter();
+  const billingOpen = billingDrawerSession === session.authRevision;
+  const quotaAlert = billingAlert?.token === session.token ? billingAlert.alert : null;
+
+  const dismissQuotaAlert = useCallback(() => setBillingAlert(null), []);
+  const closeBillingDrawer = useCallback(() => setBillingDrawerSession(null), []);
+
+  function openBillingDrawer() {
+    setBillingDrawerSession(session.authRevision);
+    setBillingRevision((previous) => previous + 1);
+  }
 
   const resetSession = useCallback(() => {
     sessionRequest.current?.abort();
+    setBillingAlert(null);
     setRestoreFailed(false);
     setSession((previous) => ({ ...emptySession, authRevision: previous.authRevision + 1 }));
   }, []);
@@ -65,6 +87,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         authMethod: me.auth_method,
         authRevision: previous.authRevision,
       }));
+      return me;
     } catch (error) {
       if (controller.signal.aborted || token !== getAccessToken()) return;
       if (!restoring) throw error;
@@ -79,6 +102,10 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     setRedirectFrom((previous) => previous === pathname ? previous : null);
   }, [pathname]);
+
+  useEffect(() => subscribeBillingAlerts((alert, token) => {
+    setBillingAlert({ alert, token });
+  }), []);
 
   useEffect(() => {
     setUnauthorizedHandler(() => {
@@ -108,6 +135,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         resetSession();
         return;
       }
+      setBillingAlert(null);
       setSession((previous) => ({
         ...emptySession,
         status: "loading",
@@ -126,6 +154,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   function startSession(response: AuthResponse) {
     setAccessToken(response.access_token);
     sessionRequest.current?.abort();
+    setBillingAlert(null);
     setRedirectFrom(null);
     setRestoreFailed(false);
     setSession((previous) => ({
@@ -158,6 +187,21 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     if (token) await validateSession(token, session.status === "loading");
   }
 
+  async function refreshBilling(creditConfirmed = false) {
+    const { token, tenant } = session;
+    if (token !== getAccessToken()) return;
+    function clearQuotaExhaustion() {
+      setBillingAlert((current) => current?.token === token && current.alert.status === 402 ? null : current);
+    }
+
+    if (creditConfirmed) clearQuotaExhaustion();
+    setBillingRevision((previous) => previous + 1);
+    if (token) {
+      const me = await validateSession(token, false);
+      if (me && tenant && me.tenant.token_balance > tenant.token_balance) clearQuotaExhaustion();
+    }
+  }
+
   return (
     <AuthContext.Provider value={{
       ...session,
@@ -167,8 +211,24 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       register,
       logout,
       refreshSession,
+      billingOpen,
+      openBillingDrawer,
+      closeBillingDrawer,
+      quotaAlert,
+      dismissQuotaAlert,
+      billingRevision,
+      refreshBilling,
     }}>
       {children}
+      <BillingDrawer
+        key={session.authRevision}
+        open={billingOpen}
+        onClose={closeBillingDrawer}
+        token={session.token}
+        canManage={session.user?.role === "owner" || session.user?.role === "admin"}
+        billingRevision={billingRevision}
+        refreshBilling={refreshBilling}
+      />
     </AuthContext.Provider>
   );
 }

@@ -60,6 +60,126 @@ export interface CreateApiKeyResponse {
   key: ApiKeyRecord;
 }
 
+export interface BillingPackageInfo {
+  package_id: string;
+  name: string;
+  description: string;
+  target_plan: string;
+  rpm_limit: number;
+  tokens_to_grant: number;
+  amount_cents: number;
+  currency: string;
+}
+
+export interface TokenLedgerSummary {
+  total_granted: number;
+  total_purchased: number;
+  total_spent: number;
+  ledger_balance_sum: number;
+  total_entries: number;
+  last_activity_at: string | null;
+}
+
+export interface BillingSummaryResponse {
+  tenant_id: string;
+  slug: string;
+  name: string;
+  plan_tier: string;
+  token_balance: number;
+  rpm_limit: number;
+  rate_limit_window_secs: number;
+  ledger_summary: TokenLedgerSummary;
+  reconciled: boolean;
+  plans: BillingPackageInfo[];
+}
+
+export type TokenLedgerEntryType = "grant" | "reserve" | "commit" | "refund" | "purchase" | "adjustment";
+
+export interface TokenLedgerEntry {
+  id: string;
+  tenant_id: string;
+  user_id: string | null;
+  entry_type: TokenLedgerEntryType;
+  delta: number;
+  balance_after: number;
+  reference_id: string | null;
+  metadata: unknown;
+  created_at: string;
+}
+
+export interface BillingLedgerParams {
+  limit?: number;
+  offset?: number;
+  entry_type?: TokenLedgerEntryType;
+}
+
+export interface TokenLedgerPage {
+  items: TokenLedgerEntry[];
+  total: number;
+  limit: number;
+  offset: number;
+  has_more: boolean;
+}
+
+export interface BillingIntentRecord {
+  id: string;
+  tenant_id: string;
+  user_id: string | null;
+  idempotency_key: string;
+  package_id: string;
+  target_plan: string;
+  tokens_to_grant: number;
+  amount_cents: number;
+  currency: string;
+  status: string;
+  completed_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface CreateBillingIntentRequest {
+  package_id: string;
+  idempotency_key: string;
+}
+
+export interface CreateBillingIntentResponse {
+  intent: BillingIntentRecord;
+  replayed: boolean;
+  package: BillingPackageInfo;
+}
+
+export interface BillingWebhookPayload {
+  event_id: string;
+  event_type: "checkout.completed";
+  provider: "demo_checkout";
+  tenant_id: string;
+  intent_id: string;
+  package_id: string;
+}
+
+export interface BillingWebhookResponse {
+  status: "processed" | "duplicate";
+  duplicate: boolean;
+  event_id: string;
+  tenant_id: string;
+  plan_tier: string;
+  rpm_limit: number;
+  token_balance: number;
+  tokens_granted: number;
+  intent_status: string | null;
+}
+
+export interface RateLimitMeta {
+  limit?: number;
+  remaining?: number;
+  resetAfterSecs?: number;
+  degraded?: boolean;
+}
+
+export type QuotaAlertState =
+  | { status: 402; message: string }
+  | { status: 429; message: string; retryAtMs?: number; rateLimit?: RateLimitMeta };
+
 export interface RegisterRequest {
   email: string;
   password: string;
