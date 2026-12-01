@@ -2,8 +2,74 @@ export type ModelTier = "fast" | "reasoning";
 
 export interface Conversation {
   id: string;
+  tenant_id?: string;
   title: string | null;
   created_at: string;
+}
+
+export type TenantRole = "owner" | "admin" | "member";
+export type AuthMethod = "jwt" | "api_key" | "dev_default";
+
+export interface TenantRecord {
+  id: string;
+  slug: string;
+  name: string;
+  plan_tier: string;
+  token_balance: number;
+  rpm_limit: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface UserRecord {
+  id: string;
+  tenant_id: string;
+  email: string;
+  role: TenantRole;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface AuthResponse {
+  access_token: string;
+  token_type: string;
+  expires_in: number;
+  user: UserRecord;
+  tenant: TenantRecord;
+}
+
+export interface MeResponse {
+  auth_method: AuthMethod;
+  tenant: TenantRecord;
+  user?: UserRecord;
+}
+
+export interface ApiKeyRecord {
+  id: string;
+  tenant_id: string;
+  user_id: string;
+  name: string;
+  key_prefix: string;
+  revoked_at: string | null;
+  last_used_at: string | null;
+  created_at: string;
+}
+
+export interface CreateApiKeyResponse {
+  api_key: string;
+  key: ApiKeyRecord;
+}
+
+export interface RegisterRequest {
+  email: string;
+  password: string;
+  workspace_name?: string;
+  slug?: string;
+}
+
+export interface LoginRequest {
+  email: string;
+  password: string;
 }
 
 export interface CitationMeta {

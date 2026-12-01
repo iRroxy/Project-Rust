@@ -52,7 +52,7 @@
     3. 编写 API 级联调测试验证不同租户读取/删除对方资源均返回 `404`/`403`。
   - **验收 Commit**：`git commit -m "feat(server): enforce tenant isolation and RBAC guards across API routes"`
 
-- [ ] **Day 96：Next.js SaaS 鉴权状态、登录/注册页与 API Key 控制台**
+- [x] **Day 96：Next.js SaaS 鉴权状态、登录/注册页与 API Key 控制台**
   - **10 min 速览**：设计前端无刷新 Token/API Key 管理状态与工作台顶部租户切换/额度徽标。
   - **30 min 实战**：
     1. 在 `web/` 新增登录/注册视图与 `Settings -> API Keys` 管理抽屉或页面（支持创建一次性复制、脱敏前缀展示与一键吊销）。

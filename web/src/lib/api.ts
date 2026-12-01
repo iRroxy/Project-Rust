@@ -7,22 +7,71 @@ import type {
   AgentToolCallEvent,
   AgentToolResultEvent,
   ApiErrorResponse,
+  ApiKeyRecord,
+  AuthResponse,
   ChunkDocumentRequest,
   ChunkDocumentResponse,
   Conversation,
+  CreateApiKeyResponse,
+  LoginRequest,
+  MeResponse,
   Message,
   ModelsInfo,
   ModelTier,
   ParseBatchResponse,
   ParseDocumentResponse,
   RagOptions,
+  RegisterRequest,
   StreamCitationsPayload,
   StreamDonePayload,
   TechReport,
 } from "@/types/api";
+import { clearAccessToken, getAccessToken } from "@/lib/auth-storage";
 
-const API_BASE =
+export const API_BASE =
   process.env.NEXT_PUBLIC_API_BASE?.replace(/\/$/, "") || "http://127.0.0.1:3000";
+
+export class ApiError extends Error {
+  constructor(message: string, readonly status: number, readonly code?: string) {
+    super(message);
+    this.name = "ApiError";
+  }
+}
+
+type UnauthorizedHandler = (info: { path: string; hadToken: boolean }) => void;
+let unauthorizedHandler: UnauthorizedHandler | null = null;
+
+export function setUnauthorizedHandler(handler: UnauthorizedHandler | null): void {
+  unauthorizedHandler = handler;
+}
+
+export function buildAuthHeaders(initHeaders?: HeadersInit): Headers {
+  const headers = new Headers(initHeaders);
+  if (!headers.has("Content-Type")) headers.set("Content-Type", "application/json");
+  if (!headers.has("Authorization") && !headers.has("X-API-Key")) {
+    const token = getAccessToken();
+    if (token) headers.set("Authorization", `Bearer ${token}`);
+  }
+  return headers;
+}
+
+async function responseError(
+  res: Response,
+  path: string,
+  sessionToken: string | null,
+  signal?: AbortSignal | null,
+  fallback = "Request failed",
+): Promise<ApiError> {
+  const err = (await res.json().catch(() => null)) as ApiErrorResponse | null;
+  // A late failure from an old tenant must not clear the current session.
+  if (res.status === 401 && path !== "/api/auth/login" && path !== "/api/auth/register"
+    && !signal?.aborted && getAccessToken() === sessionToken) {
+    const hadToken = Boolean(getAccessToken());
+    clearAccessToken();
+    unauthorizedHandler?.({ path, hadToken });
+  }
+  return new ApiError(err?.error?.message || `${fallback}: ${res.status}`, res.status, err?.error?.code);
+}
 
 export type ModelRoutingOption =
   | { tier: ModelTier; model?: never }
@@ -30,25 +79,14 @@ export type ModelRoutingOption =
   | { tier?: undefined; model?: undefined };
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  const sessionToken = getAccessToken();
   const res = await fetch(`${API_BASE}${path}`, {
     ...init,
-    headers: {
-      "Content-Type": "application/json",
-      ...(init?.headers || {}),
-    },
+    headers: buildAuthHeaders(init?.headers),
   });
 
   if (!res.ok) {
-    let message = `Request failed: ${res.status}`;
-    try {
-      const err = (await res.json()) as Partial<ApiErrorResponse>;
-      if (err?.error?.message) {
-        message = err.error.message;
-      }
-    } catch {
-      // fallback to status code message
-    }
-    throw new Error(message);
+    throw await responseError(res, path, sessionToken, init?.signal);
   }
 
   if (res.status === 204) {
@@ -59,6 +97,22 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 }
 
 export const api = {
+  register: (payload: RegisterRequest) =>
+    request<AuthResponse>("/api/auth/register", { method: "POST", body: JSON.stringify(payload) }),
+
+  login: (payload: LoginRequest) =>
+    request<AuthResponse>("/api/auth/login", { method: "POST", body: JSON.stringify(payload) }),
+
+  me: (signal?: AbortSignal) => request<MeResponse>("/api/auth/me", { signal }),
+
+  listApiKeys: (signal?: AbortSignal) => request<ApiKeyRecord[]>("/api/auth/api-keys", { signal }),
+
+  createApiKey: (name: string, signal?: AbortSignal) =>
+    request<CreateApiKeyResponse>("/api/auth/api-keys", { method: "POST", body: JSON.stringify({ name }), signal }),
+
+  revokeApiKey: (id: string, signal?: AbortSignal) =>
+    request<void>(`/api/auth/api-keys/${encodeURIComponent(id)}`, { method: "DELETE", signal }),
+
   getAgentRun: (id: string, signal?: AbortSignal) =>
     request<AgentRunSnapshot>(`/api/agent/runs/${encodeURIComponent(id)}`, { signal }),
 
@@ -79,15 +133,17 @@ export const api = {
   listConversations: (signal?: AbortSignal) =>
     request<Conversation[]>("/api/conversations", { signal }),
 
-  createConversation: (title?: string) =>
+  createConversation: (title?: string, signal?: AbortSignal) =>
     request<Conversation>("/api/conversations", {
       method: "POST",
       body: JSON.stringify({ title: title?.trim() || undefined }),
+      signal,
     }),
 
-  deleteConversation: (id: string) =>
+  deleteConversation: (id: string, signal?: AbortSignal) =>
     request<void>(`/api/conversations/${id}`, {
       method: "DELETE",
+      signal,
     }),
 
   listMessages: (conversationId: string, limit = 50, signal?: AbortSignal) =>
@@ -177,7 +233,7 @@ export async function streamConversationChat(
   options: StreamChatOptions,
   callbacks: StreamChatCallbacks
 ): Promise<void> {
-  const url = `${API_BASE}/api/conversations/${conversationId}/chat/stream`;
+  const path = `/api/conversations/${conversationId}/chat/stream`;
   const body = {
     prompt,
     ...(options.tier ? { tier: options.tier } : {}),
@@ -188,7 +244,7 @@ export async function streamConversationChat(
 
   let receivedTerminalEvent = false;
   await postAndConsumeSse(
-    url,
+    path,
     body,
     options.signal,
     () => receivedTerminalEvent,
@@ -265,7 +321,7 @@ export async function streamAgentChat(
   options: StreamAgentOptions,
   callbacks: StreamAgentCallbacks
 ): Promise<void> {
-  const url = `${API_BASE}/api/agent/chat/stream`;
+  const path = "/api/agent/chat/stream";
   const body = {
     prompt,
     ...(options.tier ? { tier: options.tier } : {}),
@@ -281,7 +337,7 @@ export async function streamAgentChat(
 
   let receivedTerminalEvent = false;
   await postAndConsumeSse(
-    url,
+    path,
     body,
     options.signal,
     () => receivedTerminalEvent,
@@ -350,7 +406,7 @@ export async function streamAgentRun(
 ): Promise<void> {
   let terminal = false;
   await postAndConsumeSse(
-    `${API_BASE}/api/agent/runs/stream`,
+    "/api/agent/runs/stream",
     { goal, tier },
     signal,
     () => terminal,
@@ -405,18 +461,19 @@ function parseSseErrorMessage(data: string): string {
 }
 
 async function postAndConsumeSse(
-  url: string,
+  path: string,
   payload: unknown,
   signal: AbortSignal | undefined,
   didTerminate: () => boolean,
   onError: (error: Error) => void,
   dispatchBlock: (eventBlock: string) => boolean
 ): Promise<void> {
+  const sessionToken = getAccessToken();
   let response: Response;
   try {
-    response = await fetch(url, {
+    response = await fetch(`${API_BASE}${path}`, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: buildAuthHeaders(),
       body: JSON.stringify(payload),
       signal,
     });
@@ -428,14 +485,7 @@ async function postAndConsumeSse(
   }
 
   if (!response.ok) {
-    let message = `Stream request failed: ${response.status}`;
-    try {
-      const err = (await response.json()) as Partial<ApiErrorResponse>;
-      if (err?.error?.message) message = err.error.message;
-    } catch {
-      // ignore
-    }
-    const error = new Error(message);
+    const error = await responseError(response, path, sessionToken, signal, "Stream request failed");
     onError(error);
     throw error;
   }

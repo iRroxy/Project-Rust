@@ -79,9 +79,11 @@ function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-export function useAgentRuns(conversationId: string | null) {
+export function useAgentRuns(conversationId: string | null, tenantId: string | undefined, ready: boolean) {
   const key = conversationId ?? "scratch";
-  const storageKey = `project-rust:agent-run:${key}`;
+  const storageKey = tenantId
+    ? `project-rust:agent-run:${tenantId}:${key}`
+    : `project-rust:agent-run:${key}`;
   const [runs, setRuns] = useState<Record<string, AgentRunView>>({});
   const requests = useRef(new Map<string, AbortController>());
   const run: AgentRunView | undefined = runs[key];
@@ -96,7 +98,7 @@ export function useAgentRuns(conversationId: string | null) {
   }, []);
 
   useEffect(() => {
-    if (hasRun) return;
+    if (!ready || hasRun) return;
     let saved: { id?: string; tier?: ModelTier } | null;
     try {
       saved = JSON.parse(sessionStorage.getItem(storageKey) ?? "null");
@@ -116,7 +118,7 @@ export function useAgentRuns(conversationId: string | null) {
       // Session storage may refer to a database that was reset between visits.
     });
     return () => controller.abort();
-  }, [hasRun, key, storageKey]);
+  }, [hasRun, key, ready, storageKey]);
 
   function update(change: (previous: AgentRunView) => AgentRunView) {
     setRuns((previous) => previous[key] ? { ...previous, [key]: change(previous[key]) } : previous);

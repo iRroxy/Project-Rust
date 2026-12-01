@@ -18,6 +18,7 @@ import {
   BookOpen,
   Wrench,
   GitBranch,
+  KeyRound,
 } from "lucide-react";
 import { Button, buttonVariants } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
@@ -28,7 +29,10 @@ import { TechReportCard } from "@/components/TechReportCard";
 import { CitationDrawer } from "@/components/CitationDrawer";
 import { ToolCallTraceCard } from "@/components/ToolCallTraceCard";
 import { AgentRunPanel } from "@/components/AgentRunPanel";
+import { useAuth } from "@/components/AuthProvider";
+import { WorkspaceAuthBar } from "@/components/WorkspaceAuthBar";
 import { api, streamAgentChat, streamConversationChat } from "@/lib/api";
+import { getAccessToken } from "@/lib/auth-storage";
 import { cn } from "@/lib/utils";
 import { useAgentRuns } from "@/lib/useAgentRuns";
 import type {
@@ -53,6 +57,14 @@ interface CitationDrawerState {
 type WorkspaceMode = "chat" | "analysis" | "rag" | "tools" | "agent";
 
 export default function WorkspacePage() {
+  const { authRevision } = useAuth();
+  // Reset all tenant-bound state in the same render as a session change.
+  return <Workspace key={authRevision} />;
+}
+
+function Workspace() {
+  const { status, tenant, token, isRedirecting } = useAuth();
+  const ready = status !== "loading" && !isRedirecting;
   const [conversations, setConversations] = useState<Conversation[]>([]);
   const [activeId, setActiveId] = useState<string | null>(null);
   const [messages, setMessages] = useState<Message[]>([]);
@@ -64,7 +76,7 @@ export default function WorkspacePage() {
   const ragMode = mode === "rag";
   const agentMode = mode === "tools";
   const agentRunMode = mode === "agent";
-  const agentRuns = useAgentRuns(activeId);
+  const agentRuns = useAgentRuns(activeId, tenant?.id, ready);
 
   const [isStreaming, setIsStreaming] = useState(false);
   const [isAnalyzing, setIsAnalyzing] = useState(false);
@@ -75,6 +87,7 @@ export default function WorkspacePage() {
   const streamAbortRef = useRef<AbortController | null>(null);
   const messagesAbortRef = useRef<AbortController | null>(null);
   const analyzeAbortRef = useRef<AbortController | null>(null);
+  const conversationMutationRef = useRef<AbortController | null>(null);
   const skipNextLoadIdRef = useRef<string | null>(null);
   const activeIdRef = useRef<string | null>(null);
   const messagesEndRef = useRef<HTMLDivElement>(null);
@@ -111,27 +124,28 @@ export default function WorkspacePage() {
     }
   }, []);
 
-  const abortActiveRequests = useCallback(() => {
+  const abortActiveRequests = useCallback((resetUi = true) => {
     if (streamAbortRef.current) {
       streamAbortRef.current.abort();
       streamAbortRef.current = null;
-      setIsStreaming(false);
+      if (resetUi) setIsStreaming(false);
     }
     if (analyzeAbortRef.current) {
       analyzeAbortRef.current.abort();
       analyzeAbortRef.current = null;
-      setIsAnalyzing(false);
+      if (resetUi) setIsAnalyzing(false);
     }
   }, []);
 
-  // Abort all in-flight streams/fetches when unmounting
   useEffect(() => {
+    const controller = new AbortController();
+    conversationMutationRef.current = controller;
     return () => {
-      streamAbortRef.current?.abort();
+      abortActiveRequests(false);
       messagesAbortRef.current?.abort();
-      analyzeAbortRef.current?.abort();
+      controller.abort();
     };
-  }, []);
+  }, [abortActiveRequests]);
 
   // Auto-scroll to bottom
   const scrollToBottom = () => {
@@ -176,8 +190,8 @@ export default function WorkspacePage() {
     }
   }, []);
 
-  // Load models metadata and conversation list on mount
   useEffect(() => {
+    if (!ready) return;
     const controller = new AbortController();
     api
       .getModels(controller.signal)
@@ -194,7 +208,7 @@ export default function WorkspacePage() {
 
     void loadConversations(controller.signal);
     return () => controller.abort();
-  }, [loadConversations]);
+  }, [loadConversations, ready]);
 
   // When active conversation changes, load its message history (unless just auto-created)
   useEffect(() => {
@@ -214,10 +228,13 @@ export default function WorkspacePage() {
   };
 
   const handleNewConversation = async () => {
+    const signal = conversationMutationRef.current?.signal;
+    if (!ready || !signal || getAccessToken() !== token) return;
     abortActiveRequests();
     try {
       setErrorMsg(null);
-      const conv = await api.createConversation();
+      const conv = await api.createConversation(undefined, signal);
+      if (signal.aborted || getAccessToken() !== token) return;
       skipNextLoadIdRef.current = conv.id;
       setConversations((prev) => [conv, ...prev]);
       setActiveId(conv.id);
@@ -225,6 +242,7 @@ export default function WorkspacePage() {
       setStructuredReport(null);
       setDrawerState(null);
     } catch (err: unknown) {
+      if (signal.aborted || getAccessToken() !== token) return;
       const msg = err instanceof Error ? err.message : String(err);
       setErrorMsg(`创建新会话失败: ${msg}`);
     }
@@ -232,11 +250,14 @@ export default function WorkspacePage() {
 
   const handleDeleteConversation = async (e: React.MouseEvent, convId: string) => {
     e.stopPropagation();
+    const signal = conversationMutationRef.current?.signal;
+    if (!ready || !signal || getAccessToken() !== token) return;
     if (activeIdRef.current === convId) {
       abortActiveRequests();
     }
     try {
-      await api.deleteConversation(convId);
+      await api.deleteConversation(convId, signal);
+      if (signal.aborted || getAccessToken() !== token) return;
       let nextActive: string | null | undefined;
       setConversations((prev) => {
         const updated = prev.filter((c) => c.id !== convId);
@@ -254,6 +275,7 @@ export default function WorkspacePage() {
         }
       }
     } catch (err: unknown) {
+      if (signal.aborted || getAccessToken() !== token) return;
       const msg = err instanceof Error ? err.message : String(err);
       setErrorMsg(`删除会话失败: ${msg}`);
     }
@@ -271,7 +293,9 @@ export default function WorkspacePage() {
 
   const handleSend = async () => {
     const prompt = input.trim();
-    if (!prompt || isStreaming || isAnalyzing || (agentRunMode && agentRuns.blocksNewRun)) return;
+    const mutationSignal = conversationMutationRef.current?.signal;
+    if (!ready || !mutationSignal || getAccessToken() !== token || !prompt || isStreaming
+      || isAnalyzing || (agentRunMode && agentRuns.blocksNewRun)) return;
 
     setErrorMsg(null);
     setInput("");
@@ -486,7 +510,8 @@ export default function WorkspacePage() {
     if (!currentConvId) {
       try {
         const title = prompt.length > 20 ? prompt.slice(0, 20) + "..." : prompt;
-        const newConv = await api.createConversation(title);
+        const newConv = await api.createConversation(title, mutationSignal);
+        if (mutationSignal.aborted || getAccessToken() !== token) return;
         // Prevent the activeId useEffect from racing with the optimistic bubbles & SSE stream
         skipNextLoadIdRef.current = newConv.id;
         activeIdRef.current = newConv.id;
@@ -494,6 +519,7 @@ export default function WorkspacePage() {
         setActiveId(newConv.id);
         currentConvId = newConv.id;
       } catch (err: unknown) {
+        if (mutationSignal.aborted || getAccessToken() !== token) return;
         const msg = err instanceof Error ? err.message : String(err);
         setErrorMsg(`创建会话失败: ${msg}`);
         setInput(prompt);
@@ -631,6 +657,7 @@ export default function WorkspacePage() {
             size="sm"
             variant="outline"
             className="h-8 gap-1 px-2 text-xs"
+            disabled={!ready}
             onClick={handleNewConversation}
           >
             <Plus className="h-3.5 w-3.5" />
@@ -680,8 +707,7 @@ export default function WorkspacePage() {
           )}
         </ScrollArea>
 
-        {/* Navigation to AST Document Parser */}
-        <div className="border-t p-2">
+        <nav aria-label="工作台导航" className="space-y-1 border-t p-2">
           <Link
             href="/documents"
             className={cn(
@@ -692,7 +718,17 @@ export default function WorkspacePage() {
             <FileCode2 className="h-3.5 w-3.5 text-primary" />
             <span>文档与代码 AST 解析</span>
           </Link>
-        </div>
+          <Link
+            href="/settings/api-keys"
+            className={cn(
+              buttonVariants({ size: "sm", variant: "ghost" }),
+              "w-full justify-start gap-2 text-xs text-muted-foreground hover:text-foreground"
+            )}
+          >
+            <KeyRound className="h-3.5 w-3.5 text-primary" />
+            <span>API Keys 与租户设置</span>
+          </Link>
+        </nav>
 
         {/* Engine status banner */}
         <div className="border-t p-3 text-[11px] text-muted-foreground">
@@ -794,6 +830,9 @@ export default function WorkspacePage() {
               <Sparkles className="h-3 w-3 text-amber-500" />
               <span>{deepAnalysisMode ? "深度分析卡片 [开]" : "深度分析模式"}</span>
             </Button>
+          </div>
+          <div className="ml-auto min-w-0">
+            <WorkspaceAuthBar />
           </div>
         </header>
 
@@ -1011,7 +1050,7 @@ export default function WorkspacePage() {
                     <Button
                       type="submit"
                       size="sm"
-                      disabled={!input.trim() || isAnalyzing || agentRunBlocked}
+                      disabled={!ready || !input.trim() || isAnalyzing || agentRunBlocked}
                       className="h-7 gap-1 px-3 text-xs"
                     >
                       <Send className="h-3 w-3" />

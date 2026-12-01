@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState, useRef } from "react";
+import React, { useEffect, useState, useRef } from "react";
 import Link from "next/link";
 import {
   ArrowLeft,
@@ -24,7 +24,10 @@ import { Card } from "@/components/ui/card";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Separator } from "@/components/ui/separator";
 import { ChunkInspector } from "@/components/ChunkInspector";
+import { useAuth } from "@/components/AuthProvider";
+import { WorkspaceAuthBar } from "@/components/WorkspaceAuthBar";
 import { api } from "@/lib/api";
+import { getAccessToken } from "@/lib/auth-storage";
 import type {
   CodeSymbol,
   DocumentFingerprint,
@@ -136,6 +139,13 @@ function formatBytes(bytes: number): string {
 }
 
 export default function DocumentsPage() {
+  const { authRevision } = useAuth();
+  return <DocumentsWorkspace key={authRevision} />;
+}
+
+function DocumentsWorkspace() {
+  const { status, token, isRedirecting } = useAuth();
+  const ready = status !== "loading" && !isRedirecting;
   const [entries, setEntries] = useState<ParsedEntry[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [activeTab, setActiveTab] = useState<InspectorTab>("chunks");
@@ -146,19 +156,29 @@ export default function DocumentsPage() {
   const [batchStats, setBatchStats] = useState<{ count: number; elapsedMs: number } | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const requestRef = useRef<AbortController | null>(null);
   const selectedEntry = entries.find((e) => e.id === selectedId) ?? entries[0] ?? null;
+  const controlsDisabled = !ready || isParsing;
+
+  useEffect(() => {
+    const controller = new AbortController();
+    requestRef.current = controller;
+    return () => controller.abort();
+  }, []);
 
   const parseFilesPayload = async (
     files: Array<{ filename: string; content: string }>,
     skippedReasons: string[] = []
   ) => {
-    if (files.length === 0 || isParsing) return;
+    const signal = requestRef.current?.signal;
+    if (files.length === 0 || controlsDisabled || !signal || signal.aborted || getAccessToken() !== token) return;
     setIsParsing(true);
     setErrorMsg(null);
 
     try {
       if (files.length === 1) {
-        const res = await api.parseDocument(files[0].filename, files[0].content);
+        const res = await api.parseDocument(files[0].filename, files[0].content, signal);
+        if (signal.aborted || getAccessToken() !== token) return;
         const newEntry: ParsedEntry = {
           id: `${res.document.path}-${Date.now()}`,
           rawContent: files[0].content,
@@ -173,7 +193,8 @@ export default function DocumentsPage() {
           setErrorMsg(`部分文件跳过 (${skippedReasons.length}): ${skippedReasons.join("; ")}`);
         }
       } else {
-        const res = await api.parseDocumentsBatch(files);
+        const res = await api.parseDocumentsBatch(files, signal);
+        if (signal.aborted || getAccessToken() !== token) return;
         const contentMap = new Map(
           files.map((f) => [f.filename.trim().replace(/\\/g, "/"), f.content])
         );
@@ -200,15 +221,16 @@ export default function DocumentsPage() {
         }
       }
     } catch (err: unknown) {
+      if (signal.aborted || getAccessToken() !== token) return;
       const msg = err instanceof Error ? err.message : String(err);
       setErrorMsg(`解析失败: ${msg}`);
     } finally {
-      setIsParsing(false);
+      if (!signal.aborted) setIsParsing(false);
     }
   };
 
   const handleFileList = async (fileList: FileList | null) => {
-    if (!fileList || fileList.length === 0 || isParsing) return;
+    if (!fileList || fileList.length === 0 || controlsDisabled) return;
 
     const rawFiles = Array.from(fileList);
     if (rawFiles.length > MAX_BATCH_FILES) {
@@ -252,7 +274,7 @@ export default function DocumentsPage() {
   const handleDrop = async (e: React.DragEvent<HTMLDivElement>) => {
     e.preventDefault();
     setIsDragging(false);
-    if (isParsing) return;
+    if (controlsDisabled) return;
     await handleFileList(e.dataTransfer.files);
   };
 
@@ -267,8 +289,8 @@ export default function DocumentsPage() {
   return (
     <div className="flex h-screen w-full flex-col overflow-hidden bg-background text-foreground">
       {/* Top Header */}
-      <header className="flex h-13 shrink-0 items-center justify-between border-b px-4">
-        <div className="flex items-center gap-3">
+      <header className="flex min-h-13 shrink-0 flex-wrap items-center justify-between gap-2 border-b px-4 py-1.5">
+        <div className="flex flex-wrap items-center gap-3">
           <Link
             href="/"
             className={buttonVariants({
@@ -290,7 +312,7 @@ export default function DocumentsPage() {
           </Badge>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex min-w-0 flex-wrap items-center gap-2">
           {batchStats && (
             <Badge variant="outline" className="gap-1 font-mono text-[11px] tabular-nums">
               <Clock className="h-3 w-3 text-emerald-500" />
@@ -303,7 +325,7 @@ export default function DocumentsPage() {
             size="sm"
             variant="outline"
             className="h-8 text-xs"
-            disabled={isParsing}
+            disabled={controlsDisabled}
             onClick={() => void parseFilesPayload([SAMPLE_RUST])}
           >
             加载 Rust 示例
@@ -312,11 +334,12 @@ export default function DocumentsPage() {
             size="sm"
             variant="outline"
             className="h-8 text-xs"
-            disabled={isParsing}
+            disabled={controlsDisabled}
             onClick={() => void parseFilesPayload([SAMPLE_MARKDOWN])}
           >
             加载 Markdown 示例
           </Button>
+          <WorkspaceAuthBar />
         </div>
       </header>
 
@@ -327,30 +350,30 @@ export default function DocumentsPage() {
           <div className="p-3">
             <div
               role="button"
-              tabIndex={isParsing ? -1 : 0}
-              aria-disabled={isParsing}
+              tabIndex={controlsDisabled ? -1 : 0}
+              aria-disabled={controlsDisabled}
               aria-label="上传代码或文档文件"
               onDragOver={(e) => {
                 e.preventDefault();
-                if (!isParsing) {
+                if (!controlsDisabled) {
                   setIsDragging(true);
                 }
               }}
               onDragLeave={() => setIsDragging(false)}
               onDrop={handleDrop}
               onClick={() => {
-                if (!isParsing) {
+                if (!controlsDisabled) {
                   fileInputRef.current?.click();
                 }
               }}
               onKeyDown={(e) => {
-                if (!isParsing && (e.key === "Enter" || e.key === " ")) {
+                if (!controlsDisabled && (e.key === "Enter" || e.key === " ")) {
                   e.preventDefault();
                   fileInputRef.current?.click();
                 }
               }}
               className={`flex flex-col items-center justify-center rounded-lg border-2 border-dashed p-5 text-center transition-colors ${
-                isParsing
+                controlsDisabled
                   ? "cursor-not-allowed border-muted-foreground/20 opacity-60"
                   : isDragging
                     ? "cursor-pointer border-primary bg-primary/5"
@@ -368,7 +391,7 @@ export default function DocumentsPage() {
                 ref={fileInputRef}
                 type="file"
                 multiple
-                disabled={isParsing}
+                disabled={controlsDisabled}
                 accept=".md,.mdx,.markdown,.txt,.rs,.ts,.tsx,.py"
                 className="hidden"
                 onChange={(e) => {
