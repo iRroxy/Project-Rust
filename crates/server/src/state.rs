@@ -2,6 +2,7 @@ use crate::{
     error::{AppError, AppResult},
     rag::build_pg_hybrid_search,
     rate_limit::{RateLimitConfig, build_rate_limiter},
+    telemetry::{LlmEndpoint, LlmRequest, TelemetryConfig, TelemetryRegistry},
 };
 use ai_core::{
     BatchEmbeddingConfig, BatchEmbeddingPipeline, ContextAssembler, DEFAULT_RERANK_API_BASE,
@@ -225,6 +226,7 @@ pub struct AppConfig {
     pub reranker: RerankerConfig,
     pub rate_limit: RateLimitConfig,
     pub billing: BillingConfig,
+    pub telemetry: TelemetryConfig,
     pub database_url: String,
 }
 
@@ -259,6 +261,7 @@ impl fmt::Debug for AppConfig {
             .field("reranker", &self.reranker)
             .field("rate_limit", &self.rate_limit)
             .field("billing", &self.billing)
+            .field("telemetry", &self.telemetry)
             .field("database_url", &"[REDACTED]")
             .finish()
     }
@@ -335,6 +338,9 @@ impl AppConfig {
             reranker,
             rate_limit: RateLimitConfig::from_env(),
             billing: BillingConfig::from_env(),
+            telemetry: TelemetryConfig {
+                metrics_auth_token: env_non_empty("METRICS_AUTH_TOKEN"),
+            },
             database_url,
         }
     }
@@ -387,6 +393,7 @@ pub struct ModelsInfo {
 #[derive(Clone)]
 pub struct AppState {
     pub config: Arc<AppConfig>,
+    pub telemetry: Arc<TelemetryRegistry>,
     pub llm: Arc<dyn ModelProvider>,
     pub embeddings: Arc<dyn EmbeddingProvider>,
     pub embedding_pipeline: BatchEmbeddingPipeline,
@@ -605,6 +612,7 @@ impl AppState {
         Self {
             rate_limiter: build_rate_limiter(&config.rate_limit),
             config: Arc::new(config),
+            telemetry: Arc::new(TelemetryRegistry::default()),
             llm: Arc::new(router),
             embeddings,
             embedding_pipeline,
@@ -652,6 +660,7 @@ impl AppState {
         Self {
             rate_limiter: build_rate_limiter(&config.rate_limit),
             config: Arc::new(config),
+            telemetry: Arc::new(TelemetryRegistry::default()),
             llm,
             embeddings,
             embedding_pipeline,
@@ -758,6 +767,23 @@ impl AppState {
         &self.models
     }
 
+    pub fn start_llm_request(
+        &self,
+        endpoint: LlmEndpoint,
+        selection: ModelSelection<'_>,
+    ) -> LlmRequest {
+        let tier = match selection {
+            ModelSelection::Tier(tier) => tier,
+            ModelSelection::Model(model)
+                if self.models.tiers.reasoning.as_deref() == Some(model) =>
+            {
+                ModelTier::Reasoning
+            }
+            _ => self.models.default_tier,
+        };
+        self.telemetry.start_llm(endpoint, tier)
+    }
+
     pub fn resolve_model_selection<'a>(
         &self,
         tier: Option<ModelTier>,
@@ -804,7 +830,7 @@ mod tests {
 
     #[test]
     fn app_config_debug_redacts_secrets() {
-        let cfg = AppConfig {
+        let mut cfg = AppConfig {
             app_env: "production".to_string(),
             host: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
             port: 3000,
@@ -836,8 +862,10 @@ mod tests {
                 webhook_secret: Some("billing-webhook-private-signing-key".to_string()),
                 ..BillingConfig::default()
             },
+            telemetry: TelemetryConfig::default(),
             database_url: "postgres://user:dbpass@localhost:5432/db".to_string(),
         };
+        cfg.telemetry.metrics_auth_token = Some("private-metrics-scrape-token".to_string());
         let rendered = format!("{cfg:?}");
         assert!(!rendered.contains("sk-super-secret"));
         assert!(!rendered.contains("sk-reasoning-secret"));
@@ -850,6 +878,8 @@ mod tests {
         assert!(!rendered.contains("billing-webhook-private-signing-key"));
         assert!(rendered.contains("redis_url: Some(\"[REDACTED]\")"));
         assert!(rendered.contains("webhook_secret: Some(\"[REDACTED]\")"));
+        assert!(!rendered.contains("private-metrics-scrape-token"));
+        assert!(rendered.contains("metrics_auth_token: Some(\"[REDACTED]\")"));
         assert!(rendered.contains("[REDACTED]"));
     }
 
@@ -898,6 +928,7 @@ mod tests {
                 reranker: RerankerConfig::default(),
                 rate_limit: crate::rate_limit::RateLimitConfig::default(),
                 billing: crate::state::BillingConfig::default(),
+                telemetry: crate::telemetry::TelemetryConfig::default(),
                 database_url: String::new(),
             },
             db,
@@ -967,6 +998,7 @@ mod tests {
                 reranker: RerankerConfig::default(),
                 rate_limit: crate::rate_limit::RateLimitConfig::default(),
                 billing: crate::state::BillingConfig::default(),
+                telemetry: crate::telemetry::TelemetryConfig::default(),
                 database_url: String::new(),
             },
             db,

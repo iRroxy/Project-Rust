@@ -1,8 +1,10 @@
 use crate::{
     auth::TenantContext,
+    billing::count_tokens,
     error::{AppError, AppResult},
     state::AppState,
     stream::{send_reply_error, stream_reply},
+    telemetry::{LlmEndpoint, LlmOutcome},
 };
 use ai_core::{
     CitationMeta, ContextAssembler, DEFAULT_RRF_K, EmbeddingProvider, HybridSearchError,
@@ -361,6 +363,7 @@ pub async fn retrieve_and_assemble_context<'history, 'text>(
         .hybrid_search_for_tenant(tenant_id)
         .search_rrf_with_rerank(search_req, options.rrf_k, options.top_k, options.rerank)
         .await?;
+    state.telemetry.observe_rag(&search_result);
 
     let (history, assembled) = assembler
         .assemble_with_history(query, prior_history, &search_result.hits)
@@ -417,6 +420,13 @@ pub fn rag_chat_messages<'a>(
         content: prompt,
     });
     messages
+}
+
+pub fn count_chat_input(messages: &[ChatMessage<'_>]) -> i64 {
+    messages
+        .iter()
+        .map(|message| count_tokens(message.content))
+        .sum()
 }
 
 /// Extract unique 1-based inline footnote citation indices (`[^1]`, `[^2]`, ...) from text
@@ -521,15 +531,35 @@ pub async fn rag_chat_stream(
         retrieve_and_assemble_context(&state, ctx.tenant_id, prompt, &prior_history, &payload.rag)
             .await?;
     let llm_messages = rag_chat_messages(&system_prompt, history, prompt);
-    let stream = state.llm.chat_stream(&llm_messages, selection).await?;
+    let input_tokens = count_chat_input(&llm_messages);
+    let mut metrics = state.start_llm_request(LlmEndpoint::RagChatStream, selection);
+    let stream = match state.llm.chat_stream(&llm_messages, selection).await {
+        Ok(stream) => stream,
+        Err(error) => {
+            metrics.finish(LlmOutcome::Error, input_tokens, 0);
+            return Err(error.into());
+        }
+    };
 
     let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(16);
 
     tokio::spawn(async move {
         let result: anyhow::Result<()> = async {
-            let event = Event::default().event("citations").json_data(&packet)?;
-            let (full_response, completed) = stream_reply(&tx, stream, Some(event)).await?;
-            if !completed {
+            let mut full_response = String::new();
+            let streamed = async {
+                let event = Event::default().event("citations").json_data(&packet)?;
+                stream_reply(&tx, stream, Some(event), &mut full_response, || {
+                    metrics.first_token();
+                })
+                .await
+            }
+            .await;
+            metrics.finish(
+                LlmOutcome::from_stream(&streamed),
+                input_tokens,
+                count_tokens(&full_response),
+            );
+            if !streamed? {
                 return Ok(());
             }
 
@@ -554,7 +584,7 @@ pub async fn rag_chat_stream(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::{
         build_app,
@@ -605,7 +635,7 @@ mod tests {
         }
     }
 
-    fn sample_chunk(
+    pub(crate) fn sample_chunk(
         id: &str,
         doc: &str,
         chunk_index: i32,
@@ -646,6 +676,7 @@ mod tests {
             reranker: crate::state::RerankerConfig::default(),
             rate_limit: crate::rate_limit::RateLimitConfig::default(),
             billing: crate::state::BillingConfig::default(),
+            telemetry: crate::telemetry::TelemetryConfig::default(),
             database_url: "postgres://test:test@localhost:5432/test".to_string(),
         }
     }
@@ -698,7 +729,7 @@ mod tests {
         }
     }
 
-    async fn spawn_rag_test_app(
+    pub(crate) async fn spawn_rag_test_app(
         sse_body: &'static str,
         vector_hits: Vec<RetrievedChunk>,
         keyword_hits: Vec<RetrievedChunk>,
@@ -730,7 +761,8 @@ mod tests {
             Arc::new(MockEmbeddingProvider::new(ai_db::EMBEDDING_DIMENSIONS)),
             Arc::new(StaticVectorRetriever { hits: vector_hits }),
             Arc::new(StaticKeywordRetriever { hits: keyword_hits }),
-        );
+        )
+        .with_reranker(Arc::new(ai_core::LocalLexicalReranker::new()));
         let db = ai_db::connect_lazy("postgres://test:test@localhost:5432/test").unwrap();
         let mut state = AppState::new(
             test_config(format!("http://{addr}"), "test-rag-key".to_string()),

@@ -14,28 +14,35 @@ pub async fn stream_reply(
     tx: &EventSender,
     mut upstream: TokenStream,
     first_event: Option<Event>,
-) -> anyhow::Result<(String, bool)> {
-    let mut text = String::new();
+    text: &mut String,
+    on_first_token: impl FnOnce(),
+) -> anyhow::Result<bool> {
     if let Some(event) = first_event
         && tx.send(Ok(event)).await.is_err()
     {
-        return Ok((text, false));
+        return Ok(false);
     }
 
+    let mut on_first_token = Some(on_first_token);
     loop {
         let next = tokio::select! {
             biased;
-            _ = tx.closed() => return Ok((text, false)),
+            _ = tx.closed() => return Ok(false),
             next = upstream.next() => next,
         };
         let Some(chunk) = next else {
-            return Ok((text, true));
+            return Ok(true);
         };
         let chunk = chunk?;
+        if !chunk.is_empty()
+            && let Some(on_first_token) = on_first_token.take()
+        {
+            on_first_token();
+        }
         text.push_str(&chunk);
         let event = Event::default().event("delta").json_data(&chunk)?;
         if tx.send(Ok(event)).await.is_err() {
-            return Ok((text, false));
+            return Ok(false);
         }
     }
 }

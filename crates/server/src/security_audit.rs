@@ -195,6 +195,7 @@ fn audit_config() -> AppConfig {
         reranker: RerankerConfig::default(),
         rate_limit: crate::rate_limit::RateLimitConfig::default(),
         billing: crate::state::BillingConfig::default(),
+        telemetry: crate::telemetry::TelemetryConfig::default(),
         database_url: String::new(),
     }
 }
@@ -1020,6 +1021,7 @@ async fn production_rejects_bad_jwt_config_before_registration_or_login(pool: Pg
         &AppConfig {
             jwt_secret: Some(DEV_JWT_SECRET.to_string()),
             billing: crate::state::BillingConfig::default(),
+            telemetry: crate::telemetry::TelemetryConfig::default(),
             ..audit_config()
         },
         &owner,
@@ -1028,6 +1030,7 @@ async fn production_rejects_bad_jwt_config_before_registration_or_login(pool: Pg
     let production_config = AppConfig {
         app_env: "production".to_string(),
         billing: crate::state::BillingConfig::default(),
+        telemetry: crate::telemetry::TelemetryConfig::default(),
         ..audit_config()
     };
     assert!(production_config.is_production());
@@ -1037,6 +1040,7 @@ async fn production_rejects_bad_jwt_config_before_registration_or_login(pool: Pg
             app_env: production_config.app_env.clone(),
             jwt_secret: secret.map(str::to_string),
             billing: crate::state::BillingConfig::default(),
+            telemetry: crate::telemetry::TelemetryConfig::default(),
             ..audit_config()
         };
         assert!(matches!(

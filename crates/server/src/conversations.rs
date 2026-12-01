@@ -3,11 +3,12 @@ use crate::{
     billing::{TokenReservationGuard, count_tokens, estimate_chat_reserve},
     error::{AppError, AppResult},
     rag::{
-        RagOptions, StreamCitations, extract_citation_indices, rag_chat_messages,
+        RagOptions, StreamCitations, count_chat_input, extract_citation_indices, rag_chat_messages,
         retrieve_and_assemble_context, validate_rag_prompt,
     },
     state::AppState,
     stream::{send_reply_error, stream_reply},
+    telemetry::{LlmEndpoint, LlmOutcome},
 };
 use ai_core::{CitationMeta, ModelSelection, ModelTier, llm::ChatMessage};
 use ai_db::models::{ChatHistoryMessage, Conversation, Message};
@@ -197,13 +198,6 @@ async fn prepare_chat<'request>(
     })
 }
 
-fn count_chat_input(messages: &[ChatMessage<'_>]) -> i64 {
-    messages
-        .iter()
-        .map(|message| count_tokens(message.content))
-        .sum()
-}
-
 async fn save_assistant_reply(
     state: &AppState,
     id: Uuid,
@@ -238,19 +232,20 @@ pub async fn chat(
     Path(id): Path<Uuid>,
     Json(payload): Json<ConversationChatRequest>,
 ) -> AppResult<Json<Message>> {
-    let endpoint = "conversation_chat";
+    let endpoint = LlmEndpoint::ConversationChat;
     let PreparedChat {
         selection,
         history,
         rag_options,
         guard,
-    } = prepare_chat(&state, &ctx, id, &payload, endpoint).await?;
+    } = prepare_chat(&state, &ctx, id, &payload, endpoint.as_str()).await?;
     let prompt = payload.prompt.trim();
     let history_messages = history_to_chat_messages(&history);
 
     let reply_result: AppResult<_> = async {
-        let (reply, packet, input_tokens) = if payload.use_rag {
-            let (system_prompt, prior_history, packet) = retrieve_and_assemble_context(
+        let system_prompt;
+        let (messages, packet) = if payload.use_rag {
+            let (rag_prompt, prior_history, packet) = retrieve_and_assemble_context(
                 &state,
                 ctx.tenant_id,
                 prompt,
@@ -258,24 +253,27 @@ pub async fn chat(
                 &rag_options,
             )
             .await?;
-            let messages = rag_chat_messages(&system_prompt, prior_history, prompt);
+            system_prompt = rag_prompt;
             (
-                state.llm.chat_completion(&messages, selection).await?,
+                rag_chat_messages(&system_prompt, prior_history, prompt),
                 Some(packet),
-                count_chat_input(&messages),
             )
         } else {
-            (
-                state
-                    .llm
-                    .chat_completion(&history_messages, selection)
-                    .await?,
-                None,
-                count_chat_input(&history_messages),
-            )
+            (history_messages, None)
         };
+        let input_tokens = count_chat_input(&messages);
+        let metrics = state.start_llm_request(endpoint, selection);
+        let reply = match state.llm.chat_completion(&messages, selection).await {
+            Ok(reply) => reply,
+            Err(error) => {
+                metrics.finish(LlmOutcome::Error, input_tokens, 0);
+                return Err(error.into());
+            }
+        };
+        let output_tokens = count_tokens(&reply);
+        metrics.finish(LlmOutcome::Ok, input_tokens, output_tokens);
         let (saved, _) = save_assistant_reply(&state, id, &reply, packet.as_ref()).await?;
-        Ok((saved, input_tokens, count_tokens(&reply)))
+        Ok((saved, input_tokens, output_tokens))
     }
     .await;
     let (saved, input_tokens, output_tokens) = match reply_result {
@@ -291,7 +289,7 @@ pub async fn chat(
         .commit(
             input_tokens + output_tokens,
             json!({
-                "endpoint": endpoint, "conversation_id": id,
+                "endpoint": endpoint.as_str(), "conversation_id": id,
                 "input_tokens": input_tokens, "output_tokens": output_tokens,
             }),
         )
@@ -315,19 +313,20 @@ pub async fn chat_stream(
     Path(id): Path<Uuid>,
     Json(payload): Json<ConversationChatRequest>,
 ) -> AppResult<Sse<impl Stream<Item = Result<Event, Infallible>>>> {
-    let endpoint = "conversation_chat_stream";
+    let endpoint = LlmEndpoint::ConversationChatStream;
     let PreparedChat {
         selection,
         history,
         rag_options,
         guard,
-    } = prepare_chat(&state, &ctx, id, &payload, endpoint).await?;
+    } = prepare_chat(&state, &ctx, id, &payload, endpoint.as_str()).await?;
     let prompt = payload.prompt.trim();
     let history_messages = history_to_chat_messages(&history);
 
     let setup: AppResult<_> = async {
-        if payload.use_rag {
-            let (system_prompt, prior_history, packet) = retrieve_and_assemble_context(
+        let system_prompt;
+        let (messages, packet) = if payload.use_rag {
+            let (rag_prompt, prior_history, packet) = retrieve_and_assemble_context(
                 &state,
                 ctx.tenant_id,
                 prompt,
@@ -335,16 +334,26 @@ pub async fn chat_stream(
                 &rag_options,
             )
             .await?;
-            let messages = rag_chat_messages(&system_prompt, prior_history, prompt);
-            let stream = state.llm.chat_stream(&messages, selection).await?;
-            Ok((Some(packet), stream, count_chat_input(&messages)))
+            system_prompt = rag_prompt;
+            (
+                rag_chat_messages(&system_prompt, prior_history, prompt),
+                Some(packet),
+            )
         } else {
-            let stream = state.llm.chat_stream(&history_messages, selection).await?;
-            Ok((None, stream, count_chat_input(&history_messages)))
+            (history_messages, None)
+        };
+        let input_tokens = count_chat_input(&messages);
+        let metrics = state.start_llm_request(endpoint, selection);
+        match state.llm.chat_stream(&messages, selection).await {
+            Ok(stream) => Ok((packet, stream, input_tokens, metrics)),
+            Err(error) => {
+                metrics.finish(LlmOutcome::Error, input_tokens, 0);
+                Err(error.into())
+            }
         }
     }
     .await;
-    let (citations_packet, stream, input_tokens) = match setup {
+    let (citations_packet, stream, input_tokens, mut metrics) = match setup {
         Ok(setup) => setup,
         Err(error) => {
             guard
@@ -358,12 +367,25 @@ pub async fn chat_stream(
 
     tokio::spawn(async move {
         let reply_result: anyhow::Result<_> = async {
-            let first_event = citations_packet
-                .as_ref()
-                .map(|packet| Event::default().event("citations").json_data(packet))
-                .transpose()?;
-            let (mut full_response, completed) = stream_reply(&tx, stream, first_event).await?;
+            let mut full_response = String::new();
+            let streamed = async {
+                let first_event = citations_packet
+                    .as_ref()
+                    .map(|packet| Event::default().event("citations").json_data(packet))
+                    .transpose()?;
+                stream_reply(&tx, stream, first_event, &mut full_response, || {
+                    metrics.first_token();
+                })
+                .await
+            }
+            .await;
             let output_tokens = count_tokens(&full_response);
+            metrics.finish(
+                LlmOutcome::from_stream(&streamed),
+                input_tokens,
+                output_tokens,
+            );
+            let completed = streamed?;
             if !completed {
                 if !full_response.is_empty() && !full_response.ends_with('\n') {
                     full_response.push('\n');
@@ -396,7 +418,7 @@ pub async fn chat_stream(
                 .commit(
                     input_tokens + output_tokens,
                     json!({
-                        "endpoint": endpoint, "conversation_id": id, "interrupted": !completed,
+                        "endpoint": endpoint.as_str(), "conversation_id": id, "interrupted": !completed,
                         "input_tokens": input_tokens, "output_tokens": output_tokens,
                     }),
                 )
@@ -457,6 +479,7 @@ mod tests {
             reranker: crate::state::RerankerConfig::default(),
             rate_limit: crate::rate_limit::RateLimitConfig::default(),
             billing: crate::state::BillingConfig::default(),
+            telemetry: crate::telemetry::TelemetryConfig::default(),
             database_url: String::new(),
         };
         build_app(AppState::new(config, pool))
@@ -593,6 +616,7 @@ mod tests {
             reranker: crate::state::RerankerConfig::default(),
             rate_limit: crate::rate_limit::RateLimitConfig::default(),
             billing: crate::state::BillingConfig::default(),
+            telemetry: crate::telemetry::TelemetryConfig::default(),
             database_url: String::new(),
         };
         let app = build_app(AppState::new(config, pool.clone()));
@@ -1076,6 +1100,7 @@ mod tests {
             reranker: crate::state::RerankerConfig::default(),
             rate_limit: crate::rate_limit::RateLimitConfig::default(),
             billing: crate::state::BillingConfig::default(),
+            telemetry: crate::telemetry::TelemetryConfig::default(),
             database_url: String::new(),
         };
         ai_db::message::save_message(&pool, conv.id, "user", &" x".repeat(600), None)

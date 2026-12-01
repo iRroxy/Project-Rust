@@ -632,6 +632,7 @@ mod tests {
             reranker: crate::state::RerankerConfig::default(),
             rate_limit: crate::rate_limit::RateLimitConfig::default(),
             billing: crate::state::BillingConfig::default(),
+            telemetry: crate::telemetry::TelemetryConfig::default(),
             database_url: "postgres://test:test@localhost:5432/test".to_string(),
         }
     }

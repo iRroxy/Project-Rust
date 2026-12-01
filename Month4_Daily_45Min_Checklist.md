@@ -126,7 +126,7 @@
 
 **本周目标**：让每一次 LLM/RAG/Agent 请求都有全链路指标与 Span 追踪，并用高频语义缓存将重复查询耗时与成本降至毫秒级。
 
-- [ ] **Day 105：Prometheus 指标采集（QPS / TTFT / RAG 阶段延迟 / Token 消耗）与 `/metrics`**
+- [x] **Day 105：Prometheus 指标采集（QPS / TTFT / RAG 阶段延迟 / Token 消耗）与 `/metrics`**
   - **10 min 速览**：定义清晰的低基数 Prometheus Counter/Histogram 指标体系，避免用高基数租户/会话 ID 污染标签。
   - **30 min 实战**：
     1. 新增 `crates/server/src/telemetry.rs`，暴露 `GET /metrics`（支持可选监控 Bearer 鉴权与标准 Prometheus 文本格式）。

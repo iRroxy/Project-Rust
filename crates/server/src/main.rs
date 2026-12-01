@@ -13,15 +13,19 @@ mod search;
 mod security_audit;
 mod state;
 mod stream;
+mod telemetry;
 
 use crate::{
+    billing::count_tokens,
     error::{AppError, AppResult},
     state::{AppConfig, AppState, ModelsInfo},
+    telemetry::{LlmEndpoint, LlmOutcome},
 };
 use ai_core::{ModelTier, SystemInfo, llm::ChatMessage, report::TechReport};
 use axum::{
     Json, Router,
     extract::{DefaultBodyLimit, State},
+    handler::Handler,
     http::{HeaderName, HeaderValue, Method, StatusCode, header},
     middleware,
     routing::{delete, get, post},
@@ -125,7 +129,9 @@ async fn chat(
     }
 
     let selection = state.resolve_model_selection(payload.tier, payload.model.as_deref())?;
-    let reply = state
+    let input_tokens = count_tokens(prompt);
+    let metrics = state.start_llm_request(LlmEndpoint::Chat, selection);
+    let result = state
         .llm
         .chat_completion(
             &[ChatMessage {
@@ -134,7 +140,17 @@ async fn chat(
             }],
             selection,
         )
-        .await?;
+        .await;
+    let reply = match result {
+        Ok(reply) => {
+            metrics.finish(LlmOutcome::Ok, input_tokens, count_tokens(&reply));
+            reply
+        }
+        Err(error) => {
+            metrics.finish(LlmOutcome::Error, input_tokens, 0);
+            return Err(error.into());
+        }
+    };
     Ok(Json(ChatResponse { reply }))
 }
 
@@ -219,6 +235,7 @@ pub fn build_app(state: AppState) -> Router {
         ]);
 
     let public_routes = Router::new()
+        .route("/metrics", get(telemetry::metrics_handler))
         .route("/api/health", get(health_check))
         .route("/api/models", get(list_models))
         .route("/api/auth/register", post(auth::register))
@@ -335,10 +352,15 @@ pub fn build_app(state: AppState) -> Router {
             auth::tenant_auth_middleware,
         ));
 
+    let http_metrics =
+        middleware::from_fn_with_state(state.clone(), telemetry::http_metrics_middleware);
     Router::new()
         .merge(public_routes)
         .merge(mcp_routes)
         .merge(protected_routes)
+        // route_layer covers registered paths. The fallback needs its own layer.
+        .fallback(telemetry::fallback_not_found.layer(http_metrics.clone()))
+        .route_layer(http_metrics)
         .layer(TraceLayer::new_for_http())
         .layer(cors)
         .with_state(state)
@@ -380,6 +402,7 @@ mod tests {
             reranker: crate::state::RerankerConfig::default(),
             rate_limit: crate::rate_limit::RateLimitConfig::default(),
             billing: crate::state::BillingConfig::default(),
+            telemetry: crate::telemetry::TelemetryConfig::default(),
             database_url: "postgres://test:test@localhost:5432/test".to_string(),
         }
     }

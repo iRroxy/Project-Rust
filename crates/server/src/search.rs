@@ -221,6 +221,7 @@ pub async fn hybrid_search(
         .hybrid_search_for_tenant(ctx.tenant_id)
         .search_rrf_with_rerank(req, payload.rrf_k, payload.top_k, payload.rerank)
         .await?;
+    state.telemetry.observe_rag(&result);
 
     Ok(Json(result))
 }
@@ -264,6 +265,7 @@ mod tests {
             reranker: crate::state::RerankerConfig::default(),
             rate_limit: crate::rate_limit::RateLimitConfig::default(),
             billing: crate::state::BillingConfig::default(),
+            telemetry: crate::telemetry::TelemetryConfig::default(),
             database_url: "postgres://test:test@localhost:5432/test".to_string(),
         }
     }
