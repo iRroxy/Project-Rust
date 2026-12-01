@@ -3,7 +3,7 @@ use ai_mcp::{ImplementationInfo, McpServer, register_mcp_knowledge_tools, run_pr
 use std::sync::Arc;
 use tracing_subscriber::EnvFilter;
 
-#[tokio::main]
+#[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Iron rule for stdio MCP servers: stdout is reserved exclusively for JSON-RPC frames;
     // all logs must be written strictly to stderr.

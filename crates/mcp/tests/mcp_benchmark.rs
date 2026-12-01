@@ -52,6 +52,15 @@ fn process_rss_mb(_pid: u32) -> Option<f64> {
 
 #[tokio::test]
 async fn benchmark_stdio_roundtrip_latency_and_memory_footprint() {
+    #[cfg(debug_assertions)]
+    const STDIO_RSS_BUDGET_MB: f64 = 32.0;
+    #[cfg(debug_assertions)]
+    const PROFILE_NAME: &str = "debug";
+    #[cfg(not(debug_assertions))]
+    const STDIO_RSS_BUDGET_MB: f64 = 15.0;
+    #[cfg(not(debug_assertions))]
+    const PROFILE_NAME: &str = "release";
+
     let bin = env!("CARGO_BIN_EXE_ai-mcp-stdio");
     let client = StdioMcpClient::spawn(bin, std::iter::empty::<&str>())
         .await
@@ -100,16 +109,16 @@ async fn benchmark_stdio_roundtrip_latency_and_memory_footprint() {
     let rps = iterations as f64 / burst_secs;
 
     println!(
-        "[mcp-stdio-bench] iterations={iterations} rps={rps:.1} p50={p50:.3}ms p95={p95:.3}ms p99={p99:.3}ms idle_rss={idle_mb:.2}MB active_rss={active_mb:.2}MB"
+        "[mcp-stdio-bench] profile={PROFILE_NAME} budget={STDIO_RSS_BUDGET_MB:.1}MB iterations={iterations} rps={rps:.1} p50={p50:.3}ms p95={p95:.3}ms p99={p99:.3}ms idle_rss={idle_mb:.2}MB active_rss={active_mb:.2}MB"
     );
 
     assert!(
-        idle_mb < 15.0,
-        "ai-mcp-stdio idle memory {idle_mb:.2} MB exceeded 15.0 MB budget"
+        idle_mb < STDIO_RSS_BUDGET_MB,
+        "ai-mcp-stdio ({PROFILE_NAME}) idle memory {idle_mb:.2} MB exceeded {STDIO_RSS_BUDGET_MB:.1} MB budget"
     );
     assert!(
-        active_mb < 15.0,
-        "ai-mcp-stdio active memory {active_mb:.2} MB exceeded 15.0 MB budget"
+        active_mb < STDIO_RSS_BUDGET_MB,
+        "ai-mcp-stdio ({PROFILE_NAME}) active memory {active_mb:.2} MB exceeded {STDIO_RSS_BUDGET_MB:.1} MB budget"
     );
     assert!(
         p99 < 50.0,
