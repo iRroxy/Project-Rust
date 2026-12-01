@@ -114,7 +114,7 @@
     2. 用真实浏览器完成从余额耗尽触发 `402` 到 Webhook 入账后恢复对话的端到端测试。
   - **验收 Commit**：`git commit -m "feat(web): add quota status, rate-limit feedback, and billing ledger UI"`
 
-- [ ] **Day 104（周末复盘）：并发余额竞态压测（Zero Overdraft）与 Webhook 重放测试**
+- [x] **Day 104（周末复盘）：并发余额竞态压测（Zero Overdraft）与 Webhook 重放测试**
   - **45 min 实战**：
     1. 编写 64 并发流式请求同时抢扣有限余额的数据库并发测试，断言最终余额恒大于等于 0 且总流水绝对守恒。
     2. 测试重复投递与篡改签名的支付 Webhook（断言精准去重与 `401` 拒绝）。

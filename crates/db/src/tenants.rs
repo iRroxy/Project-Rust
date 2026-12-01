@@ -1277,6 +1277,8 @@ impl TenantRepository {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{sync::Arc, time::Duration};
+    use tokio::{sync::Barrier, task::JoinSet};
 
     #[sqlx::test(migrations = "../../migrations")]
     async fn ledger_summary_and_pagination_are_tenant_scoped(pool: PgPool) {
@@ -1911,6 +1913,176 @@ mod tests {
                 .len(),
             7
         );
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn concurrent_64_token_reserve_and_settlement_never_overdraws(pool: PgPool) {
+        const TASKS: usize = 64;
+        const INITIAL_BALANCE: i64 = 1_000;
+        const RESERVE: i64 = 100;
+        const ACTUAL: i64 = 35;
+
+        let tenant = billing_tenant(&pool, INITIAL_BALANCE).await;
+        let barrier = Arc::new(Barrier::new(TASKS));
+        let mut tasks = JoinSet::new();
+        for index in 0..TASKS {
+            let pool = pool.clone();
+            let barrier = Arc::clone(&barrier);
+            tasks.spawn(async move {
+                let reference = format!("concurrent-reservation-{index}");
+                barrier.wait().await;
+                match TenantRepository::reserve_tokens(
+                    &pool,
+                    tenant,
+                    None,
+                    RESERVE,
+                    &reference,
+                    json!({}),
+                )
+                .await
+                {
+                    Ok(_) => {
+                        tokio::time::sleep(Duration::from_millis(15)).await;
+                        let settlement = TenantRepository::commit_tokens(
+                            &pool,
+                            tenant,
+                            None,
+                            ACTUAL,
+                            &reference,
+                            json!({}),
+                        )
+                        .await
+                        .expect("admitted reservation must settle");
+                        assert_eq!(settlement.commit_entry.delta, 0);
+                        assert_eq!(settlement.refund_entry.unwrap().delta, RESERVE - ACTUAL);
+                        true
+                    }
+                    Err(TenantRepoError::InsufficientBalance(_)) => false,
+                    Err(error) => panic!("unexpected reservation error for {reference}: {error}"),
+                }
+            });
+        }
+
+        let (mut admitted, mut insufficient) = (0_usize, 0_usize);
+        while let Some(result) = tasks.join_next().await {
+            if result.unwrap() {
+                admitted += 1;
+            } else {
+                insufficient += 1;
+            }
+        }
+        assert!(admitted >= 10, "only {admitted} reservations were admitted");
+        assert_eq!(admitted + insufficient, TASKS);
+
+        let spent = admitted as i64 * ACTUAL;
+        let expected_balance = INITIAL_BALANCE - spent;
+        assert_balance(&pool, tenant, expected_balance).await;
+        let summary = TenantRepository::get_ledger_summary(&pool, tenant)
+            .await
+            .unwrap();
+        assert_eq!(summary.total_granted, INITIAL_BALANCE);
+        assert_eq!(summary.total_purchased, 0);
+        assert_eq!(summary.total_spent, spent);
+        assert_eq!(summary.ledger_balance_sum, expected_balance);
+        assert_eq!(
+            summary.total_granted - summary.total_spent,
+            expected_balance
+        );
+        assert_eq!(summary.total_entries, 1 + 3 * admitted as i64);
+
+        let entries: Vec<(Uuid, i64)> = sqlx::query_as(
+            "SELECT id, delta FROM token_ledger WHERE tenant_id = $1 ORDER BY created_at, id",
+        )
+        .bind(tenant)
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        let mut running_balance = 0;
+        for (id, delta) in entries {
+            running_balance += delta;
+            assert!(running_balance >= 0, "negative running balance after {id}");
+        }
+        assert_eq!(running_balance, expected_balance);
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn concurrent_32_payment_webhooks_credit_once_without_conflict(pool: PgPool) {
+        const DELIVERIES: usize = 32;
+        const INITIAL_BALANCE: i64 = 100_000;
+        const GRANT: i64 = 1_000_000;
+
+        let tenant_id = billing_tenant(&pool, INITIAL_BALANCE).await;
+        let (intent, created) = TenantRepository::create_billing_intent(
+            &pool,
+            tenant_id,
+            None,
+            "concurrent-checkout",
+            "pro_monthly",
+            "pro",
+            GRANT,
+            2900,
+            "usd",
+        )
+        .await
+        .unwrap();
+        assert!(created);
+        assert_eq!(intent.status, "pending");
+        let intent_id = intent.id;
+
+        let barrier = Arc::new(Barrier::new(DELIVERIES));
+        let mut tasks = JoinSet::new();
+        for _ in 0..DELIVERIES {
+            let pool = pool.clone();
+            let barrier = Arc::clone(&barrier);
+            tasks.spawn(async move {
+                barrier.wait().await;
+                TenantRepository::apply_payment_webhook_event(
+                    &pool,
+                    "test_provider",
+                    "concurrent-pro-payment",
+                    "checkout.completed",
+                    tenant_id,
+                    Some(intent_id),
+                    "pro",
+                    120,
+                    GRANT,
+                    "concurrent-pro-payload-hash",
+                    json!({ "intent_id": intent_id, "package_id": "pro_monthly" }),
+                )
+                .await
+                .expect("identical webhook delivery must succeed")
+                .duplicate
+            });
+        }
+
+        let (mut processed, mut duplicates) = (0, 0);
+        while let Some(result) = tasks.join_next().await {
+            if result.unwrap() {
+                duplicates += 1;
+            } else {
+                processed += 1;
+            }
+        }
+        assert_eq!((processed, duplicates), (1, DELIVERIES - 1));
+        assert_balance(&pool, tenant_id, INITIAL_BALANCE + GRANT).await;
+        let tenant = TenantRepository::get_tenant(&pool, tenant_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(tenant.plan_tier, "pro");
+        assert_eq!(tenant.rpm_limit, 120);
+
+        let event_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM payment_events")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(event_count, 1);
+        let purchases =
+            TenantRepository::list_ledger_paginated(&pool, tenant_id, Some("purchase"), 10, 0)
+                .await
+                .unwrap();
+        assert_eq!(purchases.total, 1);
+        assert_eq!(purchases.items[0].delta, GRANT);
     }
 
     #[test]

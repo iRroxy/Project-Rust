@@ -586,9 +586,16 @@ mod tests {
     use eventsource_stream::{EventStream, Eventsource};
     use futures_util::{StreamExt, stream};
     use http_body_util::{BodyDataStream, BodyExt};
-    use std::{sync::Arc, time::Duration};
+    use std::{
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+        time::Duration,
+    };
     use tokio::{
-        sync::Semaphore,
+        sync::{Barrier, Semaphore},
+        task::JoinSet,
         time::{sleep, timeout},
     };
     use tower::ServiceExt;
@@ -596,13 +603,21 @@ mod tests {
     const STARTER_BALANCE: i64 = 10_000_000;
     const PROMPT: &str = "Explain the reservation";
     const OUTPUT: &str = "The reservation is settled.";
+    const SLOW_OUTPUT: &str = "The reply is still streaming.";
     const GOAL: &str = "Record a test value";
     const FINAL_ANSWER: &str = "Recorded.";
 
     enum ConversationStream {
         Gated(Arc<Semaphore>),
         Fail,
-        Idle { after_delta: bool },
+        Idle {
+            after_delta: bool,
+        },
+        Delayed(Duration),
+        Mixed {
+            next: Arc<AtomicUsize>,
+            delay: Duration,
+        },
     }
 
     struct BillingProvider(Option<ConversationStream>);
@@ -641,6 +656,34 @@ mod tests {
                     ConversationStream::Idle { after_delta } => {
                         let delta = after_delta.then(|| Ok(OUTPUT.to_owned()));
                         Box::pin(stream::iter(delta).chain(stream::pending()))
+                    }
+                    ConversationStream::Delayed(delay) => {
+                        let delay = *delay;
+                        Box::pin(stream::once(async move {
+                            sleep(delay).await;
+                            Ok(OUTPUT.to_owned())
+                        }))
+                    }
+                    ConversationStream::Mixed { next, delay } => {
+                        let (output, rest): (_, TokenStream) =
+                            match next.fetch_add(1, Ordering::Relaxed) % 3 {
+                                0 => (OUTPUT, Box::pin(stream::empty())),
+                                1 => (
+                                    OUTPUT,
+                                    Box::pin(stream::iter([Err(anyhow::anyhow!(
+                                        "scripted upstream failure"
+                                    ))])),
+                                ),
+                                _ => (SLOW_OUTPUT, Box::pin(stream::pending())),
+                            };
+                        let delay = *delay;
+                        Box::pin(
+                            stream::once(async move {
+                                sleep(delay).await;
+                                Ok(output.to_owned())
+                            })
+                            .chain(rest),
+                        )
                     }
                 };
                 Ok(upstream)
@@ -1036,6 +1079,184 @@ mod tests {
             .unwrap();
         assert_eq!(completed.status, "completed");
         assert!(completed.completed_at.is_some());
+    }
+
+    async fn concurrent_webhook_deliveries(
+        app: &Router,
+        deliveries: Vec<(String, Option<HeaderValue>, StatusCode)>,
+    ) -> Vec<Value> {
+        let barrier = Arc::new(Barrier::new(deliveries.len()));
+        let mut tasks = JoinSet::new();
+        for (index, (body, signature, expected)) in deliveries.into_iter().enumerate() {
+            let app = app.clone();
+            let barrier = Arc::clone(&barrier);
+            tasks.spawn(async move {
+                barrier.wait().await;
+                let response = webhook_request(&app, &body, signature).await;
+                assert_eq!(response.status(), expected, "webhook delivery {index}");
+                if expected == StatusCode::OK {
+                    Some(json_body(response).await)
+                } else {
+                    None
+                }
+            });
+        }
+
+        let mut successful = Vec::new();
+        while let Some(result) = tasks.join_next().await {
+            if let Some(body) = result.unwrap() {
+                successful.push(body);
+            }
+        }
+        successful
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn concurrent_webhook_replay_storm_deduplicates_and_rejects_tampered_signatures(
+        pool: PgPool,
+    ) {
+        let app = webhook_app(&pool, Some(WEBHOOK_SECRET));
+        let (tenant_id, owner) = register_billing_owner(&app, "webhook-storm").await;
+        let response = billing_request(
+            &app,
+            &owner,
+            "/api/billing/intents",
+            Some(json!({ "package_id": "pro_monthly" })),
+            Some(HeaderValue::from_static("webhook-storm-checkout")),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let intent: BillingIntentRecord =
+            serde_json::from_value(json_body(response).await["intent"].clone()).unwrap();
+        assert_eq!(intent.status, "pending");
+        let before = TenantRepository::get_tenant(&pool, tenant_id)
+            .await
+            .unwrap()
+            .unwrap();
+
+        let payload = json!({
+            "event_id": "storm-pro-001",
+            "event_type": "checkout.completed",
+            "tenant_id": tenant_id,
+            "intent_id": intent.id,
+            "package_id": "pro_monthly",
+        });
+        let body = payload.to_string();
+        let now = chrono::Utc::now().timestamp();
+        let signature = signed_header(WEBHOOK_SECRET, now, &body);
+        let mut tampered = payload.clone();
+        tampered["event_id"] = json!("tampered-storm-event");
+        let mut deliveries = vec![(body.clone(), Some(signature.clone()), StatusCode::OK); 32];
+        for (invalid_body, invalid_signature) in [
+            (body.clone(), None),
+            (tampered.to_string(), Some(signature)),
+            (
+                body.clone(),
+                Some(HeaderValue::from_str(&format!("t={now},v1=not-hex")).unwrap()),
+            ),
+            (
+                body.clone(),
+                Some(signed_header("different secret", now, &body)),
+            ),
+            (
+                body.clone(),
+                Some(signed_header(WEBHOOK_SECRET, now - 600, &body)),
+            ),
+            (
+                body.clone(),
+                Some(signed_header(WEBHOOK_SECRET, now + 600, &body)),
+            ),
+        ] {
+            deliveries.extend(std::iter::repeat_n(
+                (invalid_body, invalid_signature, StatusCode::UNAUTHORIZED),
+                3,
+            ));
+        }
+        assert_eq!(deliveries.len(), 50);
+
+        let mut processed = 0;
+        let mut duplicates = 0;
+        for response in concurrent_webhook_deliveries(&app, deliveries).await {
+            match (response["status"].as_str(), response["duplicate"].as_bool()) {
+                (Some("processed"), Some(false)) => processed += 1,
+                (Some("duplicate"), Some(true)) => duplicates += 1,
+                _ => panic!("unexpected webhook response: {response}"),
+            }
+        }
+        assert_eq!((processed, duplicates), (1, 31));
+
+        let credited = TenantRepository::get_tenant(&pool, tenant_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(credited.token_balance, before.token_balance + 1_000_000);
+        assert_eq!(credited.plan_tier, "pro");
+        assert_eq!(credited.rpm_limit, 120);
+        let payment_events = || async {
+            sqlx::query_as::<_, ai_db::PaymentEventRecord>("SELECT * FROM payment_events")
+                .fetch_all(&pool)
+                .await
+                .unwrap()
+        };
+        let events = payment_events().await;
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].provider_event_id, "storm-pro-001");
+        let ledger = || async {
+            let rows = TenantRepository::list_ledger(&pool, tenant_id, 100)
+                .await
+                .unwrap();
+            json!(rows)
+        };
+        let credited_ledger = ledger().await;
+        assert_eq!(
+            credited_ledger
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|row| row["entry_type"] == "purchase")
+                .count(),
+            1
+        );
+        let summary = billing_request(&app, &owner, "/api/billing/summary", None, None).await;
+        assert_eq!(summary.status(), StatusCode::OK);
+        let summary = json_body(summary).await;
+        assert_eq!(summary["reconciled"], true);
+        assert_eq!(summary["token_balance"], credited.token_balance);
+
+        // Use a standalone package so the changed payload reaches the event-ID conflict check.
+        let changed_package = json!({
+            "event_id": "storm-pro-001",
+            "event_type": "checkout.completed",
+            "tenant_id": tenant_id,
+            "package_id": "topup_100k",
+        })
+        .to_string();
+        let now = chrono::Utc::now().timestamp();
+        let signed_conflict = |body: String| {
+            let signature = signed_header(WEBHOOK_SECRET, now, &body);
+            (body, Some(signature), StatusCode::CONFLICT)
+        };
+        let mut conflicts = vec![signed_conflict(changed_package); 8];
+        for index in 0..8 {
+            let mut reused_intent = payload.clone();
+            reused_intent["event_id"] = json!(format!("storm-reused-intent-{index}"));
+            conflicts.push(signed_conflict(reused_intent.to_string()));
+        }
+        assert!(
+            concurrent_webhook_deliveries(&app, conflicts)
+                .await
+                .is_empty()
+        );
+
+        let after = TenantRepository::get_tenant(&pool, tenant_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(after.token_balance, credited.token_balance);
+        assert_eq!(after.plan_tier, credited.plan_tier);
+        assert_eq!(after.rpm_limit, credited.rpm_limit);
+        assert_eq!(payment_events().await, events);
+        assert_eq!(ledger().await, credited_ledger);
     }
 
     #[sqlx::test(migrations = "../../migrations")]
@@ -1682,6 +1903,292 @@ mod tests {
                 assert_eq!(messages[1].content, format!("{OUTPUT}\n[Interrupted]"));
             }
         }
+    }
+
+    const CONCURRENT_CHATS: usize = 64;
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum ChatOutcome {
+        Completed,
+        UpstreamFailed,
+        Disconnected,
+        InsufficientBalance,
+    }
+
+    async fn drain_or_disconnect(response: Response) -> ChatOutcome {
+        let mut events = BodyDataStream::new(response.into_body()).eventsource();
+        let delta = next_event(&mut events).await;
+        assert_eq!(delta.event, "delta");
+        let text: String = serde_json::from_str(&delta.data).unwrap();
+        if text == SLOW_OUTPUT {
+            drop(events);
+            return ChatOutcome::Disconnected;
+        }
+        assert_eq!(text, OUTPUT);
+
+        let terminal = next_event(&mut events).await;
+        let outcome = match terminal.event.as_str() {
+            "done" => ChatOutcome::Completed,
+            "error" => ChatOutcome::UpstreamFailed,
+            event => panic!("unexpected terminal SSE event: {event}"),
+        };
+        assert!(
+            timeout(Duration::from_secs(5), events.next())
+                .await
+                .expect("SSE body should close after its terminal event")
+                .is_none()
+        );
+        outcome
+    }
+
+    async fn streaming_billing_app(
+        pool: &PgPool,
+        balance: i64,
+        upstream: ConversationStream,
+    ) -> (Router, String) {
+        sqlx::query(
+            "WITH previous AS (
+                SELECT id, token_balance FROM tenants WHERE id = $1
+             ), updated AS (
+                UPDATE tenants SET token_balance = $2, rpm_limit = 200, updated_at = NOW()
+                FROM previous WHERE tenants.id = previous.id
+                RETURNING tenants.id, tenants.token_balance, previous.token_balance AS old_balance
+             )
+             INSERT INTO token_ledger (tenant_id, entry_type, delta, balance_after)
+             SELECT id, 'adjustment', token_balance - old_balance, token_balance FROM updated",
+        )
+        .bind(DEFAULT_TENANT_ID)
+        .bind(balance)
+        .execute(pool)
+        .await
+        .unwrap();
+        assert_balance(pool, balance).await;
+
+        let owner = sqlx::query_as::<_, ai_db::UserRecord>(
+            "INSERT INTO users (tenant_id, email, password_hash)
+             VALUES ($1, 'stream-owner@example.test', 'test-hash') RETURNING *",
+        )
+        .bind(DEFAULT_TENANT_ID)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        let mut config = test_config();
+        config.auth_required = true;
+        config.jwt_secret = Some("billing-stream-test-authentication-secret".to_owned());
+        let (token, _) = crate::auth::issue_access_token(&config, &owner).unwrap();
+        let app = build_app(AppState::with_provider(
+            config,
+            pool.clone(),
+            Arc::new(BillingProvider(Some(upstream))),
+        ));
+        (app, token)
+    }
+
+    async fn concurrent_chats(
+        pool: &PgPool,
+        app: &Router,
+        token: &str,
+    ) -> Vec<(Uuid, ChatOutcome)> {
+        // Each conversation starts with empty history so its token estimate stays fixed.
+        let mut conversations = Vec::with_capacity(CONCURRENT_CHATS);
+        for _ in 0..CONCURRENT_CHATS {
+            conversations.push(conversation(pool).await);
+        }
+
+        let barrier = Arc::new(Barrier::new(CONCURRENT_CHATS));
+        let token = Arc::<str>::from(token);
+        let mut tasks = JoinSet::new();
+        for conv in conversations {
+            let app = app.clone();
+            let barrier = Arc::clone(&barrier);
+            let token = Arc::clone(&token);
+            tasks.spawn(async move {
+                let path = format!("/api/conversations/{conv}/chat/stream");
+                barrier.wait().await;
+                let response =
+                    billing_request(&app, &token, &path, Some(json!({ "prompt": PROMPT })), None)
+                        .await;
+                assert_eq!(
+                    response.headers().get("x-ratelimit-limit"),
+                    Some(&HeaderValue::from_static("200")),
+                    "unexpected rate limit for {conv} ({})",
+                    response.status()
+                );
+                let outcome = match response.status() {
+                    StatusCode::OK => drain_or_disconnect(response).await,
+                    StatusCode::PAYMENT_REQUIRED => ChatOutcome::InsufficientBalance,
+                    status => panic!("unexpected streaming status for {conv}: {status}"),
+                };
+                (conv, outcome)
+            });
+        }
+
+        let mut outcomes = Vec::with_capacity(CONCURRENT_CHATS);
+        while let Some(result) = tasks.join_next().await {
+            outcomes.push(result.unwrap());
+        }
+        outcomes
+    }
+
+    async fn wait_for_stream_settlements(pool: &PgPool, admitted: usize) -> Vec<TokenLedgerEntry> {
+        timeout(Duration::from_secs(10), async {
+            loop {
+                let rows: Vec<TokenLedgerEntry> = sqlx::query_as(
+                    "SELECT * FROM token_ledger WHERE tenant_id = $1 ORDER BY created_at, id",
+                )
+                .bind(DEFAULT_TENANT_ID)
+                .fetch_all(pool)
+                .await
+                .unwrap();
+                let mut reserves = rows.iter().filter(|row| row.entry_type == "reserve");
+                if reserves.clone().count() == admitted
+                    && reserves.all(|reserve| {
+                        rows.iter().any(|row| {
+                            row.entry_type == "refund" && row.reference_id == reserve.reference_id
+                        })
+                    })
+                {
+                    return rows;
+                }
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("every admitted reservation should have a refund within 10 seconds")
+    }
+
+    fn assert_nonnegative_running_balance(rows: &[TokenLedgerEntry], expected: i64) {
+        let mut running_balance = 0;
+        for row in rows {
+            running_balance += row.delta;
+            assert!(
+                running_balance >= 0,
+                "negative running balance after {} ({})",
+                row.id,
+                row.entry_type
+            );
+        }
+        assert_eq!(running_balance, expected);
+    }
+
+    async fn assert_streaming_balance(pool: &PgPool, app: &Router, token: &str, expected: i64) {
+        assert!(expected >= 0, "negative final balance: {expected}");
+        assert_balance(pool, expected).await;
+        let response = billing_request(app, token, "/api/billing/summary", None, None).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let summary = json_body(response).await;
+        assert_eq!(summary["reconciled"], true);
+        assert_eq!(summary["token_balance"], expected);
+        assert_eq!(summary["rpm_limit"], 200);
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn concurrent_64_streaming_requests_never_overdraw_and_conserve_ledger(pool: PgPool) {
+        let reserve = estimate_chat_reserve(count_tokens(PROMPT));
+        let actual = count_tokens(PROMPT) + count_tokens(OUTPUT);
+        let initial_balance = reserve * 6 + reserve / 2;
+        let (app, token) = streaming_billing_app(
+            &pool,
+            initial_balance,
+            ConversationStream::Delayed(Duration::from_millis(15)),
+        )
+        .await;
+
+        let (mut admitted, mut rejected_402) = (0_usize, 0_usize);
+        for (_, outcome) in concurrent_chats(&pool, &app, &token).await {
+            match outcome {
+                ChatOutcome::Completed => admitted += 1,
+                ChatOutcome::InsufficientBalance => rejected_402 += 1,
+                outcome => panic!("delayed stream should complete: {outcome:?}"),
+            }
+        }
+        assert!(admitted >= 6, "only {admitted} streams were admitted");
+        assert!(
+            rejected_402 > 0,
+            "the burst should exhaust available reserves"
+        );
+        assert_eq!(admitted + rejected_402, CONCURRENT_CHATS);
+
+        let rows = wait_for_stream_settlements(&pool, admitted).await;
+        for entry in rows.iter().filter(|row| row.entry_type == "reserve") {
+            assert_eq!(entry.delta, -reserve);
+            assert_settled(&rows, entry, actual);
+        }
+        let expected = initial_balance - admitted as i64 * actual;
+        assert_streaming_balance(&pool, &app, &token, expected).await;
+        assert_nonnegative_running_balance(&rows, expected);
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn concurrent_64_streaming_requests_with_failures_and_disconnects_conserve_ledger(
+        pool: PgPool,
+    ) {
+        let prompt_tokens = count_tokens(PROMPT);
+        let reserve = estimate_chat_reserve(prompt_tokens);
+        let initial_balance = reserve * 8 + reserve / 2;
+        let (app, token) = streaming_billing_app(
+            &pool,
+            initial_balance,
+            ConversationStream::Mixed {
+                next: Arc::new(AtomicUsize::new(0)),
+                delay: Duration::from_millis(15),
+            },
+        )
+        .await;
+
+        let outcomes = concurrent_chats(&pool, &app, &token).await;
+        let rejected_402 = outcomes
+            .iter()
+            .filter(|(_, outcome)| *outcome == ChatOutcome::InsufficientBalance)
+            .count();
+        let admitted = outcomes.len() - rejected_402;
+        assert!(admitted > 0);
+        assert!(
+            rejected_402 > 0,
+            "the burst should exhaust available reserves"
+        );
+        assert_eq!(admitted + rejected_402, CONCURRENT_CHATS);
+        for expected in [
+            ChatOutcome::Completed,
+            ChatOutcome::UpstreamFailed,
+            ChatOutcome::Disconnected,
+        ] {
+            assert!(
+                outcomes.iter().any(|(_, outcome)| *outcome == expected),
+                "missing {expected:?} stream"
+            );
+        }
+
+        let rows = wait_for_stream_settlements(&pool, admitted).await;
+        let mut spent = 0;
+        for (conv, outcome) in outcomes {
+            let entry = rows.iter().find(|row| {
+                row.entry_type == "reserve" && row.metadata["conversation_id"] == json!(conv)
+            });
+            if outcome == ChatOutcome::InsufficientBalance {
+                assert!(entry.is_none(), "rejected request {conv} wrote a reserve");
+                continue;
+            }
+            let entry = entry.expect("admitted request must have a reserve");
+            assert_eq!(entry.delta, -reserve);
+            if outcome == ChatOutcome::UpstreamFailed {
+                assert_refunded(&rows, entry, "stream_reply_failed");
+                continue;
+            }
+            let interrupted = outcome == ChatOutcome::Disconnected;
+            let output = if interrupted { SLOW_OUTPUT } else { OUTPUT };
+            let actual = prompt_tokens + count_tokens(output);
+            assert_settled(&rows, entry, actual);
+            let commit = related_entries(&rows, entry)
+                .into_iter()
+                .find(|row| row.entry_type == "commit")
+                .unwrap();
+            assert_eq!(commit.metadata["interrupted"], interrupted);
+            spent += actual;
+        }
+        let expected = initial_balance - spent;
+        assert_streaming_balance(&pool, &app, &token, expected).await;
+        assert_nonnegative_running_balance(&rows, expected);
     }
 
     #[sqlx::test(migrations = "../../migrations")]
