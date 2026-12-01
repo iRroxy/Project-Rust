@@ -242,6 +242,10 @@ pub fn build_app(state: AppState) -> Router {
     let tenant_standard_routes = Router::new()
         .route("/api/auth/me", get(auth::me))
         .route(
+            "/api/auth/members",
+            get(auth::list_members).post(auth::create_member),
+        )
+        .route(
             "/api/auth/api-keys",
             get(auth::list_api_keys).post(auth::create_api_key),
         )

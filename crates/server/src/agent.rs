@@ -1,5 +1,6 @@
 use crate::{
     agent_memory::AgentMemoryOptions,
+    auth::TenantContext,
     error::{AppError, AppResult},
     state::AppState,
 };
@@ -53,10 +54,6 @@ pub struct PgDocumentChunkStore {
 }
 
 impl PgDocumentChunkStore {
-    pub fn new(db: PgPool) -> Self {
-        Self::new_for_tenant(db, ai_db::DEFAULT_TENANT_ID)
-    }
-
     pub fn new_for_tenant(db: PgPool, tenant_id: Uuid) -> Self {
         Self { db, tenant_id }
     }
@@ -116,8 +113,18 @@ pub fn build_agent_tool_registry(
     hybrid_search: Arc<HybridSearchService>,
     db: PgPool,
 ) -> ToolRegistry {
+    build_agent_tool_registry_for_tenant(hybrid_search, db, ai_db::DEFAULT_TENANT_ID)
+}
+
+/// Build a tenant-scoped read-only [`ToolRegistry`].
+pub fn build_agent_tool_registry_for_tenant(
+    hybrid_search: Arc<HybridSearchService>,
+    db: PgPool,
+    tenant_id: Uuid,
+) -> ToolRegistry {
     let mut registry = ToolRegistry::new();
-    let chunk_store: Arc<dyn DocumentChunkStore> = Arc::new(PgDocumentChunkStore::new(db));
+    let chunk_store: Arc<dyn DocumentChunkStore> =
+        Arc::new(PgDocumentChunkStore::new_for_tenant(db, tenant_id));
     register_builtin_knowledge_tools(&mut registry, Some(hybrid_search), Some(chunk_store))
         .expect("built-in knowledge tools must always register cleanly");
     registry
@@ -322,6 +329,7 @@ fn error_code_and_message(err: &ToolLoopError) -> (&'static str, String) {
 /// in-flight tool execution immediately if the client disconnects.
 pub async fn agent_chat_stream(
     State(state): State<AppState>,
+    ctx: TenantContext,
     Json(payload): Json<AgentChatStreamRequest>,
 ) -> AppResult<Sse<impl Stream<Item = Result<Event, Infallible>>>> {
     let prompt = payload.prompt.trim();
@@ -349,14 +357,19 @@ pub async fn agent_chat_stream(
         .map(AgentMemoryOptions::validate)
         .transpose()?;
 
-    let executor = ToolLoopExecutor::new(Arc::clone(&state.llm), state.agent_tools.clone(), config);
+    let tenant_id = ctx.tenant_id;
+    let executor = ToolLoopExecutor::new(
+        Arc::clone(&state.llm),
+        state.agent_tools_for_tenant(tenant_id),
+        config,
+    );
     let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(32);
 
     tokio::spawn(async move {
         if let Some(memory) = &memory {
             tokio::select! {
                 _ = tx.closed() => return,
-                _ = memory.recall(&state, &mut messages) => {}
+                _ = memory.recall(&state, tenant_id, &mut messages) => {}
             }
         }
         let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<AgentLoopEvent>();
@@ -407,7 +420,7 @@ pub async fn agent_chat_stream(
                 if let Some(memory) = &memory {
                     tokio::select! {
                         _ = tx.closed() => return,
-                        _ = memory.archive(&state, payload.prompt.trim(), model_sel) => {}
+                        _ = memory.archive(&state, tenant_id, payload.prompt.trim(), model_sel) => {}
                     }
                 }
                 if let Ok(done_event) =
@@ -527,17 +540,19 @@ fn send_run_event(
 
 async fn persist_plan_outcome(
     pool: &PgPool,
+    tenant_id: Uuid,
     run_id: Uuid,
     outcome: &mut PlanExecutionOutcome,
 ) -> AppResult<Option<AgentApprovalRecord>> {
     let mut transaction = pool.begin().await?;
-    let pending = write_plan_outcome(&mut transaction, run_id, outcome).await?;
+    let pending = write_plan_outcome(&mut transaction, tenant_id, run_id, outcome).await?;
     transaction.commit().await?;
     Ok(pending)
 }
 
 async fn write_plan_outcome(
     connection: &mut sqlx::PgConnection,
+    tenant_id: Uuid,
     run_id: Uuid,
     outcome: &mut PlanExecutionOutcome,
 ) -> AppResult<Option<AgentApprovalRecord>> {
@@ -561,7 +576,7 @@ async fn write_plan_outcome(
         };
         AgentRunRepository::upsert_step(
             &mut *connection,
-            ai_db::DEFAULT_TENANT_ID,
+            tenant_id,
             NewAgentStep {
                 run_id,
                 step_id: rec.step_id.clone(),
@@ -580,7 +595,7 @@ async fn write_plan_outcome(
     let pending_approval = if let Some(mut pending) = outcome.pending_approval.take() {
         let approval_rec = AgentRunRepository::create_approval(
             &mut *connection,
-            ai_db::DEFAULT_TENANT_ID,
+            tenant_id,
             NewAgentApproval {
                 run_id,
                 step_id: pending.step_id.clone(),
@@ -615,7 +630,7 @@ async fn write_plan_outcome(
 
         AgentRunRepository::upsert_step(
             &mut *connection,
-            ai_db::DEFAULT_TENANT_ID,
+            tenant_id,
             NewAgentStep {
                 run_id,
                 step_id: pending.step_id.clone(),
@@ -647,7 +662,7 @@ async fn write_plan_outcome(
 
     AgentRunRepository::update_run_state(
         connection,
-        ai_db::DEFAULT_TENANT_ID,
+        tenant_id,
         run_id,
         outcome.state.label(),
         &state_json,
@@ -660,7 +675,13 @@ async fn write_plan_outcome(
     Ok(pending_approval)
 }
 
-async fn record_start_failure(pool: &PgPool, run_id: Uuid, goal: &str, reason: &str) {
+async fn record_start_failure(
+    pool: &PgPool,
+    tenant_id: Uuid,
+    run_id: Uuid,
+    goal: &str,
+    reason: &str,
+) {
     let failed = AgentState::Failed {
         goal: goal.to_owned(),
         reason: reason.to_owned(),
@@ -672,7 +693,7 @@ async fn record_start_failure(pool: &PgPool, run_id: Uuid, goal: &str, reason: &
          WHERE id = $1 AND tenant_id = $2 AND status = 'planning'",
     )
     .bind(run_id)
-    .bind(ai_db::DEFAULT_TENANT_ID)
+    .bind(tenant_id)
     .bind(json!(failed))
     .bind(reason)
     .execute(pool)
@@ -694,13 +715,14 @@ fn validate_plan_config(max_reflections: Option<usize>) -> AppResult<PlanExecuti
 
 async fn load_paused_run(
     pool: &PgPool,
+    tenant_id: Uuid,
     run_id: Uuid,
 ) -> AppResult<(AgentState, ExecutionPlan, AgentApprovalRecord)> {
     let AgentRunDetail {
         run,
         pending_approval,
         ..
-    } = AgentRunRepository::get_run_detail(pool, ai_db::DEFAULT_TENANT_ID, run_id).await?;
+    } = AgentRunRepository::get_run_detail(pool, tenant_id, run_id).await?;
     if run.status != "awaiting_approval" {
         return Err(AppError::Conflict(format!(
             "agent run {run_id} is in status '{}', expected 'awaiting_approval'",
@@ -732,6 +754,7 @@ async fn load_paused_run(
 /// whenever a step targets a `ToolRiskLevel::RequiresApproval` tool.
 pub async fn start_agent_run(
     State(state): State<AppState>,
+    ctx: TenantContext,
     Json(payload): Json<StartAgentRunRequest>,
 ) -> AppResult<Json<AgentRunResponse>> {
     let goal = payload.goal.trim();
@@ -745,6 +768,7 @@ pub async fn start_agent_run(
     }
     let selection = state.resolve_model_selection(payload.tier, payload.model.as_deref())?;
     let config = validate_plan_config(payload.max_reflections)?;
+    let tenant_id = ctx.tenant_id;
 
     let initial_state = AgentState::Planning {
         goal: goal.to_string(),
@@ -755,7 +779,7 @@ pub async fn start_agent_run(
     let run_rec = AgentRunRepository::create_run(
         &state.db,
         NewAgentRun {
-            tenant_id: ai_db::DEFAULT_TENANT_ID,
+            tenant_id,
             goal: goal.to_string(),
             status: "planning".to_string(),
             state_json: initial_json,
@@ -764,19 +788,23 @@ pub async fn start_agent_run(
     )
     .await?;
 
-    let engine =
-        PlanAndExecuteEngine::new(Arc::clone(&state.llm), state.agent_tools.clone(), config);
+    let engine = PlanAndExecuteEngine::new(
+        Arc::clone(&state.llm),
+        state.agent_tools_for_tenant(tenant_id),
+        config,
+    );
     let mut outcome = match engine.run(goal, selection).await {
         Ok(outcome) => outcome,
         Err(err) => {
-            record_start_failure(&state.db, run_rec.id, goal, &err.to_string()).await;
+            record_start_failure(&state.db, tenant_id, run_rec.id, goal, &err.to_string()).await;
             return Err(AppError::Internal(err.into()));
         }
     };
 
-    if let Err(err) = persist_plan_outcome(&state.db, run_rec.id, &mut outcome).await {
+    if let Err(err) = persist_plan_outcome(&state.db, tenant_id, run_rec.id, &mut outcome).await {
         record_start_failure(
             &state.db,
+            tenant_id,
             run_rec.id,
             goal,
             "Could not save the agent run outcome",
@@ -784,8 +812,7 @@ pub async fn start_agent_run(
         .await;
         return Err(err);
     }
-    let detail =
-        AgentRunRepository::get_run_detail(&state.db, ai_db::DEFAULT_TENANT_ID, run_rec.id).await?;
+    let detail = AgentRunRepository::get_run_detail(&state.db, tenant_id, run_rec.id).await?;
     Ok(Json(AgentRunResponse {
         run: detail.run,
         steps: detail.steps,
@@ -797,6 +824,7 @@ pub async fn start_agent_run(
 /// the run ID, live plan and step progress, followed by approval or a terminal outcome.
 pub async fn start_agent_run_stream(
     State(state): State<AppState>,
+    ctx: TenantContext,
     Json(payload): Json<StartAgentRunRequest>,
 ) -> AppResult<Sse<impl Stream<Item = Result<Event, Infallible>>>> {
     let goal = payload.goal.trim().to_string();
@@ -815,6 +843,7 @@ pub async fn start_agent_run_stream(
         ai_core::ModelSelection::Model(m) => OwnedSelection::Model(m.to_string()),
     };
     let config = validate_plan_config(payload.max_reflections)?;
+    let tenant_id = ctx.tenant_id;
 
     let initial_json = serde_json::to_value(AgentState::Planning {
         goal: goal.clone(),
@@ -824,7 +853,7 @@ pub async fn start_agent_run_stream(
     let run_rec = AgentRunRepository::create_run(
         &state.db,
         NewAgentRun {
-            tenant_id: ai_db::DEFAULT_TENANT_ID,
+            tenant_id,
             goal: goal.clone(),
             status: "planning".to_string(),
             state_json: initial_json,
@@ -836,8 +865,11 @@ pub async fn start_agent_run_stream(
     let (tx, rx) = mpsc::unbounded_channel();
     tokio::spawn(async move {
         send_run_event(&tx, "run_started", json!({ "run_id": run_rec.id }));
-        let engine =
-            PlanAndExecuteEngine::new(Arc::clone(&state.llm), state.agent_tools.clone(), config);
+        let engine = PlanAndExecuteEngine::new(
+            Arc::clone(&state.llm),
+            state.agent_tools_for_tenant(tenant_id),
+            config,
+        );
         let result = engine
             .run_with_progress(
                 &goal,
@@ -860,7 +892,8 @@ pub async fn start_agent_run_stream(
         let mut outcome = match result {
             Ok(outcome) => outcome,
             Err(err) => {
-                record_start_failure(&state.db, run_rec.id, &goal, &err.to_string()).await;
+                record_start_failure(&state.db, tenant_id, run_rec.id, &goal, &err.to_string())
+                    .await;
                 send_run_event(
                     &tx,
                     "error",
@@ -875,30 +908,32 @@ pub async fn start_agent_run_stream(
             }
         };
 
-        let pending_rec = match persist_plan_outcome(&state.db, run_rec.id, &mut outcome).await {
-            Ok(pending) => pending,
-            Err(err) => {
-                tracing::error!(error = %err, "Failed to persist agent run outcome");
-                record_start_failure(
-                    &state.db,
-                    run_rec.id,
-                    &goal,
-                    "Could not save the agent run outcome",
-                )
-                .await;
-                send_run_event(
-                    &tx,
-                    "error",
-                    SseAgentErrorEnvelope {
-                        error: SseAgentErrorDetail {
-                            code: "AGENT_CHECKPOINT_ERROR",
-                            message: "Could not save the agent run outcome".to_string(),
+        let pending_rec =
+            match persist_plan_outcome(&state.db, tenant_id, run_rec.id, &mut outcome).await {
+                Ok(pending) => pending,
+                Err(err) => {
+                    tracing::error!(error = %err, "Failed to persist agent run outcome");
+                    record_start_failure(
+                        &state.db,
+                        tenant_id,
+                        run_rec.id,
+                        &goal,
+                        "Could not save the agent run outcome",
+                    )
+                    .await;
+                    send_run_event(
+                        &tx,
+                        "error",
+                        SseAgentErrorEnvelope {
+                            error: SseAgentErrorDetail {
+                                code: "AGENT_CHECKPOINT_ERROR",
+                                message: "Could not save the agent run outcome".to_string(),
+                            },
                         },
-                    },
-                );
-                return;
-            }
-        };
+                    );
+                    return;
+                }
+            };
 
         if let Some(approval) = pending_rec {
             send_run_event(
@@ -944,10 +979,10 @@ pub async fn start_agent_run_stream(
 /// GET /api/agent/runs/{id}
 pub async fn get_agent_run(
     State(state): State<AppState>,
+    ctx: TenantContext,
     Path(id): Path<Uuid>,
 ) -> AppResult<Json<AgentRunDetail>> {
-    let detail =
-        AgentRunRepository::get_run_detail(&state.db, ai_db::DEFAULT_TENANT_ID, id).await?;
+    let detail = AgentRunRepository::get_run_detail(&state.db, ctx.tenant_id, id).await?;
     Ok(Json(detail))
 }
 
@@ -955,23 +990,26 @@ pub async fn get_agent_run(
 /// and resumes deterministic execution from the exact checkpoint.
 pub async fn approve_agent_run(
     State(state): State<AppState>,
+    ctx: TenantContext,
     Path(id): Path<Uuid>,
     Json(payload): Json<ApproveRunRequest>,
 ) -> AppResult<Json<AgentRunResponse>> {
+    ctx.require_admin_or_owner()?;
     // The HTTP request can disappear after the tool has been authorized. Keep
     // the decision and its checkpoint running independently of that request.
-    tokio::spawn(finish_approved_run(state, id, payload))
+    tokio::spawn(finish_approved_run(state, ctx.tenant_id, id, payload))
         .await
         .map_err(|err| AppError::Internal(err.into()))?
 }
 
 async fn finish_approved_run(
     state: AppState,
+    tenant_id: Uuid,
     id: Uuid,
     payload: ApproveRunRequest,
 ) -> AppResult<Json<AgentRunResponse>> {
     let selection = state.resolve_model_selection(payload.tier, payload.model.as_deref())?;
-    let (agent_state, plan, pending) = load_paused_run(&state.db, id).await?;
+    let (agent_state, plan, pending) = load_paused_run(&state.db, tenant_id, id).await?;
 
     let target_approval_id = payload.approval_id.unwrap_or(pending.id);
     if target_approval_id != pending.id {
@@ -993,7 +1031,7 @@ async fn finish_approved_run(
     let mut transaction = state.db.begin().await?;
     AgentRunRepository::decide_approval_on(
         &mut transaction,
-        ai_db::DEFAULT_TENANT_ID,
+        tenant_id,
         id,
         target_approval_id,
         "approved",
@@ -1002,7 +1040,7 @@ async fn finish_approved_run(
     .await?;
     AgentRunRepository::update_run_state(
         &mut *transaction,
-        ai_db::DEFAULT_TENANT_ID,
+        tenant_id,
         id,
         executing.label(),
         &executing_json,
@@ -1015,7 +1053,7 @@ async fn finish_approved_run(
 
     let engine = PlanAndExecuteEngine::new(
         Arc::clone(&state.llm),
-        state.agent_tools.clone(),
+        state.agent_tools_for_tenant(tenant_id),
         PlanExecutionConfig::default(),
     );
     let mut executed_steps = Vec::new();
@@ -1033,7 +1071,7 @@ async fn finish_approved_run(
         )
         .await;
     let result = match resumed {
-        Ok(mut outcome) => persist_plan_outcome(&state.db, id, &mut outcome).await,
+        Ok(mut outcome) => persist_plan_outcome(&state.db, tenant_id, id, &mut outcome).await,
         Err(err) => Err(AppError::Internal(err.into())),
     };
     if let Err(err) = result {
@@ -1069,12 +1107,12 @@ async fn finish_approved_run(
                 "SELECT state_json FROM agent_runs WHERE id = $1 AND tenant_id = $2 FOR UPDATE",
             )
             .bind(id)
-            .bind(ai_db::DEFAULT_TENANT_ID)
+            .bind(tenant_id)
             .fetch_one(&mut *transaction)
             .await?;
             // A connection error during commit can mask an already saved outcome.
             if current == executing_json {
-                write_plan_outcome(&mut transaction, id, &mut failed).await?;
+                write_plan_outcome(&mut transaction, tenant_id, id, &mut failed).await?;
             }
             transaction.commit().await?;
             Ok(())
@@ -1085,8 +1123,7 @@ async fn finish_approved_run(
         }
         return Err(err);
     }
-    let detail =
-        AgentRunRepository::get_run_detail(&state.db, ai_db::DEFAULT_TENANT_ID, id).await?;
+    let detail = AgentRunRepository::get_run_detail(&state.db, tenant_id, id).await?;
     Ok(Json(AgentRunResponse {
         run: detail.run,
         steps: detail.steps,
@@ -1098,10 +1135,13 @@ async fn finish_approved_run(
 /// without executing the tool and transitions the persisted run to `failed`.
 pub async fn reject_agent_run(
     State(state): State<AppState>,
+    ctx: TenantContext,
     Path(id): Path<Uuid>,
     Json(payload): Json<RejectRunRequest>,
 ) -> AppResult<Json<AgentRunResponse>> {
-    let (agent_state, plan, pending) = load_paused_run(&state.db, id).await?;
+    ctx.require_admin_or_owner()?;
+    let tenant_id = ctx.tenant_id;
+    let (agent_state, plan, pending) = load_paused_run(&state.db, tenant_id, id).await?;
 
     let target_approval_id = payload.approval_id.unwrap_or(pending.id);
     if target_approval_id != pending.id {
@@ -1120,7 +1160,7 @@ pub async fn reject_agent_run(
 
     let engine = PlanAndExecuteEngine::new(
         Arc::clone(&state.llm),
-        state.agent_tools.clone(),
+        state.agent_tools_for_tenant(tenant_id),
         PlanExecutionConfig::default(),
     );
     let mut outcome = engine
@@ -1133,17 +1173,16 @@ pub async fn reject_agent_run(
     let mut transaction = state.db.begin().await?;
     AgentRunRepository::decide_approval_on(
         &mut transaction,
-        ai_db::DEFAULT_TENANT_ID,
+        tenant_id,
         id,
         target_approval_id,
         "rejected",
         Some(reason),
     )
     .await?;
-    let _ = write_plan_outcome(&mut transaction, id, &mut outcome).await?;
+    let _ = write_plan_outcome(&mut transaction, tenant_id, id, &mut outcome).await?;
     transaction.commit().await?;
-    let detail =
-        AgentRunRepository::get_run_detail(&state.db, ai_db::DEFAULT_TENANT_ID, id).await?;
+    let detail = AgentRunRepository::get_run_detail(&state.db, tenant_id, id).await?;
     Ok(Json(AgentRunResponse {
         run: detail.run,
         steps: detail.steps,

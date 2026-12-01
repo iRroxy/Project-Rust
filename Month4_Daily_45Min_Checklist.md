@@ -44,7 +44,7 @@
     3. 更新并跑通全量 `#[sqlx::test]` 验证租户间会话、知识库切片与 Agent 运行彻底隔离。
   - **验收 Commit**：`git commit -m "feat(db): scope conversations, chunks, agent runs, and memories by tenant_id"`
 
-- [ ] **Day 95：服务端路由接入 `TenantContext` 与 RBAC 角色权限守卫**
+- [x] **Day 95：服务端路由接入 `TenantContext` 与 RBAC 角色权限守卫**
   - **10 min 速览**：划分 `Owner` / `Admin` / `Member` 权限边界，防止越权访问与误操作计费/成员配置。
   - **30 min 实战**：
     1. 为 `/api/conversations*`、`/api/documents*`、`/api/search*`、`/api/agent*` 注入 `TenantContext` 并将租户 ID 下沉到持久层与记忆键作用域。

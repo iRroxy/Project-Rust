@@ -1,5 +1,6 @@
 use crate::{
     agent::PgDocumentChunkStore,
+    auth::AuthMethod,
     error::{AppError, AppResult},
     state::AppState,
 };
@@ -33,10 +34,6 @@ pub struct PgDocumentCatalog {
 }
 
 impl PgDocumentCatalog {
-    pub fn new(db: PgPool) -> Self {
-        Self::new_for_tenant(db, ai_db::DEFAULT_TENANT_ID)
-    }
-
     pub fn new_for_tenant(db: PgPool, tenant_id: Uuid) -> Self {
         Self { db, tenant_id }
     }
@@ -58,14 +55,25 @@ impl DocumentCatalog for PgDocumentCatalog {
     }
 }
 
-/// Construct the HTTP/SSE [`McpServer`] wired into [`AppState`].
+/// Construct the HTTP/SSE [`McpServer`] wired into [`AppState`] for the default tenant.
 pub fn build_mcp_server(hybrid_search: Arc<HybridSearchService>, db: PgPool) -> Arc<McpServer> {
+    build_mcp_server_for_tenant(hybrid_search, db, ai_db::DEFAULT_TENANT_ID)
+}
+
+/// Construct a tenant-scoped HTTP/SSE [`McpServer`].
+pub fn build_mcp_server_for_tenant(
+    hybrid_search: Arc<HybridSearchService>,
+    db: PgPool,
+    tenant_id: Uuid,
+) -> Arc<McpServer> {
     let mut registry = ToolRegistry::new();
     register_mcp_knowledge_tools(&mut registry, Some(hybrid_search))
         .expect("MCP knowledge tools must always register cleanly");
 
-    let chunk_store: Arc<dyn DocumentChunkStore> = Arc::new(PgDocumentChunkStore::new(db.clone()));
-    let catalog: Arc<dyn DocumentCatalog> = Arc::new(PgDocumentCatalog::new(db));
+    let chunk_store: Arc<dyn DocumentChunkStore> =
+        Arc::new(PgDocumentChunkStore::new_for_tenant(db.clone(), tenant_id));
+    let catalog: Arc<dyn DocumentCatalog> =
+        Arc::new(PgDocumentCatalog::new_for_tenant(db, tenant_id));
     let resource_provider =
         Arc::new(KbDocumentResourceProvider::new(chunk_store).with_catalog(catalog));
 
@@ -104,26 +112,39 @@ fn extract_bearer_token(headers: &HeaderMap) -> Option<&str> {
     (!trimmed.is_empty()).then_some(trimmed)
 }
 
-fn verify_mcp_auth(state: &AppState, headers: &HeaderMap) -> AppResult<()> {
-    match state.config.mcp_auth_token.as_deref() {
-        Some(expected) => {
-            let Some(provided) = extract_bearer_token(headers) else {
-                return Err(AppError::Unauthorized(
-                    "missing or malformed Bearer token for MCP endpoint".to_string(),
-                ));
-            };
-            if !constant_time_eq(provided.as_bytes(), expected.as_bytes()) {
-                return Err(AppError::Unauthorized(
-                    "invalid MCP Bearer token".to_string(),
-                ));
-            }
-            Ok(())
-        }
-        None if state.config.is_production() => Err(AppError::ServiceUnavailable(
-            "MCP_AUTH_TOKEN must be configured in production mode".to_string(),
-        )),
-        None => Ok(()),
+async fn verify_mcp_auth(state: &AppState, headers: &HeaderMap) -> AppResult<Uuid> {
+    if let Some(expected) = state.config.mcp_auth_token.as_deref()
+        && let Some(provided) = extract_bearer_token(headers)
+        && constant_time_eq(provided.as_bytes(), expected.as_bytes())
+    {
+        return Ok(ai_db::DEFAULT_TENANT_ID);
     }
+
+    let has_tenant_creds =
+        headers.contains_key(header::AUTHORIZATION) || headers.contains_key("x-api-key");
+    if has_tenant_creds {
+        let ctx = crate::auth::resolve_tenant_context(state, headers).await?;
+        if ctx.auth_method != AuthMethod::DevDefault {
+            return Ok(ctx.tenant_id);
+        }
+        return Err(AppError::Unauthorized(
+            "invalid MCP credentials".to_string(),
+        ));
+    }
+
+    if state.config.mcp_auth_token.is_some() {
+        return Err(AppError::Unauthorized(
+            "missing or malformed Bearer token for MCP endpoint".to_string(),
+        ));
+    }
+
+    if state.config.is_production() {
+        return Err(AppError::ServiceUnavailable(
+            "MCP_AUTH_TOKEN must be configured in production mode".to_string(),
+        ));
+    }
+
+    Ok(ai_db::DEFAULT_TENANT_ID)
 }
 
 fn prefers_sse(headers: &HeaderMap) -> bool {
@@ -141,9 +162,10 @@ pub async fn mcp_post(
     headers: HeaderMap,
     body: String,
 ) -> AppResult<Response> {
-    verify_mcp_auth(&state, &headers)?;
+    let tenant_id = verify_mcp_auth(&state, &headers).await?;
 
-    let Some(response) = state.mcp_server.handle_line(body.trim()).await else {
+    let server = state.mcp_server_for_tenant(tenant_id);
+    let Some(response) = server.handle_line(body.trim()).await else {
         return Ok(StatusCode::ACCEPTED.into_response());
     };
 
@@ -163,7 +185,7 @@ pub async fn mcp_sse(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> AppResult<Sse<impl Stream<Item = Result<Event, Infallible>>>> {
-    verify_mcp_auth(&state, &headers)?;
+    let _tenant_id = verify_mcp_auth(&state, &headers).await?;
 
     let endpoint_event = Event::default().event("endpoint").data("/mcp");
     let initial = tokio_stream::iter([Ok::<Event, Infallible>(endpoint_event)]);

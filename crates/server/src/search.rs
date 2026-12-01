@@ -1,4 +1,5 @@
 use crate::{
+    auth::TenantContext,
     error::{AppError, AppResult},
     state::AppState,
 };
@@ -52,6 +53,7 @@ pub struct VectorSearchResponse {
 /// and performs Top-K cosine similarity retrieval against PostgreSQL `pgvector` HNSW index.
 pub async fn vector_search(
     State(state): State<AppState>,
+    ctx: TenantContext,
     Json(payload): Json<VectorSearchRequest>,
 ) -> AppResult<Json<VectorSearchResponse>> {
     let query = payload.query.trim();
@@ -93,7 +95,7 @@ pub async fn vector_search(
     let embedding_identity = state.embeddings.embedding_identity();
     let hits = ChunkRepository::search_similar_chunks_filtered(
         &state.db,
-        ai_db::DEFAULT_TENANT_ID,
+        ctx.tenant_id,
         &query_vector,
         payload.top_k,
         payload.min_similarity,
@@ -158,6 +160,7 @@ pub struct HybridSearchApiRequest {
 /// and fuses candidates using Reciprocal Rank Fusion (RRF).
 pub async fn hybrid_search(
     State(state): State<AppState>,
+    ctx: TenantContext,
     Json(payload): Json<HybridSearchApiRequest>,
 ) -> AppResult<Json<HybridSearchResult>> {
     let query = payload.query.trim();
@@ -215,7 +218,7 @@ pub async fn hybrid_search(
     }
 
     let result = state
-        .hybrid_search
+        .hybrid_search_for_tenant(ctx.tenant_id)
         .search_rrf_with_rerank(req, payload.rrf_k, payload.top_k, payload.rerank)
         .await?;
 

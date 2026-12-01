@@ -1,4 +1,5 @@
 use crate::{
+    auth::TenantContext,
     error::{AppError, AppResult},
     rag::{
         RagOptions, StreamCitations, extract_citation_indices, rag_chat_messages,
@@ -35,6 +36,7 @@ pub struct CreateConversationRequest {
 /// POST /api/conversations
 pub async fn create_conversation(
     State(state): State<AppState>,
+    ctx: TenantContext,
     Json(payload): Json<CreateConversationRequest>,
 ) -> AppResult<(StatusCode, Json<Conversation>)> {
     let title = payload
@@ -43,26 +45,26 @@ pub async fn create_conversation(
         .map(str::trim)
         .filter(|t| !t.is_empty());
     let conversation =
-        ai_db::conversations::create_conversation(&state.db, ai_db::DEFAULT_TENANT_ID, title)
-            .await?;
+        ai_db::conversations::create_conversation(&state.db, ctx.tenant_id, title).await?;
     Ok((StatusCode::CREATED, Json(conversation)))
 }
 
 /// GET /api/conversations
 pub async fn list_conversations(
     State(state): State<AppState>,
+    ctx: TenantContext,
 ) -> AppResult<Json<Vec<Conversation>>> {
-    let conversations =
-        ai_db::conversations::list_conversations(&state.db, ai_db::DEFAULT_TENANT_ID).await?;
+    let conversations = ai_db::conversations::list_conversations(&state.db, ctx.tenant_id).await?;
     Ok(Json(conversations))
 }
 
 /// DELETE /api/conversations/{id}
 pub async fn delete_conversation(
     State(state): State<AppState>,
+    ctx: TenantContext,
     Path(id): Path<Uuid>,
 ) -> AppResult<StatusCode> {
-    if ai_db::conversations::delete_conversation(&state.db, ai_db::DEFAULT_TENANT_ID, id).await? {
+    if ai_db::conversations::delete_conversation(&state.db, ctx.tenant_id, id).await? {
         Ok(StatusCode::NO_CONTENT)
     } else {
         Err(AppError::NotFound(format!("conversation {id} not found")))
@@ -77,11 +79,12 @@ pub struct MessagesQuery {
 /// GET /api/conversations/{id}/messages?limit=50
 pub async fn list_messages(
     State(state): State<AppState>,
+    ctx: TenantContext,
     Path(id): Path<Uuid>,
     Query(query): Query<MessagesQuery>,
 ) -> AppResult<Json<Vec<Message>>> {
-    // 会话不存在要返回 404,而不是 200 + 空数组
-    if ai_db::conversations::get_conversation(&state.db, ai_db::DEFAULT_TENANT_ID, id)
+    // 会话不存在或属于其他租户要返回 404,而不是 200 + 空数组
+    if ai_db::conversations::get_conversation(&state.db, ctx.tenant_id, id)
         .await?
         .is_none()
     {
@@ -120,6 +123,7 @@ fn history_to_chat_messages(history: &[ChatHistoryMessage]) -> Vec<ChatMessage<'
 
 async fn prepare_chat<'request>(
     state: &AppState,
+    tenant_id: Uuid,
     id: Uuid,
     request: &'request ConversationChatRequest,
 ) -> AppResult<(
@@ -137,7 +141,7 @@ async fn prepare_chat<'request>(
     if prompt.is_empty() {
         return Err(AppError::BadRequest("prompt cannot be empty".to_string()));
     }
-    if ai_db::conversations::get_conversation(&state.db, ai_db::DEFAULT_TENANT_ID, id)
+    if ai_db::conversations::get_conversation(&state.db, tenant_id, id)
         .await?
         .is_none()
     {
@@ -186,16 +190,24 @@ async fn save_assistant_reply(
 /// POST /api/conversations/{id}/chat
 pub async fn chat(
     State(state): State<AppState>,
+    ctx: TenantContext,
     Path(id): Path<Uuid>,
     Json(payload): Json<ConversationChatRequest>,
 ) -> AppResult<Json<Message>> {
-    let (selection, history, rag_options) = prepare_chat(&state, id, &payload).await?;
+    let (selection, history, rag_options) =
+        prepare_chat(&state, ctx.tenant_id, id, &payload).await?;
     let prompt = payload.prompt.trim();
     let history_messages = history_to_chat_messages(&history);
 
     let (reply, packet) = if payload.use_rag {
-        let (system_prompt, prior_history, packet) =
-            retrieve_and_assemble_context(&state, prompt, &history_messages, &rag_options).await?;
+        let (system_prompt, prior_history, packet) = retrieve_and_assemble_context(
+            &state,
+            ctx.tenant_id,
+            prompt,
+            &history_messages,
+            &rag_options,
+        )
+        .await?;
         let llm_messages = rag_chat_messages(&system_prompt, prior_history, prompt);
         (
             state.llm.chat_completion(&llm_messages, selection).await?,
@@ -225,16 +237,24 @@ struct StreamDone {
 /// POST /api/conversations/{id}/chat/stream
 pub async fn chat_stream(
     State(state): State<AppState>,
+    ctx: TenantContext,
     Path(id): Path<Uuid>,
     Json(payload): Json<ConversationChatRequest>,
 ) -> AppResult<Sse<impl Stream<Item = Result<Event, Infallible>>>> {
-    let (selection, history, rag_options) = prepare_chat(&state, id, &payload).await?;
+    let (selection, history, rag_options) =
+        prepare_chat(&state, ctx.tenant_id, id, &payload).await?;
     let prompt = payload.prompt.trim();
     let history_messages = history_to_chat_messages(&history);
 
     let (citations_packet, stream) = if payload.use_rag {
-        let (system_prompt, prior_history, packet) =
-            retrieve_and_assemble_context(&state, prompt, &history_messages, &rag_options).await?;
+        let (system_prompt, prior_history, packet) = retrieve_and_assemble_context(
+            &state,
+            ctx.tenant_id,
+            prompt,
+            &history_messages,
+            &rag_options,
+        )
+        .await?;
         let llm_messages = rag_chat_messages(&system_prompt, prior_history, prompt);
         let stream = state.llm.chat_stream(&llm_messages, selection).await?;
         (Some(packet), stream)

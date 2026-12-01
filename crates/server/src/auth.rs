@@ -42,6 +42,10 @@ impl TenantRole {
             ))),
         }
     }
+
+    pub fn is_admin_or_owner(self) -> bool {
+        matches!(self, Self::Owner | Self::Admin)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -76,11 +80,25 @@ impl TenantContext {
             auth_method: AuthMethod::DevDefault,
         }
     }
+
+    pub fn require_admin_or_owner(&self) -> AppResult<()> {
+        if self.role.is_admin_or_owner() {
+            Ok(())
+        } else {
+            Err(AppError::Forbidden(
+                "this operation requires owner or admin role".to_string(),
+            ))
+        }
+    }
 }
 
 /// Extractor requiring non-anonymous JWT or API Key credentials even in development mode.
 #[derive(Debug, Clone)]
 pub struct AuthenticatedTenant(pub TenantContext);
+
+/// Declarative RBAC extractor requiring authenticated `Owner` or `Admin` role.
+#[derive(Debug, Clone)]
+pub struct AdminTenant(pub TenantContext);
 
 impl<S> FromRequestParts<S> for TenantContext
 where
@@ -112,6 +130,21 @@ where
                 "authentication required; provide Bearer JWT or X-API-Key".to_string(),
             ));
         }
+        Ok(Self(ctx))
+    }
+}
+
+impl<S> FromRequestParts<S> for AdminTenant
+where
+    AppState: FromRef<S>,
+    S: Send + Sync,
+{
+    type Rejection = AppError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
+        let AuthenticatedTenant(ctx) =
+            AuthenticatedTenant::from_request_parts(parts, state).await?;
+        ctx.require_admin_or_owner()?;
         Ok(Self(ctx))
     }
 }
@@ -495,7 +528,7 @@ pub async fn me(
 /// POST /api/auth/api-keys
 pub async fn create_api_key(
     State(state): State<AppState>,
-    AuthenticatedTenant(ctx): AuthenticatedTenant,
+    AdminTenant(ctx): AdminTenant,
     Json(payload): Json<CreateApiKeyRequest>,
 ) -> AppResult<(StatusCode, Json<CreateApiKeyResponse>)> {
     let user_id = ctx.user_id.ok_or_else(|| {
@@ -524,7 +557,7 @@ pub async fn create_api_key(
 /// GET /api/auth/api-keys
 pub async fn list_api_keys(
     State(state): State<AppState>,
-    AuthenticatedTenant(ctx): AuthenticatedTenant,
+    AdminTenant(ctx): AdminTenant,
 ) -> AppResult<Json<Vec<ApiKeyRecord>>> {
     let keys = TenantRepository::list_api_keys(&state.db, ctx.tenant_id).await?;
     Ok(Json(keys))
@@ -533,7 +566,7 @@ pub async fn list_api_keys(
 /// DELETE /api/auth/api-keys/{id}
 pub async fn revoke_api_key(
     State(state): State<AppState>,
-    AuthenticatedTenant(ctx): AuthenticatedTenant,
+    AdminTenant(ctx): AdminTenant,
     Path(id): Path<Uuid>,
 ) -> AppResult<StatusCode> {
     if TenantRepository::revoke_api_key(&state.db, ctx.tenant_id, id).await? {
@@ -541,6 +574,51 @@ pub async fn revoke_api_key(
     } else {
         Err(AppError::NotFound(format!("API key {id} not found")))
     }
+}
+
+#[derive(Deserialize)]
+pub struct CreateMemberRequest {
+    pub email: String,
+    pub password: String,
+    #[serde(default = "default_member_role")]
+    pub role: String,
+}
+
+fn default_member_role() -> String {
+    "member".to_string()
+}
+
+/// POST /api/auth/members
+pub async fn create_member(
+    State(state): State<AppState>,
+    AdminTenant(ctx): AdminTenant,
+    Json(payload): Json<CreateMemberRequest>,
+) -> AppResult<(StatusCode, Json<UserRecord>)> {
+    let role = payload.role.trim().to_ascii_lowercase();
+    if role == "admin" && ctx.role != TenantRole::Owner {
+        return Err(AppError::Forbidden(
+            "only workspace owners can assign admin role".to_string(),
+        ));
+    }
+    let password_hash = hash_password(&payload.password).await?;
+    let user = TenantRepository::add_user_to_tenant(
+        &state.db,
+        ctx.tenant_id,
+        &payload.email,
+        &password_hash,
+        &role,
+    )
+    .await?;
+    Ok((StatusCode::CREATED, Json(user)))
+}
+
+/// GET /api/auth/members
+pub async fn list_members(
+    State(state): State<AppState>,
+    AdminTenant(ctx): AdminTenant,
+) -> AppResult<Json<Vec<UserRecord>>> {
+    let members = TenantRepository::list_tenant_users(&state.db, ctx.tenant_id).await?;
+    Ok(Json(members))
 }
 
 #[cfg(test)]
@@ -891,5 +969,485 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(bad_bearer.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    async fn json_request(
+        app: &axum::Router,
+        method: &str,
+        uri: &str,
+        bearer: Option<&str>,
+        body: Option<Value>,
+    ) -> (StatusCode, Value) {
+        let mut builder = Request::builder().method(method).uri(uri);
+        if let Some(token) = bearer {
+            builder = builder.header(header::AUTHORIZATION, format!("Bearer {token}"));
+        }
+        let req = if let Some(payload) = body {
+            builder
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(payload.to_string()))
+                .unwrap()
+        } else {
+            builder.body(Body::empty()).unwrap()
+        };
+        let resp = app.clone().oneshot(req).await.unwrap();
+        let status = resp.status();
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let parsed = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        (status, parsed)
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn cross_tenant_isolation_and_rbac_guards_across_routes(pool: ai_db::PgPool) {
+        use ai_agent::{Tool, ToolOutput, ToolRegistry, ToolRiskLevel, ToolSpec};
+        use ai_core::{
+            ModelProvider, ModelSelection, ToolCall, ToolChatResponse, ToolChoice, ToolDefinition,
+            llm::ChatMessage,
+            provider::{BoxFuture, ModelSelectionError, TokenStream},
+        };
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct PlanStubProvider;
+
+        impl ModelProvider for PlanStubProvider {
+            fn resolve_model(
+                &self,
+                _selection: ModelSelection<'_>,
+            ) -> Result<String, ModelSelectionError> {
+                Ok("stub-planner".to_string())
+            }
+
+            fn chat_completion<'a>(
+                &'a self,
+                _messages: &'a [ChatMessage<'a>],
+                _selection: ModelSelection<'a>,
+            ) -> BoxFuture<'a, anyhow::Result<String>> {
+                Box::pin(async { Ok("final synthesized answer".to_string()) })
+            }
+
+            fn chat_stream<'a>(
+                &'a self,
+                _messages: &'a [ChatMessage<'a>],
+                _selection: ModelSelection<'a>,
+            ) -> BoxFuture<'a, anyhow::Result<TokenStream>> {
+                Box::pin(async { Ok(futures_util::stream::empty().boxed()) })
+            }
+
+            fn structured_completion<'a>(
+                &'a self,
+                _prompt: &'a str,
+                _schema: &'a Value,
+                _selection: ModelSelection<'a>,
+            ) -> BoxFuture<'a, anyhow::Result<Value>> {
+                Box::pin(async {
+                    Ok(json!({
+                        "result": {
+                            "plan_id": "rbac-hitl-plan",
+                            "goal": "Execute guarded tool",
+                            "steps": [{
+                                "id": "danger_step",
+                                "title": "Invoke guarded tool",
+                                "tool_name": "dangerous_action",
+                                "arguments": {"target": "prod"},
+                                "read_only": false,
+                                "done_criteria": "Approved and executed"
+                            }]
+                        }
+                    }))
+                })
+            }
+
+            fn chat_with_tools<'a>(
+                &'a self,
+                _messages: &'a [ai_core::AgentMessage],
+                _tools: &'a [ToolDefinition],
+                _tool_choice: Option<&'a ToolChoice>,
+                _selection: ModelSelection<'a>,
+            ) -> BoxFuture<'a, anyhow::Result<ToolChatResponse>> {
+                Box::pin(async {
+                    Ok(ToolChatResponse {
+                        content: Some("ok".to_string()),
+                        tool_calls: Vec::<ToolCall>::new(),
+                        finish_reason: Some("stop".to_string()),
+                    })
+                })
+            }
+        }
+
+        use futures_util::StreamExt;
+
+        struct GuardedDummyTool {
+            spec: ToolSpec,
+            calls: Arc<AtomicUsize>,
+        }
+        impl Tool for GuardedDummyTool {
+            fn spec(&self) -> &ToolSpec {
+                &self.spec
+            }
+
+            fn execute<'a>(
+                &'a self,
+                _arguments: Value,
+            ) -> std::pin::Pin<
+                Box<
+                    dyn std::future::Future<
+                            Output = Result<ToolOutput, ai_agent::ToolExecutionError>,
+                        > + Send
+                        + 'a,
+                >,
+            > {
+                let calls = Arc::clone(&self.calls);
+                Box::pin(async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    Ok(ToolOutput::text("executed"))
+                })
+            }
+        }
+
+        let tool_calls = Arc::new(AtomicUsize::new(0));
+        let mut tools = ToolRegistry::new();
+        tools
+            .register(Arc::new(GuardedDummyTool {
+                spec: ToolSpec {
+                    name: "dangerous_action".to_string(),
+                    description: "Guarded operation".to_string(),
+                    parameters_schema: json!({
+                        "type": "object",
+                        "properties": { "target": { "type": "string" } },
+                        "required": ["target"]
+                    }),
+                    risk_level: ToolRiskLevel::RequiresApproval,
+                },
+                calls: Arc::clone(&tool_calls),
+            }))
+            .unwrap();
+
+        let state = AppState::with_provider(
+            test_config(
+                "test",
+                Some("rbac-isolation-jwt-secret-at-least-32-bytes"),
+                true,
+            ),
+            pool,
+            Arc::new(PlanStubProvider),
+        )
+        .with_agent_tools(tools);
+        let app = build_app(state);
+
+        // Register Tenant A (Owner) & Tenant B (Owner).
+        let (st, reg_a) = json_request(
+            &app,
+            "POST",
+            "/api/auth/register",
+            None,
+            Some(json!({
+                "email": "owner-a@alpha.io",
+                "password": "alpha-owner-password",
+                "workspace_name": "Alpha"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+        let owner_a = reg_a["access_token"].as_str().unwrap().to_string();
+
+        let (st, reg_b) = json_request(
+            &app,
+            "POST",
+            "/api/auth/register",
+            None,
+            Some(json!({
+                "email": "owner-b@beta.io",
+                "password": "beta-owner-password",
+                "workspace_name": "Beta"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+        let owner_b = reg_b["access_token"].as_str().unwrap().to_string();
+
+        // Owner A creates an Admin and a Member.
+        let (st, _) = json_request(
+            &app,
+            "POST",
+            "/api/auth/members",
+            Some(&owner_a),
+            Some(json!({
+                "email": "admin-a@alpha.io",
+                "password": "alpha-admin-password",
+                "role": "admin"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+        let (st, login_admin) = json_request(
+            &app,
+            "POST",
+            "/api/auth/login",
+            None,
+            Some(json!({
+                "email": "admin-a@alpha.io",
+                "password": "alpha-admin-password"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let admin_a = login_admin["access_token"].as_str().unwrap().to_string();
+
+        // Admin cannot elevate another user to admin (403), but can add a member (201).
+        let (st, _) = json_request(
+            &app,
+            "POST",
+            "/api/auth/members",
+            Some(&admin_a),
+            Some(json!({
+                "email": "escalate@alpha.io",
+                "password": "member-password-1",
+                "role": "admin"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+
+        let (st, _) = json_request(
+            &app,
+            "POST",
+            "/api/auth/members",
+            Some(&admin_a),
+            Some(json!({
+                "email": "member-a@alpha.io",
+                "password": "alpha-member-password",
+                "role": "member"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+        let (st, login_member) = json_request(
+            &app,
+            "POST",
+            "/api/auth/login",
+            None,
+            Some(json!({
+                "email": "member-a@alpha.io",
+                "password": "alpha-member-password"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let member_a = login_member["access_token"].as_str().unwrap().to_string();
+
+        // Tenant A creates a conversation & ingests a document.
+        let (st, conv_a) = json_request(
+            &app,
+            "POST",
+            "/api/conversations",
+            Some(&owner_a),
+            Some(json!({ "title": "Alpha Secret Thread" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+        let conv_a_id = conv_a["id"].as_str().unwrap().to_string();
+
+        let (st, ingest_a) = json_request(
+            &app,
+            "POST",
+            "/api/documents/ingest",
+            Some(&owner_a),
+            Some(json!({
+                "document_id": "alpha-roadmap",
+                "filename": "alpha.md",
+                "content": "# Alpha Secret\n\nQuantumFluxGatekeeper deployment instructions."
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(ingest_a["total_chunks"].as_u64().unwrap() >= 1);
+
+        // Tenant A starts an Agent run that pauses at awaiting_approval.
+        let (st, run_a) = json_request(
+            &app,
+            "POST",
+            "/api/agent/runs",
+            Some(&owner_a),
+            Some(json!({ "goal": "Execute guarded tool" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let run_a_id = run_a["run"]["id"].as_str().unwrap().to_string();
+        let approval_a_id = run_a["pending_approval"]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert_eq!(run_a["run"]["status"], "awaiting_approval");
+
+        // --- Cross-tenant isolation assertions (Tenant B vs Tenant A) ---
+        let (st, conv_list_b) =
+            json_request(&app, "GET", "/api/conversations", Some(&owner_b), None).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(conv_list_b.as_array().unwrap().len(), 0);
+
+        let (st, _) = json_request(
+            &app,
+            "GET",
+            &format!("/api/conversations/{conv_a_id}/messages"),
+            Some(&owner_b),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::NOT_FOUND);
+
+        let (st, _) = json_request(
+            &app,
+            "POST",
+            &format!("/api/conversations/{conv_a_id}/chat"),
+            Some(&owner_b),
+            Some(json!({ "prompt": "steal context" })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::NOT_FOUND);
+
+        let (st, _) = json_request(
+            &app,
+            "DELETE",
+            &format!("/api/conversations/{conv_a_id}"),
+            Some(&owner_b),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::NOT_FOUND);
+
+        let (st, vec_b) = json_request(
+            &app,
+            "POST",
+            "/api/search/vector",
+            Some(&owner_b),
+            Some(json!({ "query": "QuantumFluxGatekeeper", "top_k": 5 })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(vec_b["total_hits"], 0);
+
+        let (st, hyb_b) = json_request(
+            &app,
+            "POST",
+            "/api/search/hybrid",
+            Some(&owner_b),
+            Some(json!({ "query": "QuantumFluxGatekeeper", "top_k": 5 })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(hyb_b["hits"].as_array().unwrap().len(), 0);
+
+        // Tenant B cannot inspect, approve, or reject Tenant A's HITL run.
+        let (st, _) = json_request(
+            &app,
+            "GET",
+            &format!("/api/agent/runs/{run_a_id}"),
+            Some(&owner_b),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::NOT_FOUND);
+
+        let (st, _) = json_request(
+            &app,
+            "POST",
+            &format!("/api/agent/runs/{run_a_id}/approve"),
+            Some(&owner_b),
+            Some(json!({ "approval_id": approval_a_id })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::NOT_FOUND);
+        assert_eq!(tool_calls.load(Ordering::SeqCst), 0);
+
+        // MCP /mcp with Tenant B JWT sees 0 Tenant A documents.
+        let (st, mcp_b) = json_request(
+            &app,
+            "POST",
+            "/mcp",
+            Some(&owner_b),
+            Some(json!({ "jsonrpc": "2.0", "id": 1, "method": "resources/list", "params": {} })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(mcp_b["result"]["resources"].as_array().unwrap().len(), 0);
+
+        // --- RBAC assertions (Member inside Tenant A) ---
+        for (method, uri, body) in [
+            ("GET", "/api/auth/api-keys".to_string(), None),
+            (
+                "POST",
+                "/api/auth/api-keys".to_string(),
+                Some(json!({ "name": "forbidden" })),
+            ),
+            ("GET", "/api/auth/members".to_string(), None),
+            (
+                "POST",
+                "/api/documents/ingest".to_string(),
+                Some(json!({
+                    "document_id": "member-upload",
+                    "filename": "note.md",
+                    "content": "forbidden ingest"
+                })),
+            ),
+            (
+                "POST",
+                format!("/api/agent/runs/{run_a_id}/approve"),
+                Some(json!({ "approval_id": approval_a_id })),
+            ),
+            (
+                "POST",
+                format!("/api/agent/runs/{run_a_id}/reject"),
+                Some(json!({ "approval_id": approval_a_id })),
+            ),
+        ] {
+            let (st, _) = json_request(&app, method, &uri, Some(&member_a), body).await;
+            assert_eq!(
+                st,
+                StatusCode::FORBIDDEN,
+                "Member must receive 403 on {method} {uri}"
+            );
+        }
+
+        // Member CAN read conversations, search own tenant knowledge base, and inspect own tenant run.
+        let (st, conv_list_member) =
+            json_request(&app, "GET", "/api/conversations", Some(&member_a), None).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(conv_list_member.as_array().unwrap().len(), 1);
+
+        let (st, vec_member) = json_request(
+            &app,
+            "POST",
+            "/api/search/vector",
+            Some(&member_a),
+            Some(json!({ "query": "QuantumFluxGatekeeper", "top_k": 5 })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(vec_member["total_hits"].as_u64().unwrap() >= 1);
+
+        let (st, run_member) = json_request(
+            &app,
+            "GET",
+            &format!("/api/agent/runs/{run_a_id}"),
+            Some(&member_a),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(run_member["run"]["status"], "awaiting_approval");
+
+        // Admin CAN approve Tenant A's run, executing the guarded tool exactly once.
+        let (st, approved) = json_request(
+            &app,
+            "POST",
+            &format!("/api/agent/runs/{run_a_id}/approve"),
+            Some(&admin_a),
+            Some(json!({ "approval_id": approval_a_id })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(approved["run"]["status"], "completed");
+        assert_eq!(tool_calls.load(Ordering::SeqCst), 1);
     }
 }

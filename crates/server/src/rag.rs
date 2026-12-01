@@ -1,4 +1,5 @@
 use crate::{
+    auth::TenantContext,
     error::{AppError, AppResult},
     state::AppState,
     stream::{send_reply_error, stream_reply},
@@ -51,10 +52,6 @@ pub struct PgVectorRetriever {
 }
 
 impl PgVectorRetriever {
-    pub fn new(db: PgPool) -> Self {
-        Self::new_for_tenant(db, ai_db::DEFAULT_TENANT_ID)
-    }
-
     pub fn new_for_tenant(db: PgPool, tenant_id: Uuid) -> Self {
         Self { db, tenant_id }
     }
@@ -91,10 +88,6 @@ pub struct PgKeywordRetriever {
 }
 
 impl PgKeywordRetriever {
-    pub fn new(db: PgPool) -> Self {
-        Self::new_for_tenant(db, ai_db::DEFAULT_TENANT_ID)
-    }
-
     pub fn new_for_tenant(db: PgPool, tenant_id: Uuid) -> Self {
         Self { db, tenant_id }
     }
@@ -152,10 +145,19 @@ pub fn build_pg_hybrid_search(
     db: PgPool,
     embeddings: Arc<dyn EmbeddingProvider>,
 ) -> HybridSearchService {
+    build_pg_hybrid_search_for_tenant(db, ai_db::DEFAULT_TENANT_ID, embeddings)
+}
+
+/// Build a tenant-scoped PostgreSQL [`HybridSearchService`] with partial-degradation resilience.
+pub fn build_pg_hybrid_search_for_tenant(
+    db: PgPool,
+    tenant_id: Uuid,
+    embeddings: Arc<dyn EmbeddingProvider>,
+) -> HybridSearchService {
     HybridSearchService::new(
         embeddings,
-        Arc::new(PgVectorRetriever::new(db.clone())),
-        Arc::new(PgKeywordRetriever::new(db)),
+        Arc::new(PgVectorRetriever::new_for_tenant(db.clone(), tenant_id)),
+        Arc::new(PgKeywordRetriever::new_for_tenant(db, tenant_id)),
     )
     .with_partial_results(true)
 }
@@ -278,6 +280,7 @@ pub fn validate_rag_prompt(state: &AppState, prompt: &str) -> AppResult<()> {
 /// Execute dual-channel hybrid retrieval + RRF fusion and budget both history and references.
 pub async fn retrieve_and_assemble_context<'history, 'text>(
     state: &AppState,
+    tenant_id: Uuid,
     query: &str,
     prior_history: &'history [ChatMessage<'text>],
     options: &RagOptions,
@@ -355,7 +358,7 @@ pub async fn retrieve_and_assemble_context<'history, 'text>(
     }
 
     let search_result = state
-        .hybrid_search
+        .hybrid_search_for_tenant(tenant_id)
         .search_rrf_with_rerank(search_req, options.rrf_k, options.top_k, options.rerank)
         .await?;
 
@@ -486,6 +489,7 @@ pub struct RagStreamDone {
 /// 3. `event: done` — terminal [`RagStreamDone`] summarizing citations and referenced indices
 pub async fn rag_chat_stream(
     State(state): State<AppState>,
+    ctx: TenantContext,
     Json(payload): Json<RagStreamRequest>,
 ) -> AppResult<Sse<impl Stream<Item = Result<Event, Infallible>>>> {
     let prompt = payload.prompt.trim();
@@ -514,7 +518,8 @@ pub async fn rag_chat_stream(
         .collect();
 
     let (system_prompt, history, packet) =
-        retrieve_and_assemble_context(&state, prompt, &prior_history, &payload.rag).await?;
+        retrieve_and_assemble_context(&state, ctx.tenant_id, prompt, &prior_history, &payload.rag)
+            .await?;
     let llm_messages = rag_chat_messages(&system_prompt, history, prompt);
     let stream = state.llm.chat_stream(&llm_messages, selection).await?;
 

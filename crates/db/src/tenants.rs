@@ -267,6 +267,58 @@ impl TenantRepository {
         Ok(row)
     }
 
+    pub async fn add_user_to_tenant(
+        pool: &PgPool,
+        tenant_id: Uuid,
+        email: &str,
+        password_hash: &str,
+        role: &str,
+    ) -> Result<UserRecord, TenantRepoError> {
+        let email = normalize_email(email)?;
+        let password_hash = normalize_non_empty(password_hash, "password_hash", 512)?;
+        let role = role.trim().to_ascii_lowercase();
+        if role != "admin" && role != "member" {
+            return Err(TenantRepoError::InvalidInput(
+                "member role must be 'admin' or 'member'".to_string(),
+            ));
+        }
+
+        let row = sqlx::query_as::<_, UserRecord>(
+            r#"
+            INSERT INTO users (tenant_id, email, password_hash, role)
+            VALUES ($1, $2, $3, $4)
+            RETURNING id, tenant_id, email, password_hash, role, created_at, updated_at
+            "#,
+        )
+        .bind(tenant_id)
+        .bind(&email)
+        .bind(&password_hash)
+        .bind(&role)
+        .fetch_one(pool)
+        .await
+        .map_err(|err| map_sqlx_err(err, "an account with this email already exists"))?;
+
+        Ok(row)
+    }
+
+    pub async fn list_tenant_users(
+        pool: &PgPool,
+        tenant_id: Uuid,
+    ) -> Result<Vec<UserRecord>, TenantRepoError> {
+        let rows = sqlx::query_as::<_, UserRecord>(
+            r#"
+            SELECT id, tenant_id, email, password_hash, role, created_at, updated_at
+            FROM users
+            WHERE tenant_id = $1
+            ORDER BY created_at ASC
+            "#,
+        )
+        .bind(tenant_id)
+        .fetch_all(pool)
+        .await?;
+        Ok(rows)
+    }
+
     pub async fn create_api_key(
         pool: &PgPool,
         tenant_id: Uuid,

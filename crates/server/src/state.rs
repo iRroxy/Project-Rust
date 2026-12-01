@@ -334,6 +334,9 @@ pub struct AppState {
     pub mcp_server: Arc<ai_mcp::McpServer>,
     pub db: PgPool,
     models: Arc<ModelsInfo>,
+    custom_hybrid_search: bool,
+    custom_agent_tools: bool,
+    custom_mcp_server: bool,
 }
 
 fn build_reranker(config: &AppConfig) -> Arc<dyn Reranker> {
@@ -547,6 +550,9 @@ impl AppState {
             mcp_server,
             db,
             models: Arc::new(models),
+            custom_hybrid_search: false,
+            custom_agent_tools: false,
+            custom_mcp_server: false,
         }
     }
 
@@ -590,6 +596,9 @@ impl AppState {
             mcp_server,
             db,
             models: Arc::new(models_info),
+            custom_hybrid_search: false,
+            custom_agent_tools: false,
+            custom_mcp_server: false,
         }
     }
 
@@ -606,12 +615,14 @@ impl AppState {
         self.mcp_server =
             crate::mcp::build_mcp_server(Arc::new(self.hybrid_search.clone()), self.db.clone());
         self.embeddings = embeddings;
+        self.custom_hybrid_search = false;
         self
     }
 
     #[cfg(test)]
     pub fn with_hybrid_search(mut self, hybrid_search: HybridSearchService) -> Self {
         self.hybrid_search = hybrid_search;
+        self.custom_hybrid_search = true;
         self.agent_tools = crate::agent::build_agent_tool_registry(
             Arc::new(self.hybrid_search.clone()),
             self.db.clone(),
@@ -624,6 +635,7 @@ impl AppState {
     #[cfg(test)]
     pub fn with_agent_tools(mut self, tools: ai_agent::ToolRegistry) -> Self {
         self.agent_tools = tools;
+        self.custom_agent_tools = true;
         self
     }
 
@@ -631,7 +643,42 @@ impl AppState {
     #[allow(dead_code)]
     pub fn with_mcp_server(mut self, mcp_server: Arc<ai_mcp::McpServer>) -> Self {
         self.mcp_server = mcp_server;
+        self.custom_mcp_server = true;
         self
+    }
+
+    pub fn hybrid_search_for_tenant(&self, tenant_id: uuid::Uuid) -> HybridSearchService {
+        if self.custom_hybrid_search {
+            return self.hybrid_search.clone();
+        }
+        crate::rag::build_pg_hybrid_search_for_tenant(
+            self.db.clone(),
+            tenant_id,
+            Arc::clone(&self.embeddings),
+        )
+        .with_reranker(Arc::clone(&self.reranker))
+    }
+
+    pub fn agent_tools_for_tenant(&self, tenant_id: uuid::Uuid) -> ai_agent::ToolRegistry {
+        if self.custom_agent_tools {
+            return self.agent_tools.clone();
+        }
+        crate::agent::build_agent_tool_registry_for_tenant(
+            Arc::new(self.hybrid_search_for_tenant(tenant_id)),
+            self.db.clone(),
+            tenant_id,
+        )
+    }
+
+    pub fn mcp_server_for_tenant(&self, tenant_id: uuid::Uuid) -> Arc<ai_mcp::McpServer> {
+        if self.custom_mcp_server {
+            return Arc::clone(&self.mcp_server);
+        }
+        crate::mcp::build_mcp_server_for_tenant(
+            Arc::new(self.hybrid_search_for_tenant(tenant_id)),
+            self.db.clone(),
+            tenant_id,
+        )
     }
 
     pub fn models_info(&self) -> &ModelsInfo {

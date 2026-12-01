@@ -14,6 +14,7 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::{
+    auth::TenantContext,
     error::{AppError, AppResult},
     state::AppState,
 };
@@ -364,8 +365,10 @@ pub async fn chunk_document(
 /// parse -> semantic/AST chunk -> rate-limited batch embed -> pgvector bulk upsert.
 pub async fn ingest_document(
     State(state): State<AppState>,
+    ctx: TenantContext,
     Json(payload): Json<IngestDocumentRequest>,
 ) -> AppResult<Json<IngestDocumentResponse>> {
+    ctx.require_admin_or_owner()?;
     let filename = payload.filename.trim().replace('\\', "/");
     if filename.is_empty() {
         return Err(AppError::BadRequest("filename cannot be empty".to_string()));
@@ -467,7 +470,7 @@ pub async fn ingest_document(
     let summary = loop {
         let reusable_hashes: HashSet<_> = ChunkRepository::list_chunk_hashes_by_document(
             &state.db,
-            ai_db::DEFAULT_TENANT_ID,
+            ctx.tenant_id,
             &document_id,
             Some(&embedding_identity),
         )
@@ -510,7 +513,7 @@ pub async fn ingest_document(
         let upsert_started = Instant::now();
         let result = ChunkRepository::sync_document_chunks(
             &state.db,
-            ai_db::DEFAULT_TENANT_ID,
+            ctx.tenant_id,
             &document_id,
             &embedding_identity,
             &new_chunks,

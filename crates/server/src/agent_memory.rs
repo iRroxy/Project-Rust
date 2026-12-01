@@ -41,7 +41,12 @@ pub(crate) struct AgentMemory {
 }
 
 impl AgentMemory {
-    pub(crate) async fn recall(&self, state: &AppState, messages: &mut [AgentMessage]) {
+    pub(crate) async fn recall(
+        &self,
+        state: &AppState,
+        tenant_id: Uuid,
+        messages: &mut [AgentMessage],
+    ) {
         if state.embeddings.dimensions() != EMBEDDING_DIMENSIONS {
             return;
         }
@@ -57,7 +62,7 @@ impl AgentMemory {
             let query = state.embeddings.embed_one(prompt).await?;
             let matches = user_memories::recall(
                 &state.db,
-                ai_db::DEFAULT_TENANT_ID,
+                tenant_id,
                 &self.scope_hash,
                 &state.embeddings.embedding_identity(),
                 &query,
@@ -89,6 +94,7 @@ impl AgentMemory {
     pub(crate) async fn archive(
         &self,
         state: &AppState,
+        tenant_id: Uuid,
         prompt: &str,
         selection: ModelSelection<'_>,
     ) {
@@ -124,7 +130,7 @@ impl AgentMemory {
                 .collect();
             user_memories::archive(
                 &state.db,
-                ai_db::DEFAULT_TENANT_ID,
+                tenant_id,
                 &self.scope_hash,
                 &state.embeddings.embedding_identity(),
                 &records,
