@@ -93,7 +93,7 @@
     2. 在 `/api/conversations/{id}/chat/stream` 与 `/api/agent/*` 请求前执行预扣（不足返回 `402 Payment Required`），流结束或中断后精确退还多扣额度。
   - **验收 Commit**：`git commit -m "feat(billing): implement atomic reserve-commit-refund token ledger"`
 
-- [ ] **Day 101：租户账本查询、套餐配额与自助充值演示 API**
+- [x] **Day 101：租户账本查询、套餐配额与自助充值演示 API**
   - **10 min 速览**：梳理前端额度展示与账本对账所需的分页和聚合视图设计。
   - **30 min 实战**：
     1. 实现 `GET /api/billing/summary`（当前套餐、`token_balance`、`rpm_limit`）与 `GET /api/billing/ledger`。

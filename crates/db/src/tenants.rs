@@ -94,6 +94,42 @@ pub struct TokenLedgerEntry {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TokenLedgerPage {
+    pub items: Vec<TokenLedgerEntry>,
+    pub total: i64,
+    pub limit: i64,
+    pub offset: i64,
+    pub has_more: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow, PartialEq, Eq)]
+pub struct TokenLedgerSummary {
+    pub total_granted: i64,
+    pub total_purchased: i64,
+    pub total_spent: i64,
+    pub ledger_balance_sum: i64,
+    pub total_entries: i64,
+    pub last_activity_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, FromRow, PartialEq, Eq)]
+pub struct BillingIntentRecord {
+    pub id: Uuid,
+    pub tenant_id: Uuid,
+    pub user_id: Option<Uuid>,
+    pub idempotency_key: String,
+    pub package_id: String,
+    pub target_plan: String,
+    pub tokens_to_grant: i64,
+    pub amount_cents: i32,
+    pub currency: String,
+    pub status: String,
+    pub completed_at: Option<DateTime<Utc>>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TokenSettlementResult {
     pub commit_entry: TokenLedgerEntry,
     pub refund_entry: Option<TokenLedgerEntry>,
@@ -782,6 +818,217 @@ impl TenantRepository {
         Ok(row)
     }
 
+    pub async fn get_ledger_summary(
+        pool: &PgPool,
+        tenant_id: Uuid,
+    ) -> Result<TokenLedgerSummary, TenantRepoError> {
+        Ok(sqlx::query_as::<_, TokenLedgerSummary>(
+            r#"
+            SELECT
+                COALESCE(SUM(delta) FILTER (
+                    WHERE entry_type IN ('grant', 'purchase', 'adjustment') AND delta > 0
+                ), 0)::BIGINT AS total_granted,
+                COALESCE(SUM(delta) FILTER (WHERE entry_type = 'purchase'), 0)::BIGINT AS total_purchased,
+                COALESCE(-SUM(delta) FILTER (
+                    WHERE entry_type IN ('reserve', 'commit', 'refund')
+                ), 0)::BIGINT AS total_spent,
+                COALESCE(SUM(delta), 0)::BIGINT AS ledger_balance_sum,
+                COUNT(*)::BIGINT AS total_entries,
+                MAX(created_at) AS last_activity_at
+            FROM token_ledger
+            WHERE tenant_id = $1
+            "#,
+        )
+        .bind(tenant_id)
+        .fetch_one(pool)
+        .await?)
+    }
+
+    pub async fn list_ledger_paginated(
+        pool: &PgPool,
+        tenant_id: Uuid,
+        entry_type: Option<&str>,
+        limit: i64,
+        offset: i64,
+    ) -> Result<TokenLedgerPage, TenantRepoError> {
+        let entry_type = entry_type.map(str::trim);
+        if let Some(entry_type) = entry_type
+            && !matches!(
+                entry_type,
+                "grant" | "reserve" | "commit" | "refund" | "purchase" | "adjustment"
+            )
+        {
+            return Err(TenantRepoError::InvalidInput(
+                "invalid ledger entry_type".to_string(),
+            ));
+        }
+        if !(1..=100).contains(&limit) {
+            return Err(TenantRepoError::InvalidInput(
+                "limit must be in 1..=100".to_string(),
+            ));
+        }
+        if offset < 0 {
+            return Err(TenantRepoError::InvalidInput(
+                "offset must be non-negative".to_string(),
+            ));
+        }
+
+        let mut tx = pool.begin().await?;
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+            .execute(&mut *tx)
+            .await?;
+        let total = sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM token_ledger WHERE tenant_id = $1 AND ($2::TEXT IS NULL OR entry_type = $2)",
+        )
+        .bind(tenant_id)
+        .bind(entry_type)
+        .fetch_one(&mut *tx)
+        .await?;
+        let items = sqlx::query_as::<_, TokenLedgerEntry>(
+            r#"
+            SELECT id, tenant_id, user_id, entry_type, delta, balance_after, reference_id, metadata, created_at
+            FROM token_ledger
+            WHERE tenant_id = $1 AND ($2::TEXT IS NULL OR entry_type = $2)
+            ORDER BY created_at DESC, id DESC
+            LIMIT $3 OFFSET $4
+            "#,
+        )
+        .bind(tenant_id)
+        .bind(entry_type)
+        .bind(limit)
+        .bind(offset)
+        .fetch_all(&mut *tx)
+        .await?;
+        tx.commit().await?;
+
+        Ok(TokenLedgerPage {
+            has_more: offset.saturating_add(items.len() as i64) < total,
+            items,
+            total,
+            limit,
+            offset,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_billing_intent(
+        pool: &PgPool,
+        tenant_id: Uuid,
+        user_id: Option<Uuid>,
+        idempotency_key: &str,
+        package_id: &str,
+        target_plan: &str,
+        tokens_to_grant: i64,
+        amount_cents: i32,
+        currency: &str,
+    ) -> Result<(BillingIntentRecord, bool), TenantRepoError> {
+        let idempotency_key = idempotency_key.trim();
+        let package_id = package_id.trim();
+        for (value, field, max_len) in [
+            (idempotency_key, "idempotency_key", 128),
+            (package_id, "package_id", 64),
+        ] {
+            if value.is_empty() || value.chars().count() > max_len || value.contains('\0') {
+                return Err(TenantRepoError::InvalidInput(format!(
+                    "{field} must contain 1 to {max_len} characters and no NUL"
+                )));
+            }
+        }
+        if !matches!(target_plan, "free" | "pro" | "enterprise") {
+            return Err(TenantRepoError::InvalidInput(
+                "invalid target_plan".to_string(),
+            ));
+        }
+        if tokens_to_grant <= 0 || amount_cents < 0 {
+            return Err(TenantRepoError::InvalidInput(
+                "tokens_to_grant must be positive and amount_cents must be non-negative"
+                    .to_string(),
+            ));
+        }
+        let currency = currency.trim().to_ascii_lowercase();
+        if !(3..=8).contains(&currency.len())
+            || !currency.bytes().all(|byte| byte.is_ascii_lowercase())
+        {
+            return Err(TenantRepoError::InvalidInput(
+                "currency must contain 3 to 8 ASCII letters".to_string(),
+            ));
+        }
+
+        let mut tx = pool.begin().await?;
+        let inserted = sqlx::query_as::<_, BillingIntentRecord>(
+            r#"
+            INSERT INTO billing_intents (
+                tenant_id, user_id, idempotency_key, package_id, target_plan, tokens_to_grant, amount_cents, currency
+            )
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+            ON CONFLICT (tenant_id, idempotency_key) DO NOTHING
+            RETURNING *
+            "#,
+        )
+        .bind(tenant_id)
+        .bind(user_id)
+        .bind(idempotency_key)
+        .bind(package_id)
+        .bind(target_plan)
+        .bind(tokens_to_grant)
+        .bind(amount_cents)
+        .bind(&currency)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if let Some(row) = inserted {
+            tx.commit().await?;
+            return Ok((row, true));
+        }
+
+        let existing = sqlx::query_as::<_, BillingIntentRecord>(
+            "SELECT * FROM billing_intents WHERE tenant_id = $1 AND idempotency_key = $2",
+        )
+        .bind(tenant_id)
+        .bind(idempotency_key)
+        .fetch_one(&mut *tx)
+        .await?;
+        if existing.package_id != package_id
+            || existing.target_plan != target_plan
+            || existing.tokens_to_grant != tokens_to_grant
+            || existing.amount_cents != amount_cents
+            || existing.currency != currency
+        {
+            return Err(TenantRepoError::Conflict(
+                "idempotency_key was already used for a different billing package".to_string(),
+            ));
+        }
+        tx.commit().await?;
+        Ok((existing, false))
+    }
+
+    pub async fn list_billing_intents(
+        pool: &PgPool,
+        tenant_id: Uuid,
+        limit: i64,
+    ) -> Result<Vec<BillingIntentRecord>, TenantRepoError> {
+        Ok(sqlx::query_as::<_, BillingIntentRecord>(
+            "SELECT * FROM billing_intents WHERE tenant_id = $1 ORDER BY created_at DESC, id DESC LIMIT $2",
+        )
+        .bind(tenant_id)
+        .bind(limit.clamp(1, 100))
+        .fetch_all(pool)
+        .await?)
+    }
+
+    pub async fn get_billing_intent(
+        pool: &PgPool,
+        tenant_id: Uuid,
+        intent_id: Uuid,
+    ) -> Result<Option<BillingIntentRecord>, TenantRepoError> {
+        Ok(sqlx::query_as::<_, BillingIntentRecord>(
+            "SELECT * FROM billing_intents WHERE tenant_id = $1 AND id = $2",
+        )
+        .bind(tenant_id)
+        .bind(intent_id)
+        .fetch_optional(pool)
+        .await?)
+    }
+
     pub async fn list_ledger(
         pool: &PgPool,
         tenant_id: Uuid,
@@ -808,6 +1055,209 @@ impl TenantRepository {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn ledger_summary_and_pagination_are_tenant_scoped(pool: PgPool) {
+        let tenant = billing_tenant(&pool, 100).await;
+        let grant = TenantRepository::list_ledger(&pool, tenant, 1)
+            .await
+            .unwrap()
+            .remove(0);
+        let mut tied_ids: Vec<Uuid> = sqlx::query_scalar(
+            r#"
+            INSERT INTO token_ledger (tenant_id, entry_type, delta, balance_after, created_at)
+            SELECT $1, entry_type, delta, balance, $2 FROM (VALUES
+                ('purchase', 50, 150), ('adjustment', 10, 160), ('adjustment', -3, 157),
+                ('reserve', -20, 137), ('commit', -2, 135), ('refund', 5, 140)
+            ) AS entries(entry_type, delta, balance)
+            RETURNING id
+            "#,
+        )
+        .bind(tenant)
+        .bind(grant.created_at - chrono::Duration::seconds(1))
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        tied_ids.sort_unstable_by(|left, right| right.cmp(left));
+        let expected: Vec<_> = std::iter::once(grant.id).chain(tied_ids).collect();
+
+        assert_eq!(
+            TenantRepository::get_ledger_summary(&pool, tenant)
+                .await
+                .unwrap(),
+            TokenLedgerSummary {
+                total_granted: 160,
+                total_purchased: 50,
+                total_spent: 17,
+                ledger_balance_sum: 140,
+                total_entries: 7,
+                last_activity_at: Some(grant.created_at),
+            }
+        );
+        let mut ids = Vec::new();
+        for offset in [0, 2, 4, 6, 8, i64::MAX] {
+            let page = TenantRepository::list_ledger_paginated(&pool, tenant, None, 2, offset)
+                .await
+                .unwrap();
+            assert_eq!(
+                (page.total, page.limit, page.offset, page.has_more),
+                (7, 2, offset, offset < 6)
+            );
+            assert_eq!(page.items.len() as i64, (7 - offset).clamp(0, 2));
+            assert!(page.items.iter().all(|row| row.tenant_id == tenant));
+            ids.extend(page.items.into_iter().map(|row| row.id));
+        }
+        assert_eq!(ids, expected);
+
+        let refunds =
+            TenantRepository::list_ledger_paginated(&pool, tenant, Some(" refund "), 100, 0)
+                .await
+                .unwrap();
+        assert_eq!(
+            (refunds.total, refunds.items.len(), refunds.has_more),
+            (1, 1, false)
+        );
+        assert_eq!(
+            (refunds.items[0].entry_type.as_str(), refunds.items[0].delta),
+            ("refund", 5)
+        );
+
+        for (entry_type, limit, offset) in [
+            (Some("unknown"), 20, 0),
+            (Some(" "), 20, 0),
+            (None, 0, 0),
+            (None, 101, 0),
+            (None, 20, -1),
+        ] {
+            assert!(matches!(
+                TenantRepository::list_ledger_paginated(&pool, tenant, entry_type, limit, offset)
+                    .await,
+                Err(TenantRepoError::InvalidInput(_))
+            ));
+        }
+
+        let other = TenantRepository::list_ledger_paginated(&pool, DEFAULT_TENANT_ID, None, 20, 0)
+            .await
+            .unwrap();
+        assert_eq!(other.total, 1);
+        assert_eq!(other.items[0].tenant_id, DEFAULT_TENANT_ID);
+        let empty = crate::tests::create_test_tenant(&pool).await;
+        assert_eq!(
+            TenantRepository::get_ledger_summary(&pool, empty)
+                .await
+                .unwrap(),
+            TokenLedgerSummary {
+                total_granted: 0,
+                total_purchased: 0,
+                total_spent: 0,
+                ledger_balance_sum: 0,
+                total_entries: 0,
+                last_activity_at: None,
+            }
+        );
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn billing_intent_replay_is_atomic_and_tenant_scoped(pool: PgPool) {
+        let tenant = billing_tenant(&pool, 100).await;
+        let create = |tenant_id, key| {
+            TenantRepository::create_billing_intent(
+                &pool,
+                tenant_id,
+                None,
+                key,
+                "pro_monthly",
+                "pro",
+                1_000_000,
+                2900,
+                " USD ",
+            )
+        };
+        let (first, second) = tokio::join!(create(tenant, "checkout"), create(tenant, "checkout"));
+        let (first, first_created) = first.unwrap();
+        let (second, second_created) = second.unwrap();
+        assert_ne!(first_created, second_created);
+        assert_eq!(first, second);
+        assert_eq!(
+            create(tenant, "checkout").await.unwrap(),
+            (first.clone(), false)
+        );
+        assert_eq!(first.status, "pending");
+        assert_eq!(first.currency, "usd");
+        assert!(first.completed_at.is_none());
+
+        for (package, plan, tokens, amount, currency) in [
+            ("other", "pro", 1_000_000, 2900, "usd"),
+            ("pro_monthly", "free", 1_000_000, 2900, "usd"),
+            ("pro_monthly", "pro", 1, 2900, "usd"),
+            ("pro_monthly", "pro", 1_000_000, 0, "usd"),
+            ("pro_monthly", "pro", 1_000_000, 2900, "eur"),
+        ] {
+            assert!(matches!(
+                TenantRepository::create_billing_intent(
+                    &pool, tenant, None, "checkout", package, plan, tokens, amount, currency,
+                ).await,
+                Err(TenantRepoError::Conflict(message))
+                    if message == "idempotency_key was already used for a different billing package"
+            ));
+        }
+        for (key, package, plan, tokens, amount, currency) in [
+            (" ", "pro_monthly", "pro", 1, 0, "usd"),
+            (&"a".repeat(129), "pro_monthly", "pro", 1, 0, "usd"),
+            ("checkout", " ", "pro", 1, 0, "usd"),
+            ("checkout", &"a".repeat(65), "pro", 1, 0, "usd"),
+            ("checkout", "pro_monthly", "invalid", 1, 0, "usd"),
+            ("checkout", "pro_monthly", "pro", 0, 0, "usd"),
+            ("checkout", "pro_monthly", "pro", 1, -1, "usd"),
+            ("checkout", "pro_monthly", "pro", 1, 0, "us"),
+            ("checkout", "pro_monthly", "pro", 1, 0, "usdollars"),
+            ("checkout", "pro_monthly", "pro", 1, 0, "us1"),
+        ] {
+            assert!(matches!(
+                TenantRepository::create_billing_intent(
+                    &pool, tenant, None, key, package, plan, tokens, amount, currency,
+                )
+                .await,
+                Err(TenantRepoError::InvalidInput(_))
+            ));
+        }
+
+        let (other, created) = create(DEFAULT_TENANT_ID, "checkout").await.unwrap();
+        assert!(created);
+        assert_ne!(first.id, other.id);
+        assert_eq!(
+            TenantRepository::get_billing_intent(&pool, tenant, first.id)
+                .await
+                .unwrap(),
+            Some(first.clone())
+        );
+        assert_eq!(
+            TenantRepository::get_billing_intent(&pool, DEFAULT_TENANT_ID, first.id)
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            TenantRepository::list_billing_intents(&pool, DEFAULT_TENANT_ID, 20)
+                .await
+                .unwrap(),
+            vec![other]
+        );
+        let (newer, _) = create(tenant, "next-checkout").await.unwrap();
+        assert_eq!(
+            TenantRepository::list_billing_intents(&pool, tenant, 0)
+                .await
+                .unwrap(),
+            vec![newer.clone()]
+        );
+        assert_eq!(
+            TenantRepository::list_billing_intents(&pool, tenant, 150)
+                .await
+                .unwrap(),
+            vec![newer, first]
+        );
+        assert_balance(&pool, tenant, 100).await;
+    }
 
     async fn billing_tenant(pool: &PgPool, balance: i64) -> Uuid {
         TenantRepository::create_tenant_with_owner(

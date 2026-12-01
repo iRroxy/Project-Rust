@@ -207,6 +207,7 @@ pub fn build_app(state: AppState) -> Router {
             header::CONTENT_TYPE,
             header::AUTHORIZATION,
             HeaderName::from_static("x-api-key"),
+            HeaderName::from_static("idempotency-key"),
         ])
         .expose_headers([
             header::RETRY_AFTER,
@@ -262,6 +263,12 @@ pub fn build_app(state: AppState) -> Router {
         ));
 
     let tenant_standard_routes = Router::new()
+        .route("/api/billing/summary", get(billing::get_billing_summary))
+        .route("/api/billing/ledger", get(billing::get_billing_ledger))
+        .route(
+            "/api/billing/intents",
+            get(billing::list_billing_intents).post(billing::create_billing_intent),
+        )
         .route("/api/auth/me", get(auth::me))
         .route(
             "/api/auth/members",

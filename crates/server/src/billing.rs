@@ -1,14 +1,236 @@
 use std::sync::OnceLock;
 
-use ai_db::{PgPool, TenantRepository, TokenLedgerEntry, TokenSettlementResult};
+use ai_db::{
+    BillingIntentRecord, PgPool, TenantRepository, TokenLedgerEntry, TokenLedgerPage,
+    TokenLedgerSummary, TokenSettlementResult,
+};
 use ai_parser::{TokenCounter, TokenizerEncoding};
+use axum::{
+    Json,
+    extract::{Query, State},
+    http::{HeaderMap, StatusCode},
+};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::{
     auth::TenantContext,
     error::{AppError, AppResult},
+    state::AppState,
 };
+
+#[derive(Serialize)]
+pub struct BillingPackageInfo {
+    package_id: &'static str,
+    name: &'static str,
+    description: &'static str,
+    target_plan: &'static str,
+    rpm_limit: i32,
+    tokens_to_grant: i64,
+    amount_cents: i32,
+    currency: &'static str,
+}
+
+static BILLING_PACKAGES: [BillingPackageInfo; 3] = [
+    BillingPackageInfo {
+        package_id: "topup_100k",
+        name: "Starter Token Top-Up",
+        description: "Add 100,000 inference tokens to your workspace balance.",
+        target_plan: "free",
+        rpm_limit: 30,
+        tokens_to_grant: 100_000,
+        amount_cents: 500,
+        currency: "usd",
+    },
+    BillingPackageInfo {
+        package_id: "pro_monthly",
+        name: "Pro Plan",
+        description: "Upgrade to 120 RPM rate limit and 1,000,000 tokens.",
+        target_plan: "pro",
+        rpm_limit: 120,
+        tokens_to_grant: 1_000_000,
+        amount_cents: 2900,
+        currency: "usd",
+    },
+    BillingPackageInfo {
+        package_id: "enterprise_pack",
+        name: "Enterprise Pack",
+        description: "High-concurrency 600 RPM quota and 5,000,000 tokens.",
+        target_plan: "enterprise",
+        rpm_limit: 600,
+        tokens_to_grant: 5_000_000,
+        amount_cents: 12900,
+        currency: "usd",
+    },
+];
+
+#[derive(Serialize)]
+pub struct BillingSummaryResponse {
+    tenant_id: Uuid,
+    slug: String,
+    name: String,
+    plan_tier: String,
+    token_balance: i64,
+    rpm_limit: i32,
+    rate_limit_window_secs: u64,
+    ledger_summary: TokenLedgerSummary,
+    reconciled: bool,
+    plans: &'static [BillingPackageInfo],
+}
+
+#[derive(Deserialize)]
+pub struct LedgerQuery {
+    limit: Option<i64>,
+    offset: Option<i64>,
+    entry_type: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct CreateBillingIntentRequest {
+    package_id: String,
+    idempotency_key: Option<String>,
+}
+
+#[derive(Serialize)]
+pub struct CreateBillingIntentResponse {
+    intent: BillingIntentRecord,
+    replayed: bool,
+    package: &'static BillingPackageInfo,
+}
+
+#[derive(Deserialize)]
+pub struct IntentsQuery {
+    limit: Option<i64>,
+}
+
+pub async fn get_billing_summary(
+    State(state): State<AppState>,
+    ctx: TenantContext,
+) -> AppResult<Json<BillingSummaryResponse>> {
+    let tenant = TenantRepository::get_tenant(&state.db, ctx.tenant_id)
+        .await?
+        .ok_or_else(|| AppError::NotFound("tenant not found".to_string()))?;
+    let ledger_summary = TenantRepository::get_ledger_summary(&state.db, ctx.tenant_id).await?;
+
+    Ok(Json(BillingSummaryResponse {
+        tenant_id: tenant.id,
+        slug: tenant.slug,
+        name: tenant.name,
+        plan_tier: tenant.plan_tier,
+        token_balance: tenant.token_balance,
+        rpm_limit: tenant.rpm_limit,
+        rate_limit_window_secs: state.config.rate_limit.window_secs,
+        reconciled: tenant.token_balance == ledger_summary.ledger_balance_sum,
+        ledger_summary,
+        plans: &BILLING_PACKAGES,
+    }))
+}
+
+pub async fn get_billing_ledger(
+    State(state): State<AppState>,
+    ctx: TenantContext,
+    Query(query): Query<LedgerQuery>,
+) -> AppResult<Json<TokenLedgerPage>> {
+    let entry_type = query
+        .entry_type
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let page = TenantRepository::list_ledger_paginated(
+        &state.db,
+        ctx.tenant_id,
+        entry_type,
+        query.limit.unwrap_or(20),
+        query.offset.unwrap_or(0),
+    )
+    .await?;
+    Ok(Json(page))
+}
+
+pub async fn create_billing_intent(
+    State(state): State<AppState>,
+    ctx: TenantContext,
+    headers: HeaderMap,
+    Json(payload): Json<CreateBillingIntentRequest>,
+) -> AppResult<(StatusCode, Json<CreateBillingIntentResponse>)> {
+    ctx.require_admin_or_owner()?;
+
+    let header_key = if let Some(value) = headers.get("idempotency-key") {
+        let key = std::str::from_utf8(value.as_bytes())
+            .map_err(|_| {
+                AppError::BadRequest("Idempotency-Key header must be valid UTF-8".to_string())
+            })?
+            .trim();
+        if key.is_empty() {
+            return Err(AppError::BadRequest(
+                "Idempotency-Key header cannot be empty".to_string(),
+            ));
+        }
+        Some(key)
+    } else {
+        None
+    };
+    let body_key = payload
+        .idempotency_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    if let (Some(header_key), Some(body_key)) = (header_key, body_key)
+        && header_key != body_key
+    {
+        return Err(AppError::BadRequest(
+            "Idempotency-Key header does not match body idempotency_key".to_string(),
+        ));
+    }
+    let key = header_key.or(body_key).ok_or_else(|| {
+        AppError::BadRequest(
+            "idempotency_key is required via Idempotency-Key header or request body".to_string(),
+        )
+    })?;
+    let package = BILLING_PACKAGES
+        .iter()
+        .find(|package| package.package_id == payload.package_id.trim())
+        .ok_or_else(|| AppError::BadRequest("unknown billing package_id".to_string()))?;
+
+    let (intent, created) = TenantRepository::create_billing_intent(
+        &state.db,
+        ctx.tenant_id,
+        ctx.user_id,
+        key,
+        package.package_id,
+        package.target_plan,
+        package.tokens_to_grant,
+        package.amount_cents,
+        package.currency,
+    )
+    .await?;
+    let status = if created {
+        StatusCode::CREATED
+    } else {
+        StatusCode::OK
+    };
+    Ok((
+        status,
+        Json(CreateBillingIntentResponse {
+            intent,
+            replayed: !created,
+            package,
+        }),
+    ))
+}
+
+pub async fn list_billing_intents(
+    State(state): State<AppState>,
+    ctx: TenantContext,
+    Query(query): Query<IntentsQuery>,
+) -> AppResult<Json<Vec<BillingIntentRecord>>> {
+    ctx.require_admin_or_owner()?;
+    let items =
+        TenantRepository::list_billing_intents(&state.db, ctx.tenant_id, query.limit.unwrap_or(20))
+            .await?;
+    Ok(Json(items))
+}
 
 pub fn count_tokens(text: &str) -> i64 {
     static COUNTER: OnceLock<Option<TokenCounter>> = OnceLock::new();
@@ -182,17 +404,16 @@ mod tests {
         llm::ChatMessage,
         provider::{BoxFuture, ModelSelectionError},
     };
-    use ai_db::{AgentRunRepository, DEFAULT_TENANT_ID};
+    use ai_db::{AgentRunRepository, DEFAULT_FREE_STARTER_TOKENS, DEFAULT_TENANT_ID};
     use axum::{
         Router,
         body::Body,
-        http::{Request, StatusCode},
+        http::{HeaderValue, Request, header},
         response::Response,
     };
     use eventsource_stream::{EventStream, Eventsource};
     use futures_util::{StreamExt, stream};
     use http_body_util::{BodyDataStream, BodyExt};
-    use serde::Deserialize;
     use std::{sync::Arc, time::Duration};
     use tokio::{
         sync::Semaphore,
@@ -352,6 +573,362 @@ mod tests {
 
     async fn json_body(response: Response) -> Value {
         serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap()
+    }
+
+    async fn billing_request(
+        app: &Router,
+        token: &str,
+        path: &str,
+        payload: Option<Value>,
+        key: Option<HeaderValue>,
+    ) -> Response {
+        let mut request = if payload.is_some() {
+            Request::post(path).header(header::CONTENT_TYPE, "application/json")
+        } else {
+            Request::get(path)
+        }
+        .header(header::AUTHORIZATION, format!("Bearer {token}"));
+        if let Some(key) = key {
+            request = request.header("Idempotency-Key", key);
+        }
+        let body = payload.map_or_else(Body::empty, |payload| Body::from(payload.to_string()));
+        app.clone()
+            .oneshot(request.body(body).unwrap())
+            .await
+            .unwrap()
+    }
+
+    const TEST_PASSWORD: &str = "billing-test-password";
+
+    async fn register_billing_owner(app: &Router, slug: &str) -> (Uuid, String) {
+        let response = post(
+            app,
+            "/api/auth/register",
+            json!({
+                "email": format!("{slug}@example.test"), "password": TEST_PASSWORD,
+                "slug": slug, "workspace_name": slug,
+            }),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let body = json_body(response).await;
+        (
+            serde_json::from_value(body["tenant"]["id"].clone()).unwrap(),
+            body["access_token"].as_str().unwrap().to_owned(),
+        )
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn billing_summary_and_ledger_reflect_usage_pagination_and_tenant_isolation(
+        pool: PgPool,
+    ) {
+        let app = app(
+            &pool,
+            Some(ConversationStream::Gated(Arc::new(Semaphore::new(1)))),
+            Arc::new(Semaphore::new(0)),
+        );
+        let (tenant, owner) = register_billing_owner(&app, "billing-alpha").await;
+        let (other_tenant, other_owner) = register_billing_owner(&app, "billing-beta").await;
+        let conversation = ai_db::conversations::create_conversation(&pool, tenant, None)
+            .await
+            .unwrap()
+            .id;
+        let chat = billing_request(
+            &app,
+            &owner,
+            &format!("/api/conversations/{conversation}/chat/stream"),
+            Some(json!({"prompt": PROMPT})),
+            None,
+        )
+        .await;
+        assert_eq!(chat.status(), StatusCode::OK);
+        let mut events = BodyDataStream::new(chat.into_body()).eventsource();
+        assert_eq!(next_event(&mut events).await.event, "delta");
+        assert_eq!(next_event(&mut events).await.event, "done");
+
+        let response = billing_request(&app, &owner, "/api/billing/summary", None, None).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let summary = json_body(response).await;
+        let actual = count_tokens(PROMPT) + count_tokens(OUTPUT);
+        let balance = DEFAULT_FREE_STARTER_TOKENS - actual;
+        assert_eq!(summary["tenant_id"], json!(tenant));
+        assert_eq!(summary["slug"], "billing-alpha");
+        assert_eq!(summary["name"], "billing-alpha");
+        assert_eq!(summary["plan_tier"], "free");
+        assert_eq!(summary["rpm_limit"], 30);
+        assert_eq!(summary["rate_limit_window_secs"], 60);
+        assert_eq!(summary["token_balance"], balance);
+        assert_eq!(summary["reconciled"], true);
+        let ledger_summary: TokenLedgerSummary =
+            serde_json::from_value(summary["ledger_summary"].clone()).unwrap();
+        assert_eq!(ledger_summary.total_entries, 4);
+        assert_eq!(ledger_summary.total_granted, DEFAULT_FREE_STARTER_TOKENS);
+        assert_eq!(ledger_summary.total_purchased, 0);
+        assert_eq!(ledger_summary.total_spent, actual);
+        assert_eq!(ledger_summary.ledger_balance_sum, balance);
+        let plans = summary["plans"].as_array().unwrap();
+        assert_eq!(plans.len(), 3);
+        for (plan, (id, name, tier, rpm, tokens, cents)) in plans.iter().zip([
+            (
+                "topup_100k",
+                "Starter Token Top-Up",
+                "free",
+                30,
+                100_000,
+                500,
+            ),
+            ("pro_monthly", "Pro Plan", "pro", 120, 1_000_000, 2900),
+            (
+                "enterprise_pack",
+                "Enterprise Pack",
+                "enterprise",
+                600,
+                5_000_000,
+                12900,
+            ),
+        ]) {
+            assert_eq!(plan["package_id"], id);
+            assert_eq!(plan["name"], name);
+            assert_eq!(plan["target_plan"], tier);
+            assert_eq!(plan["rpm_limit"], rpm);
+            assert_eq!(plan["tokens_to_grant"], tokens);
+            assert_eq!(plan["amount_cents"], cents);
+            assert_eq!(plan["currency"], "usd");
+            assert!(!plan["description"].as_str().unwrap().is_empty());
+        }
+
+        let mut items = Vec::new();
+        for (offset, length, more) in [(0, 2, true), (2, 2, false), (4, 0, false)] {
+            let path = format!("/api/billing/ledger?limit=2&offset={offset}");
+            let response = billing_request(&app, &owner, &path, None, None).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            let page: TokenLedgerPage = serde_json::from_value(json_body(response).await).unwrap();
+            assert_eq!(
+                (page.total, page.limit, page.offset, page.has_more),
+                (4, 2, offset, more)
+            );
+            assert_eq!(page.items.len(), length);
+            items.extend(page.items);
+        }
+        assert_eq!(
+            items
+                .iter()
+                .map(|row| row.id)
+                .collect::<std::collections::HashSet<_>>()
+                .len(),
+            4
+        );
+        assert!(items.iter().all(|row| row.tenant_id == tenant));
+        assert!(
+            items
+                .windows(2)
+                .all(|pair| (pair[0].created_at, pair[0].id) > (pair[1].created_at, pair[1].id))
+        );
+        assert_eq!(ledger_summary.last_activity_at, Some(items[0].created_at));
+        let mut types: Vec<_> = items.iter().map(|row| row.entry_type.as_str()).collect();
+        types.sort_unstable();
+        assert_eq!(types, ["commit", "grant", "refund", "reserve"]);
+
+        let response = billing_request(
+            &app,
+            &owner,
+            "/api/billing/ledger?entry_type=refund",
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let page: TokenLedgerPage = serde_json::from_value(json_body(response).await).unwrap();
+        assert_eq!(
+            (page.total, page.limit, page.offset, page.has_more),
+            (1, 20, 0, false)
+        );
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.items[0].entry_type, "refund");
+        assert_eq!(
+            page.items[0].delta,
+            estimate_chat_reserve(count_tokens(PROMPT)) - actual
+        );
+
+        for query in [
+            "limit=0",
+            "limit=101",
+            "limit=abc",
+            "entry_type=wrong",
+            "offset=-1",
+        ] {
+            let path = format!("/api/billing/ledger?{query}");
+            assert_eq!(
+                billing_request(&app, &owner, &path, None, None)
+                    .await
+                    .status(),
+                StatusCode::BAD_REQUEST
+            );
+        }
+        let response = billing_request(
+            &app,
+            &other_owner,
+            "/api/billing/ledger?entry_type=%20",
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let page: TokenLedgerPage = serde_json::from_value(json_body(response).await).unwrap();
+        assert_eq!(page.total, 1);
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.items[0].tenant_id, other_tenant);
+        assert_eq!(page.items[0].entry_type, "grant");
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn billing_intents_are_idempotent_rbac_guarded_and_tenant_isolated(pool: PgPool) {
+        let app = app(&pool, None, Arc::new(Semaphore::new(0)));
+        let (tenant, owner) = register_billing_owner(&app, "billing-alpha").await;
+        let (other_tenant, other_owner) = register_billing_owner(&app, "billing-beta").await;
+        let path = "/api/billing/intents";
+        let key = HeaderValue::from_static("checkout-key");
+        let valid = json!({"package_id": "pro_monthly"});
+        let response = billing_request(
+            &app,
+            &owner,
+            path,
+            Some(json!({
+                "package_id": " pro_monthly ", "target_plan": "enterprise",
+                "amount_cents": 1, "tokens_to_grant": 9, "currency": "eur", "rpm_limit": 1,
+            })),
+            Some(key.clone()),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let body = json_body(response).await;
+        assert_eq!(body["replayed"], false);
+        let intent: BillingIntentRecord = serde_json::from_value(body["intent"].clone()).unwrap();
+        assert_eq!(intent.tenant_id, tenant);
+        assert!(intent.user_id.is_some());
+        assert_eq!(intent.idempotency_key, "checkout-key");
+        assert_eq!(intent.package_id, "pro_monthly");
+        assert_eq!(intent.target_plan, "pro");
+        assert_eq!(intent.amount_cents, 2900);
+        assert_eq!(intent.tokens_to_grant, 1_000_000);
+        assert_eq!(intent.currency, "usd");
+        assert_eq!(intent.status, "pending");
+        assert!(intent.completed_at.is_none());
+        assert_eq!(
+            body["package"],
+            json!({
+                "package_id": "pro_monthly", "name": "Pro Plan",
+                "description": "Upgrade to 120 RPM rate limit and 1,000,000 tokens.",
+                "target_plan": "pro", "rpm_limit": 120, "tokens_to_grant": 1_000_000,
+                "amount_cents": 2900, "currency": "usd",
+            })
+        );
+        let replay =
+            billing_request(&app, &owner, path, Some(valid.clone()), Some(key.clone())).await;
+        assert_eq!(replay.status(), StatusCode::OK);
+        let replay = json_body(replay).await;
+        assert_eq!(replay["replayed"], true);
+        assert_eq!(replay["intent"], body["intent"]);
+        let conflict = billing_request(
+            &app,
+            &owner,
+            path,
+            Some(json!({"package_id": "topup_100k"})),
+            Some(key.clone()),
+        )
+        .await;
+        assert_eq!(conflict.status(), StatusCode::CONFLICT);
+
+        for (payload, header_key) in [
+            (json!({"package_id": "invalid"}), Some(key.clone())),
+            (valid.clone(), None),
+            (
+                json!({"package_id": "pro_monthly", "idempotency_key": "other"}),
+                Some(key.clone()),
+            ),
+            (
+                json!({"package_id": "pro_monthly", "idempotency_key": "checkout-key"}),
+                Some(HeaderValue::from_static(" ")),
+            ),
+            (
+                valid.clone(),
+                Some(HeaderValue::from_bytes(&[0xff]).unwrap()),
+            ),
+        ] {
+            let response = billing_request(&app, &owner, path, Some(payload), header_key).await;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        }
+        let response = billing_request(
+            &app,
+            &owner,
+            path,
+            Some(json!({
+                "package_id": "pro_monthly", "idempotency_key": " checkout-key ",
+            })),
+            None,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(json_body(response).await["intent"], body["intent"]);
+
+        let email = "member@example.test";
+        let response = billing_request(
+            &app,
+            &owner,
+            "/api/auth/members",
+            Some(json!({
+                "email": email, "password": TEST_PASSWORD,
+            })),
+            None,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let response = post(
+            &app,
+            "/api/auth/login",
+            json!({"email": email, "password": TEST_PASSWORD}),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let member = json_body(response).await;
+        let member = member["access_token"].as_str().unwrap();
+        for read_path in ["/api/billing/summary", "/api/billing/ledger"] {
+            assert_eq!(
+                billing_request(&app, member, read_path, None, None)
+                    .await
+                    .status(),
+                StatusCode::OK
+            );
+        }
+        assert_eq!(
+            billing_request(&app, member, path, None, None)
+                .await
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            billing_request(&app, member, path, Some(valid.clone()), Some(key.clone()))
+                .await
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+
+        let response = billing_request(&app, &other_owner, path, Some(valid), Some(key)).await;
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let other = json_body(response).await;
+        assert_eq!(other["intent"]["tenant_id"], json!(other_tenant));
+        assert_ne!(other["intent"]["id"], body["intent"]["id"]);
+        for (token, expected) in [(&owner, &body["intent"]), (&other_owner, &other["intent"])] {
+            let response = billing_request(&app, token, path, None, None).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(json_body(response).await, json!([expected]));
+        }
+        let response = billing_request(&app, &owner, "/api/billing/summary", None, None).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let summary = json_body(response).await;
+        assert_eq!(summary["token_balance"], DEFAULT_FREE_STARTER_TOKENS);
+        assert_eq!(summary["plan_tier"], "free");
+        assert_eq!(summary["ledger_summary"]["total_entries"], 1);
     }
 
     async fn next_event(
