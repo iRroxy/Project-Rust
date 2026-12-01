@@ -23,7 +23,7 @@ use std::time::Duration;
 pub use tenants::{
     ApiKeyAuthRecord, ApiKeyRecord, DEFAULT_FREE_RPM_LIMIT, DEFAULT_FREE_STARTER_TOKENS,
     DEFAULT_TENANT_ID, TenantRecord, TenantRepoError, TenantRepository, TenantSignupResult,
-    TokenLedgerEntry, UserRecord,
+    TokenLedgerEntry, TokenSettlementResult, UserRecord,
 };
 
 /// Embedded SQLx migrator pointing at the workspace `migrations/` directory.

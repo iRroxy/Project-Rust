@@ -333,7 +333,7 @@ async fn create_owner(pool: &PgPool, slug: &str) -> UserRecord {
         slug,
         &format!("owner@{slug}.test"),
         "unused-test-password-hash",
-        0,
+        ai_db::DEFAULT_FREE_STARTER_TOKENS,
     )
     .await
     .unwrap()

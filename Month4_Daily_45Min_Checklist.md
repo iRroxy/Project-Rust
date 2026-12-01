@@ -86,7 +86,7 @@
     2. 实现 Tower `rate_limit_middleware`，超限时返回标准 `429 Too Many Requests` + `Retry-After` + `X-RateLimit-*` 响应头。
   - **验收 Commit**：`git commit -m "feat(gateway): implement atomic Redis Lua sliding-window rate limiter middleware"`
 
-- [ ] **Day 100：Token 余额原子预扣费状态流转（Reserve → Commit / Refund）**
+- [x] **Day 100：Token 余额原子预扣费状态流转（Reserve → Commit / Refund）**
   - **10 min 速览**：解决 SSE 流式推理场景下「预估上限预扣 → 实际消耗结算 → 客户端断连/失败退回差额」的一致性难题。
   - **30 min 实战**：
     1. 在 `TenantRepository` 实现带 `FOR UPDATE` 行锁 + `reference_id` 幂等保护的 `reserve_tokens`、`commit_tokens`、`refund_tokens`。

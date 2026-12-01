@@ -1,5 +1,6 @@
 use crate::{
     auth::TenantContext,
+    billing::{TokenReservationGuard, count_tokens, estimate_chat_reserve},
     error::{AppError, AppResult},
     rag::{
         RagOptions, StreamCitations, extract_citation_indices, rag_chat_messages,
@@ -20,6 +21,7 @@ use axum::{
     },
 };
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use std::convert::Infallible;
 use tokio::sync::mpsc;
 use tokio_stream::{Stream, wrappers::ReceiverStream};
@@ -121,16 +123,20 @@ fn history_to_chat_messages(history: &[ChatHistoryMessage]) -> Vec<ChatMessage<'
         .collect()
 }
 
+struct PreparedChat<'request> {
+    selection: ModelSelection<'request>,
+    history: Vec<ChatHistoryMessage>,
+    rag_options: RagOptions,
+    guard: TokenReservationGuard,
+}
+
 async fn prepare_chat<'request>(
     state: &AppState,
-    tenant_id: Uuid,
+    ctx: &TenantContext,
     id: Uuid,
     request: &'request ConversationChatRequest,
-) -> AppResult<(
-    ModelSelection<'request>,
-    Vec<ChatHistoryMessage>,
-    RagOptions,
-)> {
+    endpoint: &str,
+) -> AppResult<PreparedChat<'request>> {
     let selection = state.resolve_model_selection(request.tier, request.model.as_deref())?;
     let rag_options = request.rag.clone().unwrap_or_default();
     if request.use_rag || request.rag.is_some() {
@@ -141,7 +147,7 @@ async fn prepare_chat<'request>(
     if prompt.is_empty() {
         return Err(AppError::BadRequest("prompt cannot be empty".to_string()));
     }
-    if ai_db::conversations::get_conversation(&state.db, tenant_id, id)
+    if ai_db::conversations::get_conversation(&state.db, ctx.tenant_id, id)
         .await?
         .is_none()
     {
@@ -151,13 +157,51 @@ async fn prepare_chat<'request>(
     if request.use_rag {
         validate_rag_prompt(state, prompt)?;
     }
-    let user = ai_db::message::save_message(&state.db, id, "user", prompt, None).await?;
-    let mut history = ai_db::message::get_recent_chat_history(&state.db, id, DEFAULT_LIMIT).await?;
-    if request.use_rag {
-        // The RAG prompt builder appends the current user message after budgeting the history.
-        history.retain(|message| message.id != user.id);
+    let mut history =
+        ai_db::message::get_recent_chat_history(&state.db, id, DEFAULT_LIMIT - 1).await?;
+    let input_tokens = count_tokens(prompt)
+        + history
+            .iter()
+            .map(|message| count_tokens(&message.content))
+            .sum::<i64>();
+    let guard = TokenReservationGuard::reserve(
+        state.db.clone(),
+        ctx,
+        estimate_chat_reserve(input_tokens),
+        Uuid::new_v4().to_string(),
+        json!({ "endpoint": endpoint, "conversation_id": id }),
+    )
+    .await?;
+    let user = match ai_db::message::save_message(&state.db, id, "user", prompt, None).await {
+        Ok(user) => user,
+        Err(error) => {
+            guard
+                .refund_best_effort(json!({ "reason": "user_message_save_failed" }))
+                .await;
+            return Err(error.into());
+        }
+    };
+    // The RAG prompt builder appends the current user message after budgeting the history.
+    if !request.use_rag {
+        history.push(ChatHistoryMessage {
+            id: user.id,
+            role: user.role,
+            content: user.content,
+        });
     }
-    Ok((selection, history, rag_options))
+    Ok(PreparedChat {
+        selection,
+        history,
+        rag_options,
+        guard,
+    })
+}
+
+fn count_chat_input(messages: &[ChatMessage<'_>]) -> i64 {
+    messages
+        .iter()
+        .map(|message| count_tokens(message.content))
+        .sum()
 }
 
 async fn save_assistant_reply(
@@ -194,34 +238,64 @@ pub async fn chat(
     Path(id): Path<Uuid>,
     Json(payload): Json<ConversationChatRequest>,
 ) -> AppResult<Json<Message>> {
-    let (selection, history, rag_options) =
-        prepare_chat(&state, ctx.tenant_id, id, &payload).await?;
+    let endpoint = "conversation_chat";
+    let PreparedChat {
+        selection,
+        history,
+        rag_options,
+        guard,
+    } = prepare_chat(&state, &ctx, id, &payload, endpoint).await?;
     let prompt = payload.prompt.trim();
     let history_messages = history_to_chat_messages(&history);
 
-    let (reply, packet) = if payload.use_rag {
-        let (system_prompt, prior_history, packet) = retrieve_and_assemble_context(
-            &state,
-            ctx.tenant_id,
-            prompt,
-            &history_messages,
-            &rag_options,
+    let reply_result: AppResult<_> = async {
+        let (reply, packet, input_tokens) = if payload.use_rag {
+            let (system_prompt, prior_history, packet) = retrieve_and_assemble_context(
+                &state,
+                ctx.tenant_id,
+                prompt,
+                &history_messages,
+                &rag_options,
+            )
+            .await?;
+            let messages = rag_chat_messages(&system_prompt, prior_history, prompt);
+            (
+                state.llm.chat_completion(&messages, selection).await?,
+                Some(packet),
+                count_chat_input(&messages),
+            )
+        } else {
+            (
+                state
+                    .llm
+                    .chat_completion(&history_messages, selection)
+                    .await?,
+                None,
+                count_chat_input(&history_messages),
+            )
+        };
+        let (saved, _) = save_assistant_reply(&state, id, &reply, packet.as_ref()).await?;
+        Ok((saved, input_tokens, count_tokens(&reply)))
+    }
+    .await;
+    let (saved, input_tokens, output_tokens) = match reply_result {
+        Ok(reply) => reply,
+        Err(error) => {
+            guard
+                .refund_best_effort(json!({ "reason": "chat_failed" }))
+                .await;
+            return Err(error);
+        }
+    };
+    guard
+        .commit(
+            input_tokens + output_tokens,
+            json!({
+                "endpoint": endpoint, "conversation_id": id,
+                "input_tokens": input_tokens, "output_tokens": output_tokens,
+            }),
         )
         .await?;
-        let llm_messages = rag_chat_messages(&system_prompt, prior_history, prompt);
-        (
-            state.llm.chat_completion(&llm_messages, selection).await?,
-            Some(packet),
-        )
-    } else {
-        let reply = state
-            .llm
-            .chat_completion(&history_messages, selection)
-            .await?;
-        (reply, None)
-    };
-
-    let (saved, _) = save_assistant_reply(&state, id, &reply, packet.as_ref()).await?;
     Ok(Json(saved))
 }
 
@@ -241,37 +315,55 @@ pub async fn chat_stream(
     Path(id): Path<Uuid>,
     Json(payload): Json<ConversationChatRequest>,
 ) -> AppResult<Sse<impl Stream<Item = Result<Event, Infallible>>>> {
-    let (selection, history, rag_options) =
-        prepare_chat(&state, ctx.tenant_id, id, &payload).await?;
+    let endpoint = "conversation_chat_stream";
+    let PreparedChat {
+        selection,
+        history,
+        rag_options,
+        guard,
+    } = prepare_chat(&state, &ctx, id, &payload, endpoint).await?;
     let prompt = payload.prompt.trim();
     let history_messages = history_to_chat_messages(&history);
 
-    let (citations_packet, stream) = if payload.use_rag {
-        let (system_prompt, prior_history, packet) = retrieve_and_assemble_context(
-            &state,
-            ctx.tenant_id,
-            prompt,
-            &history_messages,
-            &rag_options,
-        )
-        .await?;
-        let llm_messages = rag_chat_messages(&system_prompt, prior_history, prompt);
-        let stream = state.llm.chat_stream(&llm_messages, selection).await?;
-        (Some(packet), stream)
-    } else {
-        let stream = state.llm.chat_stream(&history_messages, selection).await?;
-        (None, stream)
+    let setup: AppResult<_> = async {
+        if payload.use_rag {
+            let (system_prompt, prior_history, packet) = retrieve_and_assemble_context(
+                &state,
+                ctx.tenant_id,
+                prompt,
+                &history_messages,
+                &rag_options,
+            )
+            .await?;
+            let messages = rag_chat_messages(&system_prompt, prior_history, prompt);
+            let stream = state.llm.chat_stream(&messages, selection).await?;
+            Ok((Some(packet), stream, count_chat_input(&messages)))
+        } else {
+            let stream = state.llm.chat_stream(&history_messages, selection).await?;
+            Ok((None, stream, count_chat_input(&history_messages)))
+        }
+    }
+    .await;
+    let (citations_packet, stream, input_tokens) = match setup {
+        Ok(setup) => setup,
+        Err(error) => {
+            guard
+                .refund_best_effort(json!({ "reason": "stream_setup_failed" }))
+                .await;
+            return Err(error);
+        }
     };
 
     let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(16);
 
     tokio::spawn(async move {
-        let result: anyhow::Result<()> = async {
+        let reply_result: anyhow::Result<_> = async {
             let first_event = citations_packet
                 .as_ref()
                 .map(|packet| Event::default().event("citations").json_data(packet))
                 .transpose()?;
             let (mut full_response, completed) = stream_reply(&tx, stream, first_event).await?;
+            let output_tokens = count_tokens(&full_response);
             if !completed {
                 if !full_response.is_empty() && !full_response.ends_with('\n') {
                     full_response.push('\n');
@@ -281,6 +373,34 @@ pub async fn chat_stream(
 
             let (saved, referenced_citations) =
                 save_assistant_reply(&state, id, &full_response, citations_packet.as_ref()).await?;
+            Ok((saved, referenced_citations, completed, output_tokens))
+        }
+        .await;
+        let result: anyhow::Result<()> = async {
+            let (saved, referenced_citations, completed, output_tokens) = match reply_result {
+                Ok(reply) => reply,
+                Err(error) => {
+                    guard
+                        .refund_best_effort(json!({ "reason": "stream_reply_failed" }))
+                        .await;
+                    return Err(error);
+                }
+            };
+            if !completed && output_tokens == 0 {
+                guard
+                    .refund(json!({ "reason": "client_disconnected_before_output" }))
+                    .await?;
+                return Ok(());
+            }
+            guard
+                .commit(
+                    input_tokens + output_tokens,
+                    json!({
+                        "endpoint": endpoint, "conversation_id": id, "interrupted": !completed,
+                        "input_tokens": input_tokens, "output_tokens": output_tokens,
+                    }),
+                )
+                .await?;
             if !completed {
                 return Ok(());
             }

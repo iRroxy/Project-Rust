@@ -1,8 +1,12 @@
 use crate::{
     agent_memory::AgentMemoryOptions,
     auth::TenantContext,
+    billing::{
+        TokenReservationGuard, count_tokens, estimate_agent_reserve, estimate_approve_reserve,
+    },
     error::{AppError, AppResult},
     state::AppState,
+    stream::send_reply_error,
 };
 use ai_agent::planner::PlanProgress;
 use ai_agent::{
@@ -15,7 +19,7 @@ use ai_agent::{
 use ai_core::{AgentMessage, HybridSearchService, ModelTier, provider::BoxFuture};
 use ai_db::{
     AgentApprovalRecord, AgentRunDetail, AgentRunRecord, AgentRunRepository, AgentStepRecord,
-    ChunkRepository, NewAgentApproval, NewAgentRun, NewAgentStep, PgPool,
+    ChunkRepository, NewAgentApproval, NewAgentRun, NewAgentStep, PgPool, TenantRepository,
 };
 use axum::{
     Json,
@@ -324,6 +328,30 @@ fn error_code_and_message(err: &ToolLoopError) -> (&'static str, String) {
     }
 }
 
+fn count_agent_messages(messages: &[AgentMessage]) -> i64 {
+    messages
+        .iter()
+        .map(|message| match message {
+            AgentMessage::System { content }
+            | AgentMessage::User { content }
+            | AgentMessage::Tool { content, .. } => count_tokens(content),
+            AgentMessage::Assistant {
+                content,
+                tool_calls,
+            } => {
+                content.as_deref().map_or(0, count_tokens)
+                    + tool_calls
+                        .iter()
+                        .map(|call| {
+                            count_tokens(&call.function.name)
+                                + count_tokens(&call.function.arguments)
+                        })
+                        .sum::<i64>()
+            }
+        })
+        .sum()
+}
+
 /// POST /api/agent/chat/stream — Executes the multi-turn tool-calling loop and streams
 /// `tool_call`, `tool_result`, `delta`, and `done` (or `error`) SSE events, cancelling any
 /// in-flight tool execution immediately if the client disconnects.
@@ -357,6 +385,15 @@ pub async fn agent_chat_stream(
         .map(AgentMemoryOptions::validate)
         .transpose()?;
 
+    let endpoint = "agent_chat_stream";
+    let guard = TokenReservationGuard::reserve(
+        state.db.clone(),
+        &ctx,
+        estimate_agent_reserve(count_agent_messages(&messages)),
+        Uuid::new_v4().to_string(),
+        json!({ "endpoint": endpoint }),
+    )
+    .await?;
     let tenant_id = ctx.tenant_id;
     let executor = ToolLoopExecutor::new(
         Arc::clone(&state.llm),
@@ -366,62 +403,72 @@ pub async fn agent_chat_stream(
     let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(32);
 
     tokio::spawn(async move {
-        if let Some(memory) = &memory {
-            tokio::select! {
-                _ = tx.closed() => return,
-                _ = memory.recall(&state, tenant_id, &mut messages) => {}
-            }
-        }
-        let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<AgentLoopEvent>();
         let model_sel = owned_model_selection.as_selection();
-        let mut exec_fut = Box::pin(executor.run_with_events(messages, model_sel, Some(&ev_tx)));
-
-        let loop_result = loop {
-            tokio::select! {
-                biased;
-                _ = tx.closed() => {
-                    tracing::info!("Agent SSE client disconnected; aborting in-flight tool loop");
-                    return;
+        let loop_result = async {
+            if let Some(memory) = &memory {
+                tokio::select! {
+                    _ = tx.closed() => return None,
+                    _ = memory.recall(&state, tenant_id, &mut messages) => {}
                 }
-                maybe_ev = ev_rx.recv() => {
-                    match maybe_ev {
-                        Some(ev) => {
-                            if !forward_agent_event(&tx, ev).await {
-                                tracing::info!("Agent SSE receiver dropped while sending event");
-                                return;
-                            }
+            }
+            let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<AgentLoopEvent>();
+            let mut exec_fut =
+                Box::pin(executor.run_with_events(messages, model_sel, Some(&ev_tx)));
+
+            let result = loop {
+                tokio::select! {
+                    biased;
+                    _ = tx.closed() => return None,
+                    Some(ev) = ev_rx.recv() => {
+                        if !forward_agent_event(&tx, ev).await {
+                            return None;
                         }
-                        None => continue,
                     }
+                    res = &mut exec_fut => break res,
                 }
-                res = &mut exec_fut => {
-                    break res;
+            };
+            while let Ok(ev) = ev_rx.try_recv() {
+                if !forward_agent_event(&tx, ev).await {
+                    return None;
                 }
             }
-        };
-
-        while let Ok(ev) = ev_rx.try_recv() {
-            if !forward_agent_event(&tx, ev).await {
-                return;
-            }
+            (!tx.is_closed()).then_some(result)
         }
+        .await;
 
-        if tx.is_closed() {
+        let Some(loop_result) = loop_result else {
+            tracing::info!("Agent SSE client disconnected");
+            guard
+                .refund_best_effort(json!({ "reason": "client_disconnected" }))
+                .await;
             return;
-        }
+        };
 
         match loop_result {
             Ok(result) => {
+                // The transcript includes the final answer and full tool outputs.
+                let actual_tokens = count_agent_messages(&result.messages);
                 if let Ok(delta_event) = Event::default().event("delta").json_data(&result.answer)
                     && tx.send(Ok(delta_event)).await.is_err()
                 {
+                    guard
+                        .refund_best_effort(json!({ "reason": "client_disconnected" }))
+                        .await;
                     return;
                 }
                 if let Some(memory) = &memory {
                     tokio::select! {
-                        _ = tx.closed() => return,
+                        _ = tx.closed() => {},
                         _ = memory.archive(&state, tenant_id, payload.prompt.trim(), model_sel) => {}
                     }
+                }
+                if let Err(error) = guard
+                    .commit(actual_tokens, json!({ "endpoint": endpoint }))
+                    .await
+                {
+                    tracing::error!(%error, "Could not settle agent chat tokens");
+                    send_reply_error(&tx).await;
+                    return;
                 }
                 if let Ok(done_event) =
                     Event::default()
@@ -437,6 +484,9 @@ pub async fn agent_chat_stream(
             Err(err) => {
                 let (code, message) = error_code_and_message(&err);
                 tracing::warn!(code, error = %message, "Agent execution loop terminated with error");
+                guard
+                    .refund_best_effort(json!({ "reason": "agent_error", "error": code }))
+                    .await;
                 if let Ok(err_event) =
                     Event::default()
                         .event("error")
@@ -750,6 +800,79 @@ async fn load_paused_run(
     Ok((state, plan, pending))
 }
 
+async fn create_reserved_run(
+    state: &AppState,
+    ctx: &TenantContext,
+    goal: &str,
+    endpoint: &str,
+) -> AppResult<(AgentRunRecord, TokenReservationGuard)> {
+    let initial_json = json!(AgentState::Planning {
+        goal: goal.to_owned(),
+        revision: 0
+    });
+    let guard = TokenReservationGuard::reserve(
+        state.db.clone(),
+        ctx,
+        estimate_agent_reserve(count_tokens(goal)),
+        Uuid::new_v4().to_string(),
+        json!({ "endpoint": endpoint }),
+    )
+    .await?;
+    let run = AgentRunRepository::create_run(
+        &state.db,
+        NewAgentRun {
+            tenant_id: ctx.tenant_id,
+            goal: goal.to_owned(),
+            status: "planning".to_owned(),
+            state_json: initial_json,
+            plan_json: None,
+        },
+    )
+    .await;
+    match run {
+        Ok(run) => Ok((run, guard)),
+        Err(error) => {
+            guard
+                .refund_best_effort(json!({ "reason": "run_create_failed" }))
+                .await;
+            Err(error.into())
+        }
+    }
+}
+
+fn count_run_tokens(goal: &str, outcome: &PlanExecutionOutcome) -> i64 {
+    count_tokens(goal)
+        + count_tokens(&json!(&outcome.plan.steps).to_string())
+        + outcome
+            .state
+            .completed_steps()
+            .iter()
+            .map(|step| count_tokens(&step.output))
+            .sum::<i64>()
+        + outcome.answer.as_deref().map_or(0, count_tokens)
+}
+
+fn count_resume_tokens(
+    goal: &str,
+    outcome: &PlanExecutionOutcome,
+    steps: &[ai_agent::StepRecord],
+) -> i64 {
+    count_tokens(goal)
+        + steps
+            .iter()
+            .map(|record| {
+                let step_tokens = outcome
+                    .plan
+                    .steps
+                    .iter()
+                    .find(|step| step.id == record.step_id)
+                    .map_or(0, |step| count_tokens(&json!(step).to_string()));
+                step_tokens + count_tokens(&record.output)
+            })
+            .sum::<i64>()
+        + outcome.answer.as_deref().map_or(0, count_tokens)
+}
+
 /// POST /api/agent/runs — Plans, executes, persists checkpoints, and pauses at `awaiting_approval`
 /// whenever a step targets a `ToolRiskLevel::RequiresApproval` tool.
 pub async fn start_agent_run(
@@ -770,23 +893,8 @@ pub async fn start_agent_run(
     let config = validate_plan_config(payload.max_reflections)?;
     let tenant_id = ctx.tenant_id;
 
-    let initial_state = AgentState::Planning {
-        goal: goal.to_string(),
-        revision: 0,
-    };
-    let initial_json =
-        serde_json::to_value(&initial_state).map_err(|err| AppError::Internal(err.into()))?;
-    let run_rec = AgentRunRepository::create_run(
-        &state.db,
-        NewAgentRun {
-            tenant_id,
-            goal: goal.to_string(),
-            status: "planning".to_string(),
-            state_json: initial_json,
-            plan_json: None,
-        },
-    )
-    .await?;
+    let endpoint = "agent_run";
+    let (run_rec, guard) = create_reserved_run(&state, &ctx, goal, endpoint).await?;
 
     let engine = PlanAndExecuteEngine::new(
         Arc::clone(&state.llm),
@@ -797,6 +905,9 @@ pub async fn start_agent_run(
         Ok(outcome) => outcome,
         Err(err) => {
             record_start_failure(&state.db, tenant_id, run_rec.id, goal, &err.to_string()).await;
+            guard
+                .refund_best_effort(json!({ "reason": "agent_plan_failed" }))
+                .await;
             return Err(AppError::Internal(err.into()));
         }
     };
@@ -810,8 +921,19 @@ pub async fn start_agent_run(
             "Could not save the agent run outcome",
         )
         .await;
+        guard
+            .refund_best_effort(json!({ "reason": "agent_checkpoint_failed" }))
+            .await;
         return Err(err);
     }
+    guard
+        .commit(
+            count_run_tokens(goal, &outcome),
+            json!({
+                "endpoint": endpoint, "run_id": run_rec.id, "status": outcome.state.label(),
+            }),
+        )
+        .await?;
     let detail = AgentRunRepository::get_run_detail(&state.db, tenant_id, run_rec.id).await?;
     Ok(Json(AgentRunResponse {
         run: detail.run,
@@ -845,22 +967,8 @@ pub async fn start_agent_run_stream(
     let config = validate_plan_config(payload.max_reflections)?;
     let tenant_id = ctx.tenant_id;
 
-    let initial_json = serde_json::to_value(AgentState::Planning {
-        goal: goal.clone(),
-        revision: 0,
-    })
-    .map_err(|err| AppError::Internal(err.into()))?;
-    let run_rec = AgentRunRepository::create_run(
-        &state.db,
-        NewAgentRun {
-            tenant_id,
-            goal: goal.clone(),
-            status: "planning".to_string(),
-            state_json: initial_json,
-            plan_json: None,
-        },
-    )
-    .await?;
+    let endpoint = "agent_run_stream";
+    let (run_rec, guard) = create_reserved_run(&state, &ctx, &goal, endpoint).await?;
 
     let (tx, rx) = mpsc::unbounded_channel();
     tokio::spawn(async move {
@@ -894,6 +1002,9 @@ pub async fn start_agent_run_stream(
             Err(err) => {
                 record_start_failure(&state.db, tenant_id, run_rec.id, &goal, &err.to_string())
                     .await;
+                guard
+                    .refund_best_effort(json!({ "reason": "agent_plan_failed" }))
+                    .await;
                 send_run_event(
                     &tx,
                     "error",
@@ -921,6 +1032,9 @@ pub async fn start_agent_run_stream(
                         "Could not save the agent run outcome",
                     )
                     .await;
+                    guard
+                        .refund_best_effort(json!({ "reason": "agent_checkpoint_failed" }))
+                        .await;
                     send_run_event(
                         &tx,
                         "error",
@@ -934,6 +1048,29 @@ pub async fn start_agent_run_stream(
                     return;
                 }
             };
+
+        if let Err(error) = guard
+            .commit(
+                count_run_tokens(&goal, &outcome),
+                json!({
+                    "endpoint": endpoint, "run_id": run_rec.id, "status": outcome.state.label(),
+                }),
+            )
+            .await
+        {
+            tracing::error!(run_id = %run_rec.id, %error, "Could not settle agent run tokens");
+            send_run_event(
+                &tx,
+                "error",
+                SseAgentErrorEnvelope {
+                    error: SseAgentErrorDetail {
+                        code: "INTERNAL_ERROR",
+                        message: "Could not settle agent run tokens".to_owned(),
+                    },
+                },
+            );
+            return;
+        }
 
         if let Some(approval) = pending_rec {
             send_run_event(
@@ -997,17 +1134,18 @@ pub async fn approve_agent_run(
     ctx.require_admin_or_owner()?;
     // The HTTP request can disappear after the tool has been authorized. Keep
     // the decision and its checkpoint running independently of that request.
-    tokio::spawn(finish_approved_run(state, ctx.tenant_id, id, payload))
+    tokio::spawn(finish_approved_run(state, ctx, id, payload))
         .await
         .map_err(|err| AppError::Internal(err.into()))?
 }
 
 async fn finish_approved_run(
     state: AppState,
-    tenant_id: Uuid,
+    ctx: TenantContext,
     id: Uuid,
     payload: ApproveRunRequest,
 ) -> AppResult<Json<AgentRunResponse>> {
+    let tenant_id = ctx.tenant_id;
     let selection = state.resolve_model_selection(payload.tier, payload.model.as_deref())?;
     let (agent_state, plan, pending) = load_paused_run(&state.db, tenant_id, id).await?;
 
@@ -1028,28 +1166,59 @@ async fn finish_approved_run(
     .map_err(|err| AppError::Internal(err.into()))?
     .next_state;
     let executing_json = json!(executing);
-    let mut transaction = state.db.begin().await?;
-    AgentRunRepository::decide_approval_on(
-        &mut transaction,
-        tenant_id,
-        id,
-        target_approval_id,
-        "approved",
-        payload.note.as_deref(),
-    )
-    .await?;
-    AgentRunRepository::update_run_state(
-        &mut *transaction,
-        tenant_id,
-        id,
-        executing.label(),
-        &executing_json,
-        None,
-        None,
-        None,
-    )
-    .await?;
-    transaction.commit().await?;
+    let endpoint = "agent_run_approve";
+    let input_tokens =
+        count_tokens(agent_state.goal()) + count_tokens(&pending.arguments_json.to_string());
+    let guard = {
+        let mut transaction = state.db.begin().await?;
+        // A concurrent approve/reject can win after load_paused_run. Lock and
+        // recheck the approval here so a losing request never reserves funds.
+        let pending_status: Option<String> = sqlx::query_scalar(
+            "SELECT a.status FROM agent_approvals a JOIN agent_runs r ON r.id = a.run_id
+             WHERE a.id = $1 AND r.id = $2 AND r.tenant_id = $3 FOR UPDATE OF a",
+        )
+        .bind(target_approval_id)
+        .bind(id)
+        .bind(tenant_id)
+        .fetch_optional(&mut *transaction)
+        .await?;
+        if pending_status.as_deref() != Some("pending") {
+            return Err(AppError::Conflict(format!(
+                "approval {target_approval_id} is no longer pending"
+            )));
+        }
+        let reservation = TenantRepository::reserve_tokens_on(
+            &mut transaction,
+            tenant_id,
+            ctx.user_id,
+            estimate_approve_reserve(input_tokens),
+            &Uuid::new_v4().to_string(),
+            json!({ "endpoint": endpoint, "run_id": id, "approval_id": target_approval_id }),
+        )
+        .await?;
+        AgentRunRepository::decide_approval_on(
+            &mut transaction,
+            tenant_id,
+            id,
+            target_approval_id,
+            "approved",
+            payload.note.as_deref(),
+        )
+        .await?;
+        AgentRunRepository::update_run_state(
+            &mut *transaction,
+            tenant_id,
+            id,
+            executing.label(),
+            &executing_json,
+            None,
+            None,
+            None,
+        )
+        .await?;
+        transaction.commit().await?;
+        TokenReservationGuard::from_reservation(state.db.clone(), reservation)
+    };
 
     let engine = PlanAndExecuteEngine::new(
         Arc::clone(&state.llm),
@@ -1071,10 +1240,31 @@ async fn finish_approved_run(
         )
         .await;
     let result = match resumed {
-        Ok(mut outcome) => persist_plan_outcome(&state.db, tenant_id, id, &mut outcome).await,
+        Ok(mut outcome) => persist_plan_outcome(&state.db, tenant_id, id, &mut outcome)
+            .await
+            .map(|_| outcome),
         Err(err) => Err(AppError::Internal(err.into())),
     };
-    if let Err(err) = result {
+    if let Ok(outcome) = &result {
+        if matches!(
+            outcome.state,
+            AgentState::Failed { .. } | AgentState::Cancelled { .. }
+        ) {
+            guard
+                .refund(json!({ "reason": "agent_resume_failed" }))
+                .await?;
+        } else {
+            guard
+                .commit(
+                    count_resume_tokens(agent_state.goal(), outcome, &executed_steps),
+                    json!({
+                        "endpoint": endpoint, "run_id": id, "approval_id": target_approval_id,
+                        "status": outcome.state.label(),
+                    }),
+                )
+                .await?;
+        }
+    } else if let Err(err) = result {
         let reason = err.to_string();
         let mut completed_steps = agent_state.completed_steps().to_vec();
         if !executed_steps
@@ -1121,6 +1311,9 @@ async fn finish_approved_run(
         if let Err(save_err) = save_failure {
             tracing::error!(run_id = %id, error = %save_err, "Failed to save agent resume failure");
         }
+        guard
+            .refund_best_effort(json!({ "reason": "agent_resume_failed" }))
+            .await;
         return Err(err);
     }
     let detail = AgentRunRepository::get_run_detail(&state.db, tenant_id, id).await?;
@@ -1191,7 +1384,7 @@ pub async fn reject_agent_run(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     mod hitl;
     use super::*;
     use crate::{build_app, state::AppConfig};
@@ -1319,7 +1512,7 @@ mod tests {
         }
     }
 
-    fn test_config() -> AppConfig {
+    pub(crate) fn test_config() -> AppConfig {
         AppConfig {
             app_env: "test".to_string(),
             host: IpAddr::V4(Ipv4Addr::LOCALHOST),
@@ -1371,8 +1564,8 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn agent_chat_stream_emits_tool_call_tool_result_delta_and_done_in_order() {
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn agent_chat_stream_emits_tool_call_tool_result_delta_and_done_in_order(pool: PgPool) {
         let provider = ScriptedAgentProvider::new(vec![
             tool_call_resp(
                 "call_parse_1",
@@ -1381,7 +1574,7 @@ mod tests {
             ),
             final_resp("Detected public Rust function `greet`."),
         ]);
-        let app = build_app(test_state(provider));
+        let app = build_app(AppState::with_provider(test_config(), pool, provider));
 
         let req = Request::builder()
             .method(Method::POST)
@@ -1447,8 +1640,8 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn agent_chat_stream_emits_structured_error_event_on_max_steps() {
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn agent_chat_stream_emits_structured_error_event_on_max_steps(pool: PgPool) {
         let provider = ScriptedAgentProvider::new(vec![
             tool_call_resp(
                 "call_1",
@@ -1461,7 +1654,7 @@ mod tests {
                 r#"{"source":"pub fn x() {}","language":"rust"}"#,
             ),
         ]);
-        let app = build_app(test_state(provider));
+        let app = build_app(AppState::with_provider(test_config(), pool, provider));
 
         let req = Request::builder()
             .method(Method::POST)
@@ -1531,8 +1724,8 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn agent_chat_stream_aborts_inflight_tool_when_client_disconnects() {
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn agent_chat_stream_aborts_inflight_tool_when_client_disconnects(pool: PgPool) {
         let aborted = Arc::new(AtomicBool::new(false));
         let notify = Arc::new(Notify::new());
 
@@ -1558,7 +1751,8 @@ mod tests {
             "slow_watch_tool",
             r#"{"label":"wait"}"#,
         )]);
-        let state = test_state(provider).with_agent_tools(registry);
+        let state =
+            AppState::with_provider(test_config(), pool, provider).with_agent_tools(registry);
         let app = build_app(state);
 
         let req = Request::builder()

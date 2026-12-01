@@ -1,6 +1,7 @@
 mod agent;
 mod agent_memory;
 mod auth;
+mod billing;
 mod conversations;
 mod documents;
 mod error;
