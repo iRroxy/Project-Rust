@@ -206,6 +206,13 @@ pub fn build_app(state: AppState) -> Router {
             header::CONTENT_TYPE,
             header::AUTHORIZATION,
             HeaderName::from_static("x-api-key"),
+        ])
+        .expose_headers([
+            header::RETRY_AFTER,
+            HeaderName::from_static("x-ratelimit-limit"),
+            HeaderName::from_static("x-ratelimit-remaining"),
+            HeaderName::from_static("x-ratelimit-reset"),
+            HeaderName::from_static("x-ratelimit-degraded"),
         ]);
 
     let public_routes = Router::new()
@@ -308,6 +315,10 @@ pub fn build_app(state: AppState) -> Router {
         .merge(tenant_standard_routes)
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
+            rate_limit::rate_limit_middleware,
+        ))
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
             auth::tenant_auth_middleware,
         ));
 
@@ -332,7 +343,7 @@ mod tests {
     use http_body_util::BodyExt;
     use tower::ServiceExt;
 
-    fn test_config(reasoning_model: Option<&str>) -> AppConfig {
+    pub(super) fn test_config(reasoning_model: Option<&str>) -> AppConfig {
         AppConfig {
             app_env: "test".to_string(),
             host: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),

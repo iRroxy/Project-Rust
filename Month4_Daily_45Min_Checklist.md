@@ -79,7 +79,7 @@
     2. 接入 `redis` 异步连接管理器（连接池配置 + 健康检查探针）与零依赖本地内存滑窗实现。
   - **验收 Commit**：`git commit -m "feat(gateway): abstract RateLimiter port with Redis and in-memory backends"`
 
-- [ ] **Day 99：基于 Redis Lua 脚本的分布式滑动窗口限流与 Tower 中间件**
+- [x] **Day 99：基于 Redis Lua 脚本的分布式滑动窗口限流与 Tower 中间件**
   - **10 min 速览**：掌握 Redis ZSET + Lua 原子滑动窗口算法，消除 `INCR + EXPIRE` 边界突发流量漏洞。
   - **30 min 实战**：
     1. 编写单次往返原子 Redis Lua 滑动窗口脚本，读取租户 `rpm_limit` 动态限流。
