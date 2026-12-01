@@ -1,12 +1,13 @@
 use crate::{
     error::{AppError, AppResult},
     rag::build_pg_hybrid_search,
+    rate_limit::{RateLimitConfig, build_rate_limiter},
 };
 use ai_core::{
     BatchEmbeddingConfig, BatchEmbeddingPipeline, ContextAssembler, DEFAULT_RERANK_API_BASE,
     DEFAULT_RERANK_MODEL, EmbeddingProvider, HttpReranker, HybridSearchService, LlmClient,
     LocalLexicalReranker, MockEmbeddingProvider, ModelProvider, ModelRouter, ModelSelection,
-    ModelTier, OllamaEmbeddingProvider, OpenAiEmbeddingProvider, Reranker,
+    ModelTier, OllamaEmbeddingProvider, OpenAiEmbeddingProvider, RateLimiter, Reranker,
     embedding::{
         DEFAULT_OLLAMA_BASE, DEFAULT_OLLAMA_EMBEDDING_DIMENSIONS, DEFAULT_OLLAMA_EMBEDDING_MODEL,
         DEFAULT_OPENAI_EMBEDDING_BASE, DEFAULT_OPENAI_EMBEDDING_DIMENSIONS,
@@ -179,6 +180,7 @@ pub struct AppConfig {
     pub auth_required: bool,
     pub embedding: EmbeddingConfig,
     pub reranker: RerankerConfig,
+    pub rate_limit: RateLimitConfig,
     pub database_url: String,
 }
 
@@ -211,6 +213,7 @@ impl fmt::Debug for AppConfig {
             .field("auth_required", &self.auth_required)
             .field("embedding", &self.embedding)
             .field("reranker", &self.reranker)
+            .field("rate_limit", &self.rate_limit)
             .field("database_url", &"[REDACTED]")
             .finish()
     }
@@ -285,6 +288,7 @@ impl AppConfig {
             auth_required,
             embedding,
             reranker,
+            rate_limit: RateLimitConfig::from_env(),
             database_url,
         }
     }
@@ -328,6 +332,7 @@ pub struct AppState {
     pub embeddings: Arc<dyn EmbeddingProvider>,
     pub embedding_pipeline: BatchEmbeddingPipeline,
     pub reranker: Arc<dyn Reranker>,
+    pub rate_limiter: Arc<dyn RateLimiter>,
     pub hybrid_search: HybridSearchService,
     pub context_assembler: ContextAssembler,
     pub agent_tools: ai_agent::ToolRegistry,
@@ -539,6 +544,7 @@ impl AppState {
         let mcp_server = crate::mcp::build_mcp_server(Arc::new(hybrid_search.clone()), db.clone());
 
         Self {
+            rate_limiter: build_rate_limiter(&config.rate_limit),
             config: Arc::new(config),
             llm: Arc::new(router),
             embeddings,
@@ -585,6 +591,7 @@ impl AppState {
             crate::agent::build_agent_tool_registry(Arc::new(hybrid_search.clone()), db.clone());
         let mcp_server = crate::mcp::build_mcp_server(Arc::new(hybrid_search.clone()), db.clone());
         Self {
+            rate_limiter: build_rate_limiter(&config.rate_limit),
             config: Arc::new(config),
             llm,
             embeddings,
@@ -600,6 +607,13 @@ impl AppState {
             custom_agent_tools: false,
             custom_mcp_server: false,
         }
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub fn with_rate_limiter(mut self, rate_limiter: Arc<dyn RateLimiter>) -> Self {
+        self.rate_limiter = rate_limiter;
+        self
     }
 
     #[cfg(test)]
@@ -755,6 +769,10 @@ mod tests {
                 api_key: Some("sk-rerank-secret".to_string()),
                 ..RerankerConfig::default()
             },
+            rate_limit: RateLimitConfig {
+                redis_url: Some("redis://user:redis-secret@localhost:6379".to_string()),
+                ..RateLimitConfig::default()
+            },
             database_url: "postgres://user:dbpass@localhost:5432/db".to_string(),
         };
         let rendered = format!("{cfg:?}");
@@ -765,6 +783,8 @@ mod tests {
         assert!(!rendered.contains("mcp-secret-token"));
         assert!(!rendered.contains("super-secret-jwt-key"));
         assert!(!rendered.contains("dbpass"));
+        assert!(!rendered.contains("redis-secret"));
+        assert!(rendered.contains("redis_url: Some(\"[REDACTED]\")"));
         assert!(rendered.contains("[REDACTED]"));
     }
 
@@ -811,6 +831,7 @@ mod tests {
                 auth_required: false,
                 embedding: EmbeddingConfig::default(),
                 reranker: RerankerConfig::default(),
+                rate_limit: crate::rate_limit::RateLimitConfig::default(),
                 database_url: String::new(),
             },
             db,
@@ -878,6 +899,7 @@ mod tests {
                 auth_required: false,
                 embedding: EmbeddingConfig::default(),
                 reranker: RerankerConfig::default(),
+                rate_limit: crate::rate_limit::RateLimitConfig::default(),
                 database_url: String::new(),
             },
             db,

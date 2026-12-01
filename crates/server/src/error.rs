@@ -43,6 +43,17 @@ pub enum AppError {
     Database(#[from] sqlx::Error),
 }
 
+impl From<ai_core::RateLimitError> for AppError {
+    fn from(error: ai_core::RateLimitError) -> Self {
+        match error {
+            ai_core::RateLimitError::InvalidInput(message) => Self::BadRequest(message),
+            ai_core::RateLimitError::BackendUnavailable(message) => {
+                Self::ServiceUnavailable(message)
+            }
+        }
+    }
+}
+
 impl From<EmbeddingError> for AppError {
     fn from(err: EmbeddingError) -> Self {
         match err {

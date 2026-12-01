@@ -644,6 +644,7 @@ mod tests {
             auth_required: false,
             embedding: EmbeddingConfig::default(),
             reranker: crate::state::RerankerConfig::default(),
+            rate_limit: crate::rate_limit::RateLimitConfig::default(),
             database_url: "postgres://test:test@localhost:5432/test".to_string(),
         }
     }

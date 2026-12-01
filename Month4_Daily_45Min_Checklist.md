@@ -72,7 +72,7 @@
 
 **本周目标**：构建生产级高并发限流与金融级可回滚 Token 计费账本，跑通订阅充值闭环。
 
-- [ ] **Day 98：抽象 `RateLimiter` 端口并接入 `redis`（死信降级与本地内存实现）**
+- [x] **Day 98：抽象 `RateLimiter` 端口并接入 `redis`（死信降级与本地内存实现）**
   - **10 min 速览**：设计对象安全限流端口 `RateLimiter`，支持内存开发后端与 Redis 生产后端无缝切换及可配置降级策略。
   - **30 min 实战**：
     1. 在 `crates/core` 或 `crates/server` 定义 `RateLimiter` Trait 与 `RateLimitDecision`（`allowed`, `remaining`, `reset_after_secs`）。

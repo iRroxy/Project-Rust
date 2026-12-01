@@ -193,6 +193,7 @@ fn audit_config() -> AppConfig {
         auth_required: true,
         embedding: EmbeddingConfig::default(),
         reranker: RerankerConfig::default(),
+        rate_limit: crate::rate_limit::RateLimitConfig::default(),
         database_url: String::new(),
     }
 }

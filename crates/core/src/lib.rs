@@ -5,6 +5,7 @@ pub mod hybrid_search;
 pub mod llm;
 pub mod provider;
 pub mod query_rewrite;
+pub mod rate_limit;
 pub mod report;
 pub mod reranker;
 pub mod rrf;
@@ -37,6 +38,10 @@ pub use provider::{
 pub use query_rewrite::{
     DEFAULT_REWRITE_HISTORY_TURNS, DEFAULT_REWRITE_MAX_TURN_CHARS, DEFAULT_REWRITE_TIMEOUT,
     QueryRewriteDecision, QueryRewriteOutcome, QueryRewriter, QueryRewriterConfig, RetrievalIntent,
+};
+pub use rate_limit::{
+    InMemoryRateLimiter, RateLimitDecision, RateLimitError, RateLimitFailurePolicy, RateLimiter,
+    RateLimiterHealth, ResilientRateLimiter,
 };
 pub use reranker::{
     DEFAULT_RERANK_API_BASE, DEFAULT_RERANK_MODEL, DEFAULT_RERANK_TIMEOUT, HttpReranker,

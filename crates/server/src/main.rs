@@ -6,6 +6,7 @@ mod documents;
 mod error;
 mod mcp;
 mod rag;
+mod rate_limit;
 mod search;
 #[cfg(test)]
 mod security_audit;
@@ -34,6 +35,7 @@ struct HealthResponse {
     status: &'static str,
     environment: String,
     system: SystemInfo,
+    rate_limiter: ai_core::RateLimiterHealth,
 }
 
 async fn health_check(State(state): State<AppState>) -> AppResult<Json<HealthResponse>> {
@@ -42,6 +44,7 @@ async fn health_check(State(state): State<AppState>) -> AppResult<Json<HealthRes
         status: "ok",
         environment: state.config.app_env.clone(),
         system: SystemInfo::current(),
+        rate_limiter: state.rate_limiter.health_check().await,
     }))
 }
 
@@ -160,6 +163,15 @@ async fn main() {
     }
 
     let state = AppState::new(config, db);
+    let limiter = state.rate_limiter.clone();
+    tokio::spawn(async move {
+        let health = limiter.health_check().await;
+        if health.healthy {
+            tracing::info!(rate_limiter = ?health, "Rate limiter startup probe succeeded");
+        } else {
+            tracing::warn!(rate_limiter = ?health, "Rate limiter startup probe failed");
+        }
+    });
     let app = build_app(state);
 
     let addr = SocketAddr::from((host, port));
@@ -342,6 +354,7 @@ mod tests {
             auth_required: false,
             embedding: crate::state::EmbeddingConfig::default(),
             reranker: crate::state::RerankerConfig::default(),
+            rate_limit: crate::rate_limit::RateLimitConfig::default(),
             database_url: "postgres://test:test@localhost:5432/test".to_string(),
         }
     }
@@ -365,6 +378,30 @@ mod tests {
 
         let resp = app.oneshot(req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(payload["rate_limiter"]["backend"], "memory");
+        assert_eq!(payload["rate_limiter"]["healthy"], true);
+    }
+
+    #[tokio::test]
+    async fn test_health_check_reports_degraded_redis_without_failing() {
+        let db = ai_db::connect_lazy("postgres://test:test@localhost:5432/test").unwrap();
+        let mut config = test_config(None);
+        config.rate_limit.backend = crate::rate_limit::RateLimitBackend::Redis;
+        let app = build_app(AppState::new(config, db));
+
+        let req = Request::builder()
+            .uri("/api/health")
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(payload["rate_limiter"]["backend"], "redis");
+        assert_eq!(payload["rate_limiter"]["healthy"], false);
+        assert_eq!(payload["rate_limiter"]["degraded"], true);
     }
 
     #[tokio::test]

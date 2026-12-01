@@ -16,6 +16,16 @@ services:
       retries: 10
       start_period: 10s
 
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "127.0.0.1:6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
   rust-server:
     build:
       context: .
@@ -25,6 +35,13 @@ services:
       HOST: "0.0.0.0"
       PORT: 3000
       RUN_MIGRATIONS: "true"
+      REDIS_URL: ${REDIS_URL:-redis://redis:6379}
+      RATE_LIMIT_BACKEND: ${RATE_LIMIT_BACKEND:-auto}
+      RATE_LIMIT_FAILURE_POLICY: ${RATE_LIMIT_FAILURE_POLICY:-fallback_local}
+      REDIS_CONNECT_TIMEOUT_MS: ${REDIS_CONNECT_TIMEOUT_MS:-1500}
+      REDIS_RESPONSE_TIMEOUT_MS: ${REDIS_RESPONSE_TIMEOUT_MS:-500}
+      REDIS_RETRIES: ${REDIS_RETRIES:-2}
+      RATE_LIMIT_KEY_PREFIX: ${RATE_LIMIT_KEY_PREFIX:-ai_saas:rl}
       DATABASE_URL: postgres://ai_saas:${POSTGRES_PASSWORD:-ai_saas_dev}@postgres:5432/ai_saas
       LLM_API_BASE: ${LLM_API_BASE:-https://api.deepseek.com/v1}
       LLM_API_KEY: ${LLM_API_KEY:-}
@@ -35,6 +52,8 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+      redis:
+        condition: service_started
 
   nextjs-web:
     build:
