@@ -11,6 +11,9 @@ export function WorkspaceAuthBar() {
 
   return (
     <div role="group" className="flex min-w-0 flex-wrap items-center gap-1.5" aria-label="工作区账户">
+      <Link href="/pricing" className={buttonVariants({ size: "sm", variant: "ghost" })}>
+        产品与套餐
+      </Link>
       {status === "authenticated" && tenant ? (
         <>
           <span className="max-w-40 truncate px-1 text-xs font-medium" title={tenant.name}>

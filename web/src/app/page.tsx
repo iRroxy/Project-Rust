@@ -20,6 +20,7 @@ import {
   GitBranch,
   KeyRound,
   BarChart3,
+  CreditCard,
 } from "lucide-react";
 import { Button, buttonVariants } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
@@ -756,6 +757,16 @@ function Workspace() {
           >
             <KeyRound className="h-3.5 w-3.5 text-primary" />
             <span>API Keys 与租户设置</span>
+          </Link>
+          <Link
+            href="/pricing"
+            className={cn(
+              buttonVariants({ size: "sm", variant: "ghost" }),
+              "w-full justify-start gap-2 text-xs text-muted-foreground hover:text-foreground"
+            )}
+          >
+            <CreditCard className="h-3.5 w-3.5 text-primary" />
+            <span>产品与套餐</span>
           </Link>
         </nav>
 

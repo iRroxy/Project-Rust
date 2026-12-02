@@ -194,7 +194,7 @@
     2. 验证 `docker compose config` 校验及镜像构建脚本无报错。
   - **验收 Commit**：`git commit -m "chore(deploy): update Docker Compose full-stack with Redis and SaaS env vars"`
 
-- [ ] **Day 114：SaaS 产品官网 Landing Page & Pricing 套餐展示页（`web/`）**
+- [x] **Day 114：SaaS 产品官网 Landing Page & Pricing 套餐展示页（`web/`）**
   - **10 min 速览**：打磨首屏价值主张、核心架构亮点与 Free / Pro / Enterprise 套餐对比页，保持与工作台一致的设计语言。
   - **30 min 实战**：
     1. 在 `web/` 补全 `/pricing` 与产品导航入口，清晰串联注册试用、工作台（`/`）、文档调试（`/documents`）与用量看板（`/analytics`）。

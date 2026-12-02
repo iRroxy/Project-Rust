@@ -111,7 +111,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     setUnauthorizedHandler(() => {
       resetSession();
       const currentPath = window.location.pathname;
-      if (currentPath !== "/login") {
+      if (currentPath !== "/login" && currentPath !== "/pricing") {
         setRedirectFrom(currentPath);
         router.replace(`/login?next=${encodeURIComponent(currentPath || "/")}&reason=expired`);
       }

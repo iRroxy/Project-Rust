@@ -178,10 +178,13 @@ export default function LoginPage() {
         <Suspense fallback={<p role="status" className="text-muted-foreground">正在加载登录表单…</p>}>
           <LoginContent />
         </Suspense>
-        <div className="border-t pt-3">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-t pt-3">
           <Link href="/" className={buttonVariants({ size: "sm", variant: "ghost" })}>
             <ArrowLeft aria-hidden="true" className="size-3.5" />
             返回工作台（开发模式）
+          </Link>
+          <Link href="/pricing" className={buttonVariants({ size: "sm", variant: "ghost" })}>
+            产品与套餐
           </Link>
         </div>
       </Card>
