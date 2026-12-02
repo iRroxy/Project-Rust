@@ -1,7 +1,8 @@
 # ------------------------------------------------------------------------------
 # Stage 1: Build the Rust backend binary
 # ------------------------------------------------------------------------------
-FROM rust:1.88-slim-bookworm AS builder
+ARG RUST_VERSION=1-slim-bookworm
+FROM rust:${RUST_VERSION} AS builder
 
 WORKDIR /app
 
@@ -14,8 +15,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 # Copy workspace manifests
 COPY Cargo.toml Cargo.lock ./
+COPY crates/agent/Cargo.toml crates/agent/Cargo.toml
 COPY crates/core/Cargo.toml crates/core/Cargo.toml
 COPY crates/db/Cargo.toml crates/db/Cargo.toml
+COPY crates/eval/Cargo.toml crates/eval/Cargo.toml
+COPY crates/mcp/Cargo.toml crates/mcp/Cargo.toml
 COPY crates/parser/Cargo.toml crates/parser/Cargo.toml
 COPY crates/server/Cargo.toml crates/server/Cargo.toml
 
@@ -26,10 +30,10 @@ COPY .sqlx .sqlx
 
 # Build server binary in release mode using offline metadata
 ENV SQLX_OFFLINE=true
-RUN cargo build --release -p ai-server
+RUN cargo build --release --locked -p ai-server
 
 # ------------------------------------------------------------------------------
-# Stage 2: Minimal runtime image
+# Stage 2: Minimal hardened runtime image
 # ------------------------------------------------------------------------------
 FROM debian:bookworm-slim AS runner
 
@@ -39,21 +43,25 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     curl \
     && rm -rf /var/lib/apt/lists/* \
-    && useradd -m -u 1000 appuser
+    && useradd -m -u 1000 --shell /usr/sbin/nologin appuser
 
-COPY --from=builder /app/target/release/ai-server /usr/local/bin/ai-server
+COPY --from=builder --chown=appuser:appuser /app/target/release/ai-server /usr/local/bin/ai-server
 
 USER appuser
 
 EXPOSE 3000
 
+STOPSIGNAL SIGTERM
+
 ENV APP_ENV=production \
     HOST=0.0.0.0 \
     PORT=3000 \
     RUN_MIGRATIONS=true \
-    RUST_LOG=info
+    AUTH_REQUIRED=true \
+    SHUTDOWN_DRAIN_TIMEOUT_SECS=15 \
+    RUST_LOG=info,ai_server=info,tower_http=warn
 
-HEALTHCHECK --interval=10s --timeout=3s --retries=3 \
-  CMD curl -f http://127.0.0.1:3000/api/health || exit 1
+HEALTHCHECK --interval=10s --timeout=3s --start-period=15s --retries=3 \
+  CMD curl -fsS http://127.0.0.1:3000/api/health || exit 1
 
 ENTRYPOINT ["/usr/local/bin/ai-server"]

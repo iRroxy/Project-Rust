@@ -187,7 +187,7 @@
     2. 补齐安全响应头中间件、Request ID 透传与连接排空超时保障。
   - **验收 Commit**：`git commit -m "chore(security): enforce production config startup guards and security headers"`
 
-- [ ] **Day 113：Docker Compose 生产级全栈更新（新增 Redis 服务与环境变量模板升级）**
+- [x] **Day 113：Docker Compose 生产级全栈更新（新增 Redis 服务与环境变量模板升级）**
   - **10 min 速览**：检查容器网络健康检查依赖顺序、最小权限运行时参数与 Redis 持久化配置。
   - **30 min 实战**：
     1. 更新 `docker-compose.yml`、`.env.production.example` 与 `Dockerfile.server`（接入 `redis:7-alpine` 服务、JWT/Billing/OTel 环境变量）。

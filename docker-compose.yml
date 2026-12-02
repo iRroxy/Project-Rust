@@ -1,6 +1,9 @@
 services:
   postgres:
     image: pgvector/pgvector:pg17
+    restart: unless-stopped
+    networks:
+      - ai_saas_net
     environment:
       POSTGRES_USER: ai_saas
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-ai_saas_dev}
@@ -18,23 +21,75 @@ services:
 
   redis:
     image: redis:7-alpine
+    restart: unless-stopped
+    networks:
+      - ai_saas_net
+    command:
+      [
+        "redis-server",
+        "--appendonly",
+        "yes",
+        "--appendfsync",
+        "everysec",
+        "--maxmemory",
+        "256mb",
+        "--maxmemory-policy",
+        "allkeys-lru",
+        "--save",
+        "60",
+        "1000",
+      ]
     ports:
       - "127.0.0.1:6379:6379"
+    volumes:
+      - redis_data:/data
+    security_opt:
+      - "no-new-privileges:true"
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 5s
       timeout: 3s
       retries: 10
+      start_period: 5s
 
   rust-server:
     build:
       context: .
       dockerfile: Dockerfile.server
+    restart: unless-stopped
+    networks:
+      - ai_saas_net
+    stop_signal: SIGTERM
+    stop_grace_period: 25s
+    read_only: true
+    tmpfs:
+      - /tmp:noexec,nosuid,size=64m
+    security_opt:
+      - "no-new-privileges:true"
+    cap_drop:
+      - ALL
     environment:
+      # Runtime & Graceful Shutdown
       APP_ENV: ${APP_ENV:-production}
       HOST: "0.0.0.0"
-      PORT: 3000
-      RUN_MIGRATIONS: "true"
+      PORT: ${PORT:-3000}
+      RUN_MIGRATIONS: ${RUN_MIGRATIONS:-true}
+      SHUTDOWN_DRAIN_TIMEOUT_SECS: ${SHUTDOWN_DRAIN_TIMEOUT_SECS:-15}
+      RUST_LOG: ${RUST_LOG:-info,ai_server=info,tower_http=warn}
+
+      # Tenant Authentication & Gateway Security (Fail-Closed in production)
+      AUTH_REQUIRED: ${AUTH_REQUIRED:-true}
+      JWT_SECRET: ${JWT_SECRET:-}
+      JWT_TTL_SECS: ${JWT_TTL_SECS:-86400}
+      MCP_AUTH_TOKEN: ${MCP_AUTH_TOKEN:-}
+      # Production startup guard rejects wildcards (*), localhost, and loopback/unspecified IPs.
+      # Override CORS_ALLOW_ORIGINS with your explicit https:// domain before launching with APP_ENV=production.
+      CORS_ALLOW_ORIGINS: "${CORS_ALLOW_ORIGINS:-http://localhost:3000,http://127.0.0.1:3000,http://localhost:3001,http://127.0.0.1:3001,http://localhost:8080,http://127.0.0.1:8080}"
+
+      # PostgreSQL
+      DATABASE_URL: ${DATABASE_URL:-postgres://ai_saas:${POSTGRES_PASSWORD:-ai_saas_dev}@postgres:5432/ai_saas}
+
+      # Redis & Distributed Sliding-Window Rate Limiting
       REDIS_URL: ${REDIS_URL:-redis://redis:6379}
       RATE_LIMIT_BACKEND: ${RATE_LIMIT_BACKEND:-auto}
       RATE_LIMIT_WINDOW_SECS: ${RATE_LIMIT_WINDOW_SECS:-60}
@@ -43,21 +98,53 @@ services:
       REDIS_RESPONSE_TIMEOUT_MS: ${REDIS_RESPONSE_TIMEOUT_MS:-500}
       REDIS_RETRIES: ${REDIS_RETRIES:-2}
       RATE_LIMIT_KEY_PREFIX: ${RATE_LIMIT_KEY_PREFIX:-ai_saas:rl}
-      # Production rejects billing webhooks until a shared key of at least 32 bytes is set.
+
+      # Billing Webhooks (at least 32 bytes required in production)
       BILLING_WEBHOOK_SECRET: ${BILLING_WEBHOOK_SECRET:-}
       BILLING_WEBHOOK_TOLERANCE_SECS: ${BILLING_WEBHOOK_TOLERANCE_SECS:-300}
-      DATABASE_URL: postgres://ai_saas:${POSTGRES_PASSWORD:-ai_saas_dev}@postgres:5432/ai_saas
+
+      # LLM & Reasoning Tier
       LLM_API_BASE: ${LLM_API_BASE:-https://api.deepseek.com/v1}
       LLM_API_KEY: ${LLM_API_KEY:-}
       LLM_MODEL: ${LLM_MODEL:-deepseek-chat}
-      CORS_ALLOW_ORIGINS: "http://localhost:3000,http://127.0.0.1:3000,http://localhost:3001,http://127.0.0.1:3001,http://localhost:8080,http://127.0.0.1:8080"
+      LLM_REASONING_MODEL: ${LLM_REASONING_MODEL:-}
+      LLM_REASONING_API_BASE: ${LLM_REASONING_API_BASE:-}
+      LLM_REASONING_API_KEY: ${LLM_REASONING_API_KEY:-}
+
+      # Embeddings & Second-Stage Reranker
+      EMBEDDING_PROVIDER: ${EMBEDDING_PROVIDER:-}
+      EMBEDDING_API_BASE: ${EMBEDDING_API_BASE:-}
+      EMBEDDING_API_KEY: ${EMBEDDING_API_KEY:-}
+      EMBEDDING_MODEL: ${EMBEDDING_MODEL:-}
+      EMBEDDING_DIMENSIONS: ${EMBEDDING_DIMENSIONS:-}
+      RERANKER_PROVIDER: ${RERANKER_PROVIDER:-}
+      RERANKER_API_BASE: ${RERANKER_API_BASE:-}
+      RERANKER_API_KEY: ${RERANKER_API_KEY:-}
+      RERANKER_MODEL: ${RERANKER_MODEL:-}
+
+      # Semantic Cache
+      SEMANTIC_CACHE_ENABLED: ${SEMANTIC_CACHE_ENABLED:-true}
+      SEMANTIC_CACHE_SIMILARITY: ${SEMANTIC_CACHE_SIMILARITY:-0.92}
+      SEMANTIC_CACHE_TTL_SECS: ${SEMANTIC_CACHE_TTL_SECS:-86400}
+
+      # Observability & OpenTelemetry
+      METRICS_AUTH_TOKEN: ${METRICS_AUTH_TOKEN:-}
+      OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}
+      OTEL_EXPORTER_OTLP_HEADERS: ${OTEL_EXPORTER_OTLP_HEADERS:-}
+      OTEL_SERVICE_NAME: ${OTEL_SERVICE_NAME:-ai-server}
     ports:
       - "127.0.0.1:3000:3000"
     depends_on:
       postgres:
         condition: service_healthy
       redis:
-        condition: service_started
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:3000/api/health"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 15s
 
   nextjs-web:
     build:
@@ -65,10 +152,23 @@ services:
       dockerfile: Dockerfile
       args:
         NEXT_PUBLIC_API_BASE: ${NEXT_PUBLIC_API_BASE:-http://127.0.0.1:3000}
+    restart: unless-stopped
+    networks:
+      - ai_saas_net
+    security_opt:
+      - "no-new-privileges:true"
+    cap_drop:
+      - ALL
     ports:
       - "127.0.0.1:8080:3000"
     depends_on:
-      - rust-server
+      rust-server:
+        condition: service_healthy
+
+networks:
+  ai_saas_net:
+    driver: bridge
 
 volumes:
   postgres_data:
+  redis_data:
