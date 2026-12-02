@@ -261,6 +261,14 @@ mod tests {
     const PROMPT: &str = "How does the gateway index documents?";
     const FIRST_REPLY: &str = "Guide reply 1 [^1].";
 
+    #[derive(Default, Clone, Copy)]
+    struct GatewayOptions {
+        upstream_ttft_ms: u64,
+        upstream_chunk_delay_ms: u64,
+        echo_requested_model: bool,
+        enable_reasoning: bool,
+    }
+
     struct Gateway {
         app: Router,
         calls: Arc<AtomicUsize>,
@@ -275,21 +283,79 @@ mod tests {
 
     impl Gateway {
         async fn start(pool: PgPool) -> Self {
+            Self::start_with(pool, GatewayOptions::default()).await
+        }
+
+        async fn start_with(pool: PgPool, options: GatewayOptions) -> Self {
             let calls = Arc::new(AtomicUsize::new(0));
             let upstream_calls = calls.clone();
-            let upstream = Router::new().route("/chat/completions", post(move || {
-                let calls = upstream_calls.clone();
-                async move {
-                    let n = calls.fetch_add(1, Ordering::Relaxed) + 1;
-                    let chunk = json!({ "choices": [{ "delta": { "content": format!("Guide reply {n} [^1].") } }] });
-                    ([("content-type", "text/event-stream")], format!("data: {chunk}\n\ndata: [DONE]\n\n"))
-                }
-            }));
+            let upstream = Router::new().route(
+                "/chat/completions",
+                post(move |axum::Json(payload): axum::Json<Value>| {
+                    let calls = upstream_calls.clone();
+                    async move {
+                        let n = calls.fetch_add(1, Ordering::Relaxed) + 1;
+                        let req_model = payload
+                            .get("model")
+                            .and_then(Value::as_str)
+                            .unwrap_or("deepseek-chat")
+                            .to_owned();
+                        let (tx, rx) =
+                            tokio::sync::mpsc::channel::<Result<axum::body::Bytes, Infallible>>(8);
+                        tokio::spawn(async move {
+                            if options.upstream_ttft_ms > 0 {
+                                tokio::time::sleep(Duration::from_millis(options.upstream_ttft_ms))
+                                    .await;
+                            }
+                            let chunks: Vec<String> = if options.echo_requested_model {
+                                vec![format!("Reply from {req_model} #{n} [^1].")]
+                            } else if options.upstream_chunk_delay_ms > 0 {
+                                vec![
+                                    "Guide ".to_owned(),
+                                    format!("reply {n} "),
+                                    "with cached ".to_owned(),
+                                    "citations [^1].".to_owned(),
+                                ]
+                            } else {
+                                vec![format!("Guide reply {n} [^1].")]
+                            };
+                            for (idx, piece) in chunks.into_iter().enumerate() {
+                                if idx > 0 && options.upstream_chunk_delay_ms > 0 {
+                                    tokio::time::sleep(Duration::from_millis(
+                                        options.upstream_chunk_delay_ms,
+                                    ))
+                                    .await;
+                                }
+                                let frame = json!({
+                                    "choices": [{ "delta": { "content": piece } }]
+                                });
+                                let line = format!("data: {frame}\n\n");
+                                if tx.send(Ok(axum::body::Bytes::from(line))).await.is_err() {
+                                    return;
+                                }
+                            }
+                            let _ = tx
+                                .send(Ok(axum::body::Bytes::from("data: [DONE]\n\n")))
+                                .await;
+                        });
+                        (
+                            [("content-type", "text/event-stream")],
+                            Body::from_stream(tokio_stream::wrappers::ReceiverStream::new(rx)),
+                        )
+                    }
+                }),
+            );
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
             let mut config = test_config(None);
-            config.llm_api_base = format!("http://{}", listener.local_addr().unwrap());
+            config.llm_api_base = base.clone();
             config.llm_api_key = "cache-test-key".into();
             config.embedding.provider = Some("mock".into());
+            if options.enable_reasoning {
+                config.llm_reasoning_model = Some("deepseek-reasoner".into());
+                config.llm_reasoning_api_base = Some(base);
+                config.llm_reasoning_api_key = Some("cache-test-key".into());
+            }
             let app = build_app(AppState::new(config, pool));
             let upstream =
                 tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
@@ -311,6 +377,7 @@ mod tests {
             body: Value,
             key: Option<&str>,
         ) -> Response {
+            let empty_body = matches!(method, Method::GET | Method::DELETE);
             let mut request = Request::builder()
                 .method(method)
                 .uri(path)
@@ -319,18 +386,39 @@ mod tests {
             if let Some(key) = key {
                 request = request.header("x-api-key", key);
             }
+            let body = if empty_body {
+                Body::empty()
+            } else {
+                Body::from(body.to_string())
+            };
             self.app
                 .clone()
-                .oneshot(request.body(Body::from(body.to_string())).unwrap())
+                .oneshot(request.body(body).unwrap())
                 .await
                 .unwrap()
         }
 
         async fn ingest(&self) -> Value {
-            let response = self.request(Method::POST, INGEST, json!({
-                "filename": "guide.md",
-                "content": "# Gateway index\n\nThe gateway indexes documents with vector and keyword search before assembling citations."
-            }), None).await;
+            self.ingest_doc(
+                "guide.md",
+                "# Gateway index\n\nThe gateway indexes documents with vector and keyword search before assembling citations.",
+                None,
+            )
+            .await
+        }
+
+        async fn ingest_doc(&self, filename: &str, content: &str, key: Option<&str>) -> Value {
+            let response = self
+                .request(
+                    Method::POST,
+                    INGEST,
+                    json!({
+                        "filename": filename,
+                        "content": content,
+                    }),
+                    key,
+                )
+                .await;
             assert_eq!(response.status(), StatusCode::OK);
             serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes())
                 .unwrap()
@@ -673,5 +761,340 @@ mod tests {
         assert_eq!(b.text(), "Guide reply 2 [^1].");
         assert_eq!(b.done()["citations"], json!([]));
         assert_eq!(gateway.calls(), 2);
+    }
+
+    fn percentile_nearest_rank(samples: &[f64], percentile: f64) -> f64 {
+        let mut sorted = samples.to_vec();
+        sorted.sort_by(|a, b| a.total_cmp(b));
+        let rank = ((percentile / 100.0) * sorted.len() as f64).ceil() as usize;
+        let idx = rank.saturating_sub(1).min(sorted.len() - 1);
+        sorted[idx]
+    }
+
+    async fn create_isolated_tenant_with_key(
+        pool: &PgPool,
+        slug: &str,
+        email: &str,
+    ) -> (Uuid, String) {
+        let signup = TenantRepository::create_tenant_with_owner(
+            pool,
+            slug,
+            slug,
+            email,
+            "unused-password-hash",
+            100_000,
+        )
+        .await
+        .unwrap();
+        let (key, prefix, hash) = generate_api_key();
+        TenantRepository::create_api_key(
+            pool,
+            signup.tenant.id,
+            signup.user.id,
+            "day111-bench",
+            &prefix,
+            &hash,
+        )
+        .await
+        .unwrap();
+        (signup.tenant.id, key)
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn semantic_cache_speedup_p50_p99_and_token_savings_baseline(pool: PgPool) {
+        let gateway = Gateway::start_with(
+            pool,
+            GatewayOptions {
+                upstream_ttft_ms: 100,
+                upstream_chunk_delay_ms: 15,
+                ..Default::default()
+            },
+        )
+        .await;
+        gateway.ingest().await;
+
+        let mut llm_latencies_ms = Vec::with_capacity(10);
+        for _ in 0..10 {
+            let started = std::time::Instant::now();
+            let reply = gateway
+                .reply(
+                    RAG_STREAM,
+                    json!({ "prompt": PROMPT, "use_cache": false }),
+                    None,
+                )
+                .await;
+            let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+            reply.assert_uncached("BYPASS");
+            llm_latencies_ms.push(elapsed_ms);
+        }
+        assert_eq!(gateway.calls(), 10);
+
+        let miss = gateway
+            .reply(RAG_STREAM, json!({ "prompt": PROMPT }), None)
+            .await;
+        miss.assert_uncached("MISS");
+        assert_eq!(gateway.calls(), 11);
+
+        let mut hit_latencies_ms = Vec::with_capacity(20);
+        let mut saved_per_hit = 0_u64;
+        for _ in 0..20 {
+            let started = std::time::Instant::now();
+            let hit = gateway
+                .reply(RAG_STREAM, json!({ "prompt": PROMPT }), None)
+                .await;
+            let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+            saved_per_hit = hit.assert_hit();
+            hit.assert_citation_replay(&miss);
+            hit_latencies_ms.push(elapsed_ms);
+        }
+        assert_eq!(gateway.calls(), 11);
+
+        let llm_p50 = percentile_nearest_rank(&llm_latencies_ms, 50.0);
+        let llm_p99 = percentile_nearest_rank(&llm_latencies_ms, 99.0);
+        let hit_p50 = percentile_nearest_rank(&hit_latencies_ms, 50.0);
+        let hit_p99 = percentile_nearest_rank(&hit_latencies_ms, 99.0);
+        let p50_speedup = llm_p50 / hit_p50.max(0.001);
+        let p99_speedup = llm_p99 / hit_p99.max(0.001);
+        eprintln!(
+            "DAY111_BASELINE llm_p50_ms={llm_p50:.2} llm_p99_ms={llm_p99:.2} \
+             hit_p50_ms={hit_p50:.2} hit_p99_ms={hit_p99:.2} \
+             p50_speedup={p50_speedup:.2}x p99_speedup={p99_speedup:.2}x \
+             saved_per_hit={saved_per_hit} upstream_calls={}",
+            gateway.calls()
+        );
+        assert!(hit_p50 < llm_p50);
+        assert!(
+            p50_speedup >= 3.0,
+            "expected >=3x P50 speedup, got {p50_speedup:.2}x"
+        );
+        assert!(hit_p99 < llm_p99);
+        assert!(
+            p99_speedup >= 2.0,
+            "expected >=2x P99 speedup, got {p99_speedup:.2}x"
+        );
+
+        let overview_resp = gateway
+            .request(
+                Method::GET,
+                "/api/analytics/overview?days=30",
+                Value::Null,
+                None,
+            )
+            .await;
+        assert_eq!(overview_resp.status(), StatusCode::OK);
+        let overview: Value = serde_json::from_slice(
+            &overview_resp
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(overview["cache_hits"], 20);
+        assert_eq!(overview["cache_misses"], 1);
+        assert_eq!(overview["cache_bypasses"], 10);
+        assert_eq!(overview["saved_tokens"], 20 * saved_per_hit);
+        assert!(overview["estimated_saved_cost_micros"].as_i64().unwrap() > 0);
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn zero_cross_model_tier_and_rag_scope_pollution(pool: PgPool) {
+        let gateway = Gateway::start_with(
+            pool,
+            GatewayOptions {
+                echo_requested_model: true,
+                enable_reasoning: true,
+                ..Default::default()
+            },
+        )
+        .await;
+        gateway.ingest().await;
+
+        let fast_miss = gateway
+            .reply(
+                RAG_STREAM,
+                json!({ "prompt": PROMPT, "tier": "fast" }),
+                None,
+            )
+            .await;
+        fast_miss.assert_uncached("MISS");
+        assert_eq!(fast_miss.text(), "Reply from deepseek-chat #1 [^1].");
+        assert_eq!(gateway.calls(), 1);
+
+        let fast_hit = gateway
+            .reply(
+                RAG_STREAM,
+                json!({ "prompt": PROMPT, "tier": "fast" }),
+                None,
+            )
+            .await;
+        fast_hit.assert_hit();
+        assert_eq!(fast_hit.text(), "Reply from deepseek-chat #1 [^1].");
+        assert_eq!(gateway.calls(), 1);
+
+        // Reasoning tier with identical prompt MUST miss and never reuse fast tier output.
+        let reasoning_miss = gateway
+            .reply(
+                RAG_STREAM,
+                json!({ "prompt": PROMPT, "tier": "reasoning" }),
+                None,
+            )
+            .await;
+        reasoning_miss.assert_uncached("MISS");
+        assert_eq!(
+            reasoning_miss.text(),
+            "Reply from deepseek-reasoner #2 [^1]."
+        );
+        assert_eq!(gateway.calls(), 2);
+
+        let reasoning_hit = gateway
+            .reply(
+                RAG_STREAM,
+                json!({ "prompt": PROMPT, "tier": "reasoning" }),
+                None,
+            )
+            .await;
+        reasoning_hit.assert_hit();
+        assert_eq!(
+            reasoning_hit.text(),
+            "Reply from deepseek-reasoner #2 [^1]."
+        );
+        assert_eq!(gateway.calls(), 2);
+
+        // Explicit model name hits fast tier cleanly without calling upstream.
+        let explicit_fast = gateway
+            .reply(
+                RAG_STREAM,
+                json!({ "prompt": PROMPT, "model": "deepseek-chat" }),
+                None,
+            )
+            .await;
+        explicit_fast.assert_hit();
+        assert_eq!(explicit_fast.text(), "Reply from deepseek-chat #1 [^1].");
+        assert_eq!(gateway.calls(), 2);
+
+        // Changing RAG scope (document filter / top_k) MUST miss cleanly.
+        let scoped_miss = gateway
+            .reply(
+                RAG_STREAM,
+                json!({
+                    "prompt": PROMPT,
+                    "tier": "fast",
+                    "rag": { "document_id": "guide.md", "top_k": 2 }
+                }),
+                None,
+            )
+            .await;
+        scoped_miss.assert_uncached("MISS");
+        assert_eq!(scoped_miss.text(), "Reply from deepseek-chat #3 [^1].");
+        assert_eq!(gateway.calls(), 3);
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn zero_cross_tenant_and_document_update_pollution_matrix(pool: PgPool) {
+        let gateway = Gateway::start(pool.clone()).await;
+        let (_tenant_a, key_a) =
+            create_isolated_tenant_with_key(&pool, "bench-a", "bench-a@test.local").await;
+        let (_tenant_b, key_b) =
+            create_isolated_tenant_with_key(&pool, "bench-b", "bench-b@test.local").await;
+        let (_tenant_c, key_c) =
+            create_isolated_tenant_with_key(&pool, "bench-c", "bench-c@test.local").await;
+
+        gateway
+            .ingest_doc(
+                "doc-a.md",
+                "# Tenant A\n\nHow does the gateway index documents for tenant A alpha corpus?",
+                Some(&key_a),
+            )
+            .await;
+        gateway
+            .ingest_doc(
+                "doc-b.md",
+                "# Tenant B\n\nHow does the gateway index documents for tenant B beta corpus?",
+                Some(&key_b),
+            )
+            .await;
+
+        let req = json!({ "prompt": PROMPT });
+        let a_miss = gateway.reply(RAG_STREAM, req.clone(), Some(&key_a)).await;
+        a_miss.assert_uncached("MISS");
+        assert_eq!(a_miss.done()["citations"][0]["document_id"], "doc-a.md");
+
+        let b_miss = gateway.reply(RAG_STREAM, req.clone(), Some(&key_b)).await;
+        b_miss.assert_uncached("MISS");
+        assert_eq!(b_miss.done()["citations"][0]["document_id"], "doc-b.md");
+
+        let c_miss = gateway.reply(RAG_STREAM, req.clone(), Some(&key_c)).await;
+        c_miss.assert_uncached("MISS");
+        assert_eq!(c_miss.done()["citations"], json!([]));
+        assert_eq!(gateway.calls(), 3);
+
+        // Interleave 16 concurrent HIT requests across Tenant A and Tenant B.
+        let mut joins = tokio::task::JoinSet::new();
+        for idx in 0..16 {
+            let app = gateway.app.clone();
+            let key = if idx % 2 == 0 {
+                key_a.clone()
+            } else {
+                key_b.clone()
+            };
+            let expected_doc = if idx % 2 == 0 { "doc-a.md" } else { "doc-b.md" };
+            let expected_text = if idx % 2 == 0 {
+                a_miss.text()
+            } else {
+                b_miss.text()
+            };
+            joins.spawn(async move {
+                let request = Request::builder()
+                    .method(Method::POST)
+                    .uri(RAG_STREAM)
+                    .header(header::ORIGIN, "http://localhost:3000")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header("x-api-key", &key)
+                    .body(Body::from(json!({ "prompt": PROMPT }).to_string()))
+                    .unwrap();
+                let resp = app.oneshot(request).await.unwrap();
+                assert_eq!(resp.status(), StatusCode::OK);
+                let (parts, body) = resp.into_parts();
+                let events: Vec<_> = BodyDataStream::new(body)
+                    .eventsource()
+                    .collect::<Vec<_>>()
+                    .await
+                    .into_iter()
+                    .map(Result::unwrap)
+                    .collect();
+                let reply = Reply {
+                    headers: parts.headers,
+                    events,
+                };
+                reply.assert_hit();
+                assert_eq!(reply.text(), expected_text);
+                assert_eq!(reply.done()["citations"][0]["document_id"], expected_doc);
+            });
+        }
+        while let Some(res) = joins.join_next().await {
+            res.unwrap();
+        }
+        assert_eq!(gateway.calls(), 3);
+
+        // Update Tenant A's document -> invalidates ONLY Tenant A while Tenant B keeps hitting.
+        gateway
+            .ingest_doc(
+                "doc-a.md",
+                "# Tenant A v2\n\nHow does the gateway index documents after epoch bump?",
+                Some(&key_a),
+            )
+            .await;
+
+        let a_after = gateway.reply(RAG_STREAM, req.clone(), Some(&key_a)).await;
+        a_after.assert_uncached("MISS");
+        assert_eq!(gateway.calls(), 4);
+
+        let b_after = gateway.reply(RAG_STREAM, req, Some(&key_b)).await;
+        b_after.assert_hit();
+        assert_eq!(b_after.text(), b_miss.text());
+        assert_eq!(b_after.done()["citations"][0]["document_id"], "doc-b.md");
+        assert_eq!(gateway.calls(), 4);
     }
 }

@@ -168,7 +168,7 @@
     2. 真实浏览器端到端验证空数据、真实对话/缓存命中后的数据刷新与移动端自适应布局。
   - **验收 Commit**：`git commit -m "feat(web): build SaaS usage and semantic cache analytics dashboard"`
 
-- [ ] **Day 111（周末复盘）：语义缓存命中延迟基准与零跨租户污染验证**
+- [x] **Day 111（周末复盘）：语义缓存命中延迟基准与零跨租户污染验证**
   - **45 min 实战**：
     1. 对比缓存命中 vs 上游 LLM 推理延迟及 Token 消耗基线（记录 P50/P99 加速比）。
     2. 验证跨租户完全相同提问、不同 `model` 及文档更新后均 100% 不串读旧缓存。
