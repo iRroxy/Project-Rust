@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use thiserror::Error;
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
-use tracing::{debug, warn};
+use tracing::{Instrument, debug, warn};
 
 /// Default maximum concurrent read-only sub-agent step executions.
 pub const DEFAULT_PARALLEL_CONCURRENCY: usize = 4;
@@ -196,21 +196,39 @@ impl ParallelStepRunner {
         let step_timeout = self.config.step_timeout;
         let registry = self.registry.clone();
         let wave_started = Instant::now();
+        let parent_span = tracing::Span::current();
         let mut join_set = JoinSet::new();
 
         for (idx, (step_spec, tool_name)) in validated.into_iter().enumerate() {
             let sem = Arc::clone(&semaphore);
             let reg = registry.clone();
-            join_set.spawn(async move {
-                let _permit = sem
-                    .acquire_owned()
-                    .await
-                    .expect("parallel runner semaphore should stay open");
-                let started = Instant::now();
-                let args = step_spec.tool_arguments();
+            let step_span = tracing::info_span!(
+                parent: &parent_span,
+                "agent.plan.step",
+                agent.step.id = %step_spec.id,
+                agent.step.tool = %tool_name,
+                agent.step.read_only = step_spec.read_only,
+                agent.step.parallel = true,
+            );
+            join_set.spawn(
+                async move {
+                    let _permit = sem
+                        .acquire_owned()
+                        .await
+                        .expect("parallel runner semaphore should stay open");
+                    let started = Instant::now();
+                    let args = step_spec.tool_arguments();
+                    let tool_span = tracing::info_span!(
+                        "agent.tool.execute",
+                        agent.tool.name = %tool_name,
+                    );
 
-                let outcome =
-                    match tokio::time::timeout(step_timeout, reg.execute(&tool_name, args)).await {
+                    let outcome = match tokio::time::timeout(
+                        step_timeout,
+                        reg.execute(&tool_name, args).instrument(tool_span),
+                    )
+                    .await
+                    {
                         Ok(Ok(out)) => Ok(out.content),
                         Ok(Err(err)) => Err(err.to_string()),
                         Err(_) => Err(format!(
@@ -218,19 +236,21 @@ impl ParallelStepRunner {
                             step_timeout.as_millis()
                         )),
                     };
-                let duration_ms = started.elapsed().as_millis() as u64;
+                    let duration_ms = started.elapsed().as_millis() as u64;
 
-                (
-                    idx,
-                    ParallelStepResult {
-                        step_id: step_spec.id,
-                        title: step_spec.title,
-                        tool_name,
-                        outcome,
-                        duration_ms,
-                    },
-                )
-            });
+                    (
+                        idx,
+                        ParallelStepResult {
+                            step_id: step_spec.id,
+                            title: step_spec.title,
+                            tool_name,
+                            outcome,
+                            duration_ms,
+                        },
+                    )
+                }
+                .instrument(step_span),
+            );
         }
 
         let mut slots: Vec<Option<ParallelStepResult>> = vec![None; steps.len()];

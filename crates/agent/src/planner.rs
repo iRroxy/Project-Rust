@@ -14,7 +14,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::Instant;
 use thiserror::Error;
-use tracing::{debug, warn};
+use tracing::{Instrument, debug, warn};
 
 /// Maximum steps allowed in a single generated [`ExecutionPlan`].
 pub const MAX_PLAN_STEPS: usize = 16;
@@ -250,25 +250,35 @@ impl PlanAndExecuteEngine {
         goal: &str,
         selection: ModelSelection<'_>,
     ) -> Result<ExecutionPlan, PlannerError> {
-        let goal = goal.trim();
-        if goal.is_empty() {
-            return Err(PlannerError::EmptyGoal);
-        }
-
-        let tools_json = serde_json::to_string(&self.registry.openai_tools_json())
-            .unwrap_or_else(|_| "[]".to_string());
-        let prompt = format!(
-            "Create a concise step-by-step ExecutionPlan DAG for the user goal below.\n\
-             Available tools:\n{tools_json}\n\nGoal:\n{goal}"
+        let span = tracing::info_span!(
+            "agent.plan",
+            agent.plan.operation = "generate",
+            agent.plan_id = tracing::field::Empty,
         );
+        async move {
+            let goal = goal.trim();
+            if goal.is_empty() {
+                return Err(PlannerError::EmptyGoal);
+            }
 
-        let plan: ExecutionPlan = self
-            .provider
-            .generate_structured(&prompt, selection)
-            .await
-            .map_err(|err| PlannerError::LlmError(err.to_string()))?;
-        plan.validate()?;
-        Ok(plan)
+            let tools_json = serde_json::to_string(&self.registry.openai_tools_json())
+                .unwrap_or_else(|_| "[]".to_string());
+            let prompt = format!(
+                "Create a concise step-by-step ExecutionPlan DAG for the user goal below.\n\
+                 Available tools:\n{tools_json}\n\nGoal:\n{goal}"
+            );
+
+            let plan: ExecutionPlan = self
+                .provider
+                .generate_structured(&prompt, selection)
+                .await
+                .map_err(|err| PlannerError::LlmError(err.to_string()))?;
+            plan.validate()?;
+            tracing::Span::current().record("agent.plan_id", plan.plan_id.as_str());
+            Ok(plan)
+        }
+        .instrument(span)
+        .await
     }
 
     /// Generate a plan and drive it through [`step`] with bounded reflection retries
@@ -428,282 +438,302 @@ impl PlanAndExecuteEngine {
         selection: ModelSelection<'_>,
         observe: &mut impl FnMut(PlanProgress),
     ) -> Result<PlanExecutionOutcome, PlannerError> {
-        let mut prefetched = VecDeque::<crate::ParallelStepResult>::new();
-        let mut retrying = false;
-        while cursor < order.len() {
-            let step_idx = order[cursor];
-            let step_spec = plan.steps[step_idx].clone();
+        let plan_span = tracing::info_span!(
+            "agent.plan",
+            agent.plan.operation = "execute",
+            agent.plan_id = %plan.plan_id,
+            agent.plan.steps = order.len(),
+        );
+        async move {
+            let mut prefetched = VecDeque::<crate::ParallelStepResult>::new();
+            let mut retrying = false;
+            while cursor < order.len() {
+                let step_idx = order[cursor];
+                let step_spec = plan.steps[step_idx].clone();
 
-            // Pre-execution HITL gate for high-risk tools (skipped only for the explicitly approved step)
-            if !skip_approval_for_cursor
-                && let Some(tool_name) = step_spec.tool_name.as_deref()
-                && let Some(tool) = self.registry.get(tool_name)
-                && tool.spec().risk_level == ToolRiskLevel::RequiresApproval
-            {
-                let reflections_used = match &state {
-                    AgentState::Executing {
-                        reflections_used, ..
-                    } => *reflections_used,
-                    _ => 0,
-                };
-                let pending = PendingApproval {
-                    approval_id: format!(
-                        "appr-{}-{}-{reflections_used}",
-                        plan.plan_id, step_spec.id
-                    ),
-                    step_id: step_spec.id.clone(),
-                    tool_name: tool_name.to_string(),
-                    arguments: step_spec.tool_arguments(),
-                    reason: format!("Tool '{tool_name}' requires human approval before execution"),
-                };
-                state = step(state, AgentEvent::RequestApproval(pending.clone()))?.next_state;
-                return Ok(PlanExecutionOutcome {
-                    state,
-                    plan,
-                    answer: None,
-                    pending_approval: Some(pending),
-                    reflections_used,
-                });
-            }
-
-            if prefetched.is_empty() && !retrying && !skip_approval_for_cursor {
-                let wave = self.ready_tool_wave(&plan, order, cursor);
-                if wave.len() > 1 {
-                    for member in &wave {
-                        observe(PlanProgress::StepStarted {
-                            step_id: member.id.clone(),
-                            parallel: true,
-                        });
-                    }
-                    let runner = ParallelStepRunner::new(
-                        self.registry.clone(),
-                        ParallelRunnerConfig::default(),
-                    );
-                    let summary = runner
-                        .run_wave_with_results(&wave, |result| {
-                            if let Ok(output) = &result.outcome {
-                                observe(PlanProgress::StepCompleted(StepRecord {
-                                    step_id: result.step_id.clone(),
-                                    title: result.title.clone(),
-                                    status: StepExecutionStatus::Completed,
-                                    output: output.clone(),
-                                    duration_ms: result.duration_ms,
-                                }));
-                            }
-                        })
-                        .await
-                        .map_err(|err| PlannerError::InvalidPlan(err.to_string()))?;
-                    prefetched = summary.results.into();
-                }
-            }
-
-            let from_wave = prefetched
-                .front()
-                .is_some_and(|result| result.step_id == step_spec.id);
-            let (exec_outcome, duration_ms) = if from_wave {
-                let result = prefetched.pop_front().expect("matching step result");
-                (result.outcome, result.duration_ms)
-            } else {
-                observe(PlanProgress::StepStarted {
-                    step_id: step_spec.id.clone(),
-                    parallel: false,
-                });
-                let started = Instant::now();
-                let result = self.execute_plan_step(&step_spec, selection).await;
-                (result, started.elapsed().as_millis() as u64)
-            };
-
-            // Approval covers a single attempt with the reviewed arguments.
-            skip_approval_for_cursor = false;
-            match exec_outcome {
-                Ok(output) => {
-                    let record = StepRecord {
+                // Pre-execution HITL gate for high-risk tools (skipped only for the explicitly approved step)
+                if !skip_approval_for_cursor
+                    && let Some(tool_name) = step_spec.tool_name.as_deref()
+                    && let Some(tool) = self.registry.get(tool_name)
+                    && tool.spec().risk_level == ToolRiskLevel::RequiresApproval
+                {
+                    let reflections_used = match &state {
+                        AgentState::Executing {
+                            reflections_used, ..
+                        } => *reflections_used,
+                        _ => 0,
+                    };
+                    let pending = PendingApproval {
+                        approval_id: format!(
+                            "appr-{}-{}-{reflections_used}",
+                            plan.plan_id, step_spec.id
+                        ),
                         step_id: step_spec.id.clone(),
-                        title: step_spec.title.clone(),
-                        status: StepExecutionStatus::Completed,
-                        output,
-                        duration_ms,
+                        tool_name: tool_name.to_string(),
+                        arguments: step_spec.tool_arguments(),
+                        reason: format!("Tool '{tool_name}' requires human approval before execution"),
                     };
-                    if !from_wave {
-                        observe(PlanProgress::StepCompleted(record.clone()));
-                    }
-                    let next_step_id = order.get(cursor + 1).map(|&i| plan.steps[i].id.clone());
-                    let final_answer = if next_step_id.is_none() {
-                        Some(
-                            self.synthesize_answer(
-                                goal,
-                                state.completed_steps(),
-                                &record,
-                                selection,
-                            )
-                            .await?,
-                        )
-                    } else {
-                        None
-                    };
-
-                    state = step(
+                    state = step(state, AgentEvent::RequestApproval(pending.clone()))?.next_state;
+                    return Ok(PlanExecutionOutcome {
                         state,
-                        AgentEvent::StepSucceeded {
-                            record,
-                            next_step_id,
-                            final_answer,
-                        },
-                    )?
-                    .next_state;
-                    cursor += 1;
-                    retrying = false;
+                        plan,
+                        answer: None,
+                        pending_approval: Some(pending),
+                        reflections_used,
+                    });
                 }
-                Err(err_msg) => {
-                    retrying = true;
-                    debug!(step_id = %step_spec.id, error = %err_msg, "Plan step execution failed");
-                    state = step(
-                        state,
-                        AgentEvent::StepFailed {
-                            step_id: step_spec.id.clone(),
-                            reason: err_msg.clone(),
-                            max_reflections: self.config.max_reflections,
-                        },
-                    )?
-                    .next_state;
 
-                    match &state {
-                        AgentState::Failed { .. } => {
-                            observe(PlanProgress::StepCompleted(StepRecord {
-                                step_id: step_spec.id.clone(),
-                                title: step_spec.title.clone(),
-                                status: StepExecutionStatus::Failed,
-                                output: err_msg,
-                                duration_ms,
-                            }));
-                            return Ok(PlanExecutionOutcome {
-                                state,
-                                plan,
-                                answer: None,
-                                pending_approval: None,
-                                reflections_used: self.config.max_reflections,
+                if prefetched.is_empty() && !retrying && !skip_approval_for_cursor {
+                    let wave = self.ready_tool_wave(&plan, order, cursor);
+                    if wave.len() > 1 {
+                        for member in &wave {
+                            observe(PlanProgress::StepStarted {
+                                step_id: member.id.clone(),
+                                parallel: true,
                             });
                         }
-                        AgentState::Reflecting {
-                            reflections_used, ..
-                        } => {
-                            let used_so_far = *reflections_used;
-                            let decision = self
-                                .reflect_on_failure(goal, &step_spec, &err_msg, selection)
-                                .await?;
-                            match decision.action {
-                                ReflectionAction::RetryWithUpdatedArgs => {
-                                    if let Some(updated_args) = decision.updated_arguments {
-                                        plan.steps[step_idx].arguments = updated_args;
-                                    }
-                                    state = step(
-                                        state,
-                                        AgentEvent::ReflectionRevised {
-                                            next_step_id: step_spec.id.clone(),
-                                        },
-                                    )?
-                                    .next_state;
-                                }
-                                ReflectionAction::SkipStep => {
-                                    let fallback_out =
-                                        decision.fallback_summary.unwrap_or_else(|| {
-                                            format!("Skipped after failure: {err_msg}")
-                                        });
-                                    state = step(
-                                        state,
-                                        AgentEvent::ReflectionRevised {
-                                            next_step_id: step_spec.id.clone(),
-                                        },
-                                    )?
-                                    .next_state;
-                                    let record = StepRecord {
-                                        step_id: step_spec.id.clone(),
-                                        title: step_spec.title.clone(),
-                                        status: StepExecutionStatus::Failed,
-                                        output: fallback_out,
-                                        duration_ms,
-                                    };
-                                    observe(PlanProgress::StepCompleted(record.clone()));
-                                    let next_step_id =
-                                        order.get(cursor + 1).map(|&i| plan.steps[i].id.clone());
-                                    let final_answer = if next_step_id.is_none() {
-                                        Some(
-                                            self.synthesize_answer(
-                                                goal,
-                                                state.completed_steps(),
-                                                &record,
-                                                selection,
-                                            )
-                                            .await?,
-                                        )
-                                    } else {
-                                        None
-                                    };
-                                    state = step(
-                                        state,
-                                        AgentEvent::StepSucceeded {
-                                            record,
-                                            next_step_id,
-                                            final_answer,
-                                        },
-                                    )?
-                                    .next_state;
-                                    cursor += 1;
-                                    retrying = false;
-                                }
-                                ReflectionAction::Abort => {
+                        let runner = ParallelStepRunner::new(
+                            self.registry.clone(),
+                            ParallelRunnerConfig::default(),
+                        );
+                        let summary = runner
+                            .run_wave_with_results(&wave, |result| {
+                                if let Ok(output) = &result.outcome {
                                     observe(PlanProgress::StepCompleted(StepRecord {
-                                        step_id: step_spec.id.clone(),
-                                        title: step_spec.title.clone(),
-                                        status: StepExecutionStatus::Failed,
-                                        output: err_msg,
-                                        duration_ms,
+                                        step_id: result.step_id.clone(),
+                                        title: result.title.clone(),
+                                        status: StepExecutionStatus::Completed,
+                                        output: output.clone(),
+                                        duration_ms: result.duration_ms,
                                     }));
-                                    warn!(
-                                        step_id = %step_spec.id,
-                                        rationale = %decision.rationale,
-                                        "Reflection aborted plan execution"
-                                    );
-                                    state = step(
-                                        state,
-                                        AgentEvent::ReflectionAborted {
-                                            reason: decision.rationale,
-                                        },
-                                    )?
-                                    .next_state;
-                                    return Ok(PlanExecutionOutcome {
-                                        state,
-                                        plan,
-                                        answer: None,
-                                        pending_approval: None,
-                                        reflections_used: used_so_far,
-                                    });
+                                }
+                            })
+                            .await
+                            .map_err(|err| PlannerError::InvalidPlan(err.to_string()))?;
+                        prefetched = summary.results.into();
+                    }
+                }
+
+                let from_wave = prefetched
+                    .front()
+                    .is_some_and(|result| result.step_id == step_spec.id);
+                let (exec_outcome, duration_ms) = if from_wave {
+                    let result = prefetched.pop_front().expect("matching step result");
+                    (result.outcome, result.duration_ms)
+                } else {
+                    observe(PlanProgress::StepStarted {
+                        step_id: step_spec.id.clone(),
+                        parallel: false,
+                    });
+                    let step_span = tracing::info_span!(
+                        "agent.plan.step",
+                        agent.plan_id = %plan.plan_id,
+                        agent.step.id = %step_spec.id,
+                        agent.step.tool = step_spec.tool_name.as_deref().unwrap_or("reasoning"),
+                        agent.step.read_only = step_spec.read_only,
+                    );
+                    let started = Instant::now();
+                    let result = self
+                        .execute_plan_step(&step_spec, selection)
+                        .instrument(step_span)
+                        .await;
+                    (result, started.elapsed().as_millis() as u64)
+                };
+
+                // Approval covers a single attempt with the reviewed arguments.
+                skip_approval_for_cursor = false;
+                match exec_outcome {
+                    Ok(output) => {
+                        let record = StepRecord {
+                            step_id: step_spec.id.clone(),
+                            title: step_spec.title.clone(),
+                            status: StepExecutionStatus::Completed,
+                            output,
+                            duration_ms,
+                        };
+                        if !from_wave {
+                            observe(PlanProgress::StepCompleted(record.clone()));
+                        }
+                        let next_step_id = order.get(cursor + 1).map(|&i| plan.steps[i].id.clone());
+                        let final_answer = if next_step_id.is_none() {
+                            Some(
+                                self.synthesize_answer(
+                                    goal,
+                                    state.completed_steps(),
+                                    &record,
+                                    selection,
+                                )
+                                .await?,
+                            )
+                        } else {
+                            None
+                        };
+
+                        state = step(
+                            state,
+                            AgentEvent::StepSucceeded {
+                                record,
+                                next_step_id,
+                                final_answer,
+                            },
+                        )?
+                        .next_state;
+                        cursor += 1;
+                        retrying = false;
+                    }
+                    Err(err_msg) => {
+                        retrying = true;
+                        debug!(step_id = %step_spec.id, error = %err_msg, "Plan step execution failed");
+                        state = step(
+                            state,
+                            AgentEvent::StepFailed {
+                                step_id: step_spec.id.clone(),
+                                reason: err_msg.clone(),
+                                max_reflections: self.config.max_reflections,
+                            },
+                        )?
+                        .next_state;
+
+                        match &state {
+                            AgentState::Failed { .. } => {
+                                observe(PlanProgress::StepCompleted(StepRecord {
+                                    step_id: step_spec.id.clone(),
+                                    title: step_spec.title.clone(),
+                                    status: StepExecutionStatus::Failed,
+                                    output: err_msg,
+                                    duration_ms,
+                                }));
+                                return Ok(PlanExecutionOutcome {
+                                    state,
+                                    plan,
+                                    answer: None,
+                                    pending_approval: None,
+                                    reflections_used: self.config.max_reflections,
+                                });
+                            }
+                            AgentState::Reflecting {
+                                reflections_used, ..
+                            } => {
+                                let used_so_far = *reflections_used;
+                                let decision = self
+                                    .reflect_on_failure(goal, &step_spec, &err_msg, selection)
+                                    .await?;
+                                match decision.action {
+                                    ReflectionAction::RetryWithUpdatedArgs => {
+                                        if let Some(updated_args) = decision.updated_arguments {
+                                            plan.steps[step_idx].arguments = updated_args;
+                                        }
+                                        state = step(
+                                            state,
+                                            AgentEvent::ReflectionRevised {
+                                                next_step_id: step_spec.id.clone(),
+                                            },
+                                        )?
+                                        .next_state;
+                                    }
+                                    ReflectionAction::SkipStep => {
+                                        let fallback_out =
+                                            decision.fallback_summary.unwrap_or_else(|| {
+                                                format!("Skipped after failure: {err_msg}")
+                                            });
+                                        state = step(
+                                            state,
+                                            AgentEvent::ReflectionRevised {
+                                                next_step_id: step_spec.id.clone(),
+                                            },
+                                        )?
+                                        .next_state;
+                                        let record = StepRecord {
+                                            step_id: step_spec.id.clone(),
+                                            title: step_spec.title.clone(),
+                                            status: StepExecutionStatus::Failed,
+                                            output: fallback_out,
+                                            duration_ms,
+                                        };
+                                        observe(PlanProgress::StepCompleted(record.clone()));
+                                        let next_step_id =
+                                            order.get(cursor + 1).map(|&i| plan.steps[i].id.clone());
+                                        let final_answer = if next_step_id.is_none() {
+                                            Some(
+                                                self.synthesize_answer(
+                                                    goal,
+                                                    state.completed_steps(),
+                                                    &record,
+                                                    selection,
+                                                )
+                                                .await?,
+                                            )
+                                        } else {
+                                            None
+                                        };
+                                        state = step(
+                                            state,
+                                            AgentEvent::StepSucceeded {
+                                                record,
+                                                next_step_id,
+                                                final_answer,
+                                            },
+                                        )?
+                                        .next_state;
+                                        cursor += 1;
+                                        retrying = false;
+                                    }
+                                    ReflectionAction::Abort => {
+                                        observe(PlanProgress::StepCompleted(StepRecord {
+                                            step_id: step_spec.id.clone(),
+                                            title: step_spec.title.clone(),
+                                            status: StepExecutionStatus::Failed,
+                                            output: err_msg,
+                                            duration_ms,
+                                        }));
+                                        warn!(
+                                            step_id = %step_spec.id,
+                                            rationale = %decision.rationale,
+                                            "Reflection aborted plan execution"
+                                        );
+                                        state = step(
+                                            state,
+                                            AgentEvent::ReflectionAborted {
+                                                reason: decision.rationale,
+                                            },
+                                        )?
+                                        .next_state;
+                                        return Ok(PlanExecutionOutcome {
+                                            state,
+                                            plan,
+                                            answer: None,
+                                            pending_approval: None,
+                                            reflections_used: used_so_far,
+                                        });
+                                    }
                                 }
                             }
-                        }
-                        other => {
-                            return Err(PlannerError::InvalidPlan(format!(
-                                "unexpected state '{}' after StepFailed",
-                                other.label()
-                            )));
+                            other => {
+                                return Err(PlannerError::InvalidPlan(format!(
+                                    "unexpected state '{}' after StepFailed",
+                                    other.label()
+                                )));
+                            }
                         }
                     }
                 }
             }
+
+            let (answer, reflections_used) = match &state {
+                AgentState::Completed { answer, .. } => (Some(answer.clone()), 0),
+                _ => (None, 0),
+            };
+
+            Ok(PlanExecutionOutcome {
+                state,
+                plan,
+                answer,
+                pending_approval: None,
+                reflections_used,
+            })
         }
-
-        let (answer, reflections_used) = match &state {
-            AgentState::Completed { answer, .. } => (Some(answer.clone()), 0),
-            _ => (None, 0),
-        };
-
-        Ok(PlanExecutionOutcome {
-            state,
-            plan,
-            answer,
-            pending_approval: None,
-            reflections_used,
-        })
+        .instrument(plan_span)
+        .await
     }
 
     fn ready_tool_wave(
@@ -740,8 +770,13 @@ impl PlanAndExecuteEngine {
         selection: ModelSelection<'_>,
     ) -> Result<String, String> {
         if let Some(tool_name) = step_spec.tool_name.as_deref() {
+            let tool_span = tracing::info_span!(
+                "agent.tool.execute",
+                agent.tool.name = %tool_name,
+            );
             self.registry
                 .execute(tool_name, step_spec.tool_arguments())
+                .instrument(tool_span)
                 .await
                 .map(|out| out.content)
                 .map_err(|err| err.to_string())

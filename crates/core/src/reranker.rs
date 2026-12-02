@@ -1,11 +1,12 @@
 use crate::provider::BoxFuture;
+use crate::trace_context::inject_current_context_into_reqwest;
 use reqwest::{Client, StatusCode};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fmt;
 use std::time::Duration;
 use thiserror::Error;
-use tracing::{debug, warn};
+use tracing::{Instrument, debug, warn};
 
 /// Default HTTP reranker base URL (Jina / Cohere-compatible `/v1/rerank`).
 pub const DEFAULT_RERANK_API_BASE: &str = "https://api.jina.ai/v1";
@@ -65,6 +66,12 @@ fn build_http_client(timeout: Duration) -> Client {
         .timeout(timeout)
         .build()
         .expect("failed to build reqwest client for reranker")
+}
+
+fn trace_headers() -> reqwest::header::HeaderMap {
+    let mut headers = reqwest::header::HeaderMap::new();
+    inject_current_context_into_reqwest(&mut headers);
+    headers
 }
 
 fn truncate_error_body(body: &str) -> String {
@@ -221,76 +228,87 @@ impl Reranker for HttpReranker {
         documents: &'a [String],
         top_n: usize,
     ) -> BoxFuture<'a, Result<Vec<RerankHit>, RerankerError>> {
-        Box::pin(async move {
-            let trimmed_query = query.trim();
-            if trimmed_query.is_empty() {
-                return Err(RerankerError::InvalidInput(
-                    "rerank query must not be empty".to_string(),
-                ));
+        let span = tracing::info_span!(
+            "reranker.rerank",
+            reranker.provider = "http",
+            gen_ai.request.model = %self.model,
+            reranker.document_count = documents.len(),
+            reranker.top_n = top_n,
+        );
+        Box::pin(
+            async move {
+                let trimmed_query = query.trim();
+                if trimmed_query.is_empty() {
+                    return Err(RerankerError::InvalidInput(
+                        "rerank query must not be empty".to_string(),
+                    ));
+                }
+                if documents.is_empty() || top_n == 0 {
+                    return Ok(Vec::new());
+                }
+                if self.api_key.is_empty() {
+                    return Err(RerankerError::MissingApiKey);
+                }
+
+                let url = format!("{}/rerank", self.api_base);
+                let clamped_top_n = top_n.min(documents.len());
+                let payload = HttpRerankRequest {
+                    model: &self.model,
+                    query: trimmed_query,
+                    documents,
+                    top_n: clamped_top_n,
+                    return_documents: false,
+                };
+
+                debug!(
+                    url = %url,
+                    model = %self.model,
+                    doc_count = documents.len(),
+                    top_n = clamped_top_n,
+                    "Sending HTTP rerank request"
+                );
+
+                let response = self
+                    .client
+                    .post(&url)
+                    .bearer_auth(&self.api_key)
+                    .headers(trace_headers())
+                    .json(&payload)
+                    .send()
+                    .await
+                    .map_err(|err| RerankerError::Network(err.to_string()))?;
+
+                let status = response.status();
+                if !status.is_success() {
+                    let body = response.text().await.unwrap_or_default();
+                    let message = truncate_error_body(&body);
+                    warn!(status = status.as_u16(), message = %message, "Reranker upstream error");
+                    return Err(RerankerError::Upstream {
+                        status: status.as_u16(),
+                        message,
+                    });
+                }
+
+                let parsed: HttpRerankResponse = response
+                    .json()
+                    .await
+                    .map_err(|err| RerankerError::InvalidResponse(err.to_string()))?;
+
+                if status == StatusCode::OK && parsed.results.is_empty() {
+                    return Ok(Vec::new());
+                }
+
+                finalize_rerank_hits(
+                    parsed.results.into_iter().map(|item| RerankHit {
+                        index: item.index,
+                        score: item.relevance_score,
+                    }),
+                    documents.len(),
+                    clamped_top_n,
+                )
             }
-            if documents.is_empty() || top_n == 0 {
-                return Ok(Vec::new());
-            }
-            if self.api_key.is_empty() {
-                return Err(RerankerError::MissingApiKey);
-            }
-
-            let url = format!("{}/rerank", self.api_base);
-            let clamped_top_n = top_n.min(documents.len());
-            let payload = HttpRerankRequest {
-                model: &self.model,
-                query: trimmed_query,
-                documents,
-                top_n: clamped_top_n,
-                return_documents: false,
-            };
-
-            debug!(
-                url = %url,
-                model = %self.model,
-                doc_count = documents.len(),
-                top_n = clamped_top_n,
-                "Sending HTTP rerank request"
-            );
-
-            let response = self
-                .client
-                .post(&url)
-                .bearer_auth(&self.api_key)
-                .json(&payload)
-                .send()
-                .await
-                .map_err(|err| RerankerError::Network(err.to_string()))?;
-
-            let status = response.status();
-            if !status.is_success() {
-                let body = response.text().await.unwrap_or_default();
-                let message = truncate_error_body(&body);
-                warn!(status = status.as_u16(), message = %message, "Reranker upstream error");
-                return Err(RerankerError::Upstream {
-                    status: status.as_u16(),
-                    message,
-                });
-            }
-
-            let parsed: HttpRerankResponse = response
-                .json()
-                .await
-                .map_err(|err| RerankerError::InvalidResponse(err.to_string()))?;
-
-            if status == StatusCode::OK && parsed.results.is_empty() {
-                return Ok(Vec::new());
-            }
-
-            finalize_rerank_hits(
-                parsed.results.into_iter().map(|item| RerankHit {
-                    index: item.index,
-                    score: item.relevance_score,
-                }),
-                documents.len(),
-                clamped_top_n,
-            )
-        })
+            .instrument(span),
+        )
     }
 }
 
@@ -379,24 +397,34 @@ impl Reranker for LocalLexicalReranker {
         documents: &'a [String],
         top_n: usize,
     ) -> BoxFuture<'a, Result<Vec<RerankHit>, RerankerError>> {
-        Box::pin(async move {
-            let trimmed_query = query.trim();
-            if trimmed_query.is_empty() {
-                return Err(RerankerError::InvalidInput(
-                    "rerank query must not be empty".to_string(),
-                ));
-            }
-            if documents.is_empty() || top_n == 0 {
-                return Ok(Vec::new());
-            }
+        let span = tracing::info_span!(
+            "reranker.rerank",
+            reranker.provider = "local",
+            gen_ai.request.model = %self.model,
+            reranker.document_count = documents.len(),
+            reranker.top_n = top_n,
+        );
+        Box::pin(
+            async move {
+                let trimmed_query = query.trim();
+                if trimmed_query.is_empty() {
+                    return Err(RerankerError::InvalidInput(
+                        "rerank query must not be empty".to_string(),
+                    ));
+                }
+                if documents.is_empty() || top_n == 0 {
+                    return Ok(Vec::new());
+                }
 
-            let query_terms = extract_terms(trimmed_query);
-            let hits = documents.iter().enumerate().map(|(index, doc)| RerankHit {
-                index,
-                score: lexical_score(trimmed_query, &query_terms, doc),
-            });
-            finalize_rerank_hits(hits, documents.len(), top_n.min(documents.len()))
-        })
+                let query_terms = extract_terms(trimmed_query);
+                let hits = documents.iter().enumerate().map(|(index, doc)| RerankHit {
+                    index,
+                    score: lexical_score(trimmed_query, &query_terms, doc),
+                });
+                finalize_rerank_hits(hits, documents.len(), top_n.min(documents.len()))
+            }
+            .instrument(span),
+        )
     }
 }
 

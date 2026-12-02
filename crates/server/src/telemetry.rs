@@ -1,11 +1,16 @@
 use crate::state::AppState;
+pub use crate::state::TelemetryConfig;
 use ai_core::{HybridSearchResult, ModelTier};
+use anyhow::Context as _;
 use axum::{
     extract::{MatchedPath, Request, State},
-    http::{HeaderMap, StatusCode, header},
+    http::{HeaderMap, StatusCode, Uri, header},
     middleware::Next,
     response::{IntoResponse, Response},
 };
+use opentelemetry::trace::{TraceContextExt as _, TracerProvider as _};
+use opentelemetry_otlp::{WithExportConfig as _, WithHttpConfig as _};
+use opentelemetry_sdk::{Resource, trace::SdkTracerProvider};
 use std::{
     collections::BTreeMap,
     fmt::{self, Write},
@@ -16,6 +21,12 @@ use std::{
     },
     time::Instant,
 };
+use tracing::Instrument as _;
+use tracing_opentelemetry::OpenTelemetrySpanExt as _;
+use tracing_subscriber::{
+    EnvFilter, Layer as _, filter::filter_fn, layer::SubscriberExt as _,
+    util::SubscriberInitExt as _,
+};
 
 const HTTP_BUCKETS: [f64; 13] = [
     0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0,
@@ -25,20 +36,105 @@ const RAG_BUCKETS: [f64; 11] = [
 ];
 const TTFT_BUCKETS: [f64; 10] = [0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.0, 5.0, 10.0, 30.0];
 
-#[derive(Default)]
-pub struct TelemetryConfig {
-    pub metrics_auth_token: Option<String>,
+pub struct TelemetryGuard(Option<SdkTracerProvider>);
+
+impl TelemetryGuard {
+    /// Shut down the batch processor and export its remaining spans.
+    pub fn shutdown(&mut self) {
+        if let Some(provider) = self.0.take()
+            && let Err(error) = provider.shutdown()
+        {
+            tracing::warn!(%error, "Failed to shut down OpenTelemetry tracer provider");
+        }
+    }
 }
 
-impl fmt::Debug for TelemetryConfig {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("TelemetryConfig")
-            .field(
-                "metrics_auth_token",
-                &self.metrics_auth_token.as_ref().map(|_| "[REDACTED]"),
-            )
-            .finish()
+impl Drop for TelemetryGuard {
+    fn drop(&mut self) {
+        self.shutdown();
     }
+}
+
+/// Resolve the OTLP HTTP base URL to the traces endpoint, preserving any query.
+fn otlp_traces_endpoint(endpoint: &str) -> anyhow::Result<Uri> {
+    let uri: Uri = endpoint.parse().context("invalid OTLP endpoint URI")?;
+    anyhow::ensure!(
+        matches!(uri.scheme_str(), Some("http" | "https")) && uri.host().is_some(),
+        "OTLP endpoint must be an absolute HTTP or HTTPS URI"
+    );
+    let path = uri.path().trim_end_matches('/');
+    let path = if path.ends_with("/v1/traces") {
+        path.to_owned()
+    } else {
+        format!("{path}/v1/traces")
+    };
+    let path_and_query = match uri.query() {
+        Some(query) => format!("{path}?{query}"),
+        None => path,
+    };
+    let mut parts = uri.into_parts();
+    parts.path_and_query = Some(path_and_query.parse()?);
+    Ok(Uri::from_parts(parts)?)
+}
+
+pub fn build_otlp_tracer_provider(
+    config: &TelemetryConfig,
+) -> anyhow::Result<Option<SdkTracerProvider>> {
+    let Some(endpoint) = config
+        .otlp_endpoint
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(None);
+    };
+
+    let exporter = opentelemetry_otlp::SpanExporter::builder()
+        .with_http()
+        .with_protocol(opentelemetry_otlp::Protocol::HttpBinary)
+        .with_endpoint(otlp_traces_endpoint(endpoint)?.to_string())
+        .with_headers(config.otlp_headers.iter().cloned().collect())
+        .build()
+        .context("failed to build OTLP HTTP trace exporter")?;
+
+    let resource = Resource::builder()
+        .with_service_name(config.service_name.clone())
+        .build();
+
+    // This SDK batch processor exports on its own thread, which allows it to
+    // use the blocking HTTP client without occupying a Tokio worker.
+    Ok(Some(
+        SdkTracerProvider::builder()
+            .with_resource(resource)
+            .with_batch_exporter(exporter)
+            .build(),
+    ))
+}
+
+pub fn init_tracing(config: &TelemetryConfig) -> anyhow::Result<TelemetryGuard> {
+    ai_core::install_w3c_propagator();
+    let subscriber = tracing_subscriber::registry()
+        .with(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info,ai_server=debug".into()))
+        .with(tracing_subscriber::fmt::layer());
+
+    let provider = build_otlp_tracer_provider(config)?;
+    if let Some(provider) = &provider {
+        let tracer = provider.tracer("ai-server");
+        // Keep existing log events, which can contain upstream error bodies, out of OTLP.
+        let spans = tracing_opentelemetry::layer()
+            .with_tracer(tracer)
+            .with_filter(filter_fn(|metadata| metadata.is_span()));
+        subscriber
+            .with(spans)
+            .try_init()
+            .context("failed to initialize tracing subscriber with OpenTelemetry")?;
+        opentelemetry::global::set_tracer_provider(provider.clone());
+    } else {
+        subscriber
+            .try_init()
+            .context("failed to initialize tracing subscriber")?;
+    }
+    Ok(TelemetryGuard(provider))
 }
 
 #[derive(Clone, Copy)]
@@ -476,7 +572,26 @@ pub async fn http_metrics_middleware(
     };
     let _in_flight = state.telemetry.enter_http();
     let started = Instant::now();
-    let response = next.run(req).await;
+    let span = tracing::info_span!(
+        "http.request",
+        otel.name = %format_args!("{method} {route}"),
+        otel.kind = "server",
+        http.request.method = method,
+        http.route = route,
+        http.response.status_code = tracing::field::Empty,
+    );
+    if state.config.telemetry.otlp_endpoint.is_some() && !span.is_disabled() {
+        let parent = ai_core::extract_context_from_headers(|key| {
+            req.headers().get(key).and_then(|value| value.to_str().ok())
+        });
+        if parent.span().span_context().is_valid()
+            && let Err(error) = span.set_parent(parent)
+        {
+            tracing::debug!(%error, "Unable to set the HTTP span's remote parent");
+        }
+    }
+    let response = next.run(req).instrument(span.clone()).await;
+    span.record("http.response.status_code", response.status().as_u16());
     state.telemetry.record_http(
         method,
         route,
@@ -495,12 +610,19 @@ mod tests {
     use super::*;
     use crate::{build_app, rag::tests as rag_fixtures, tests::test_config};
     use axum::{
-        Router,
+        Json, Router,
         body::Body,
         http::{Method, Request},
+        middleware,
+        response::{Sse, sse::Event},
+        routing::post,
     };
     use http_body_util::BodyExt;
+    use opentelemetry::trace::Tracer as _;
     use serde_json::json;
+    use std::{convert::Infallible, time::Duration};
+    use tokio::{net::TcpListener, sync::mpsc, time::timeout};
+    use tokio_stream::wrappers::ReceiverStream;
     use tower::ServiceExt;
     use uuid::Uuid;
 
@@ -528,6 +650,169 @@ mod tests {
     async fn body_text(response: Response) -> String {
         let bytes = response.into_body().collect().await.unwrap().to_bytes();
         String::from_utf8(bytes.to_vec()).unwrap()
+    }
+
+    #[test]
+    fn otlp_provider_disabled_when_endpoint_is_unset_or_blank() {
+        for value in [None, Some(" \t ")] {
+            let config = TelemetryConfig::from_lookup(|key| match key {
+                "OTEL_EXPORTER_OTLP_ENDPOINT" => value.map(str::to_owned),
+                _ => None,
+            });
+            assert_eq!(config.otlp_endpoint, None);
+            assert!(build_otlp_tracer_provider(&config).unwrap().is_none());
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn otlp_http_exports_protobuf_and_headers_on_flush_and_shutdown() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let collector = Router::new().route(
+            "/v1/traces",
+            post(move |headers: HeaderMap, body: axum::body::Bytes| {
+                let tx = tx.clone();
+                async move {
+                    tx.send((headers, body)).unwrap();
+                    StatusCode::OK
+                }
+            }),
+        );
+        let listener_task =
+            tokio::spawn(async move { axum::serve(listener, collector).await.unwrap() });
+        let config = TelemetryConfig {
+            otlp_endpoint: Some(format!("http://{addr}/")),
+            otlp_headers: vec![("x-collector-token".into(), "test-token==".into())],
+            service_name: "day106-loopback".into(),
+            ..TelemetryConfig::default()
+        };
+        // Build and record from within Tokio, as the server does.
+        let provider = build_otlp_tracer_provider(&config).unwrap().unwrap();
+        let tracer = provider.tracer("test");
+        tracer.in_span("flushed-span", |_| {});
+        provider.force_flush().unwrap();
+        let (headers, body) = timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(headers[header::CONTENT_TYPE], "application/x-protobuf");
+        assert_eq!(headers["x-collector-token"], "test-token==");
+        for encoded_string in ["service.name", "day106-loopback", "flushed-span"] {
+            assert!(
+                body.windows(encoded_string.len())
+                    .any(|bytes| bytes == encoded_string.as_bytes())
+            );
+        }
+
+        tracer.in_span("shutdown-span", |_| {});
+        drop(TelemetryGuard(Some(provider)));
+        let (_, body) = timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            body.windows(b"shutdown-span".len())
+                .any(|bytes| bytes == b"shutdown-span")
+        );
+        listener_task.abort();
+    }
+
+    #[tokio::test]
+    async fn inbound_traceparent_propagates_through_spawned_sse_task_to_llm() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (outbound_tx, mut outbound_rx) = mpsc::unbounded_channel();
+        let upstream = Router::new().route(
+            "/chat/completions",
+            post(move |headers: HeaderMap| {
+                let outbound_tx = outbound_tx.clone();
+                async move {
+                    outbound_tx.send(headers).unwrap();
+                    Json(json!({"choices": [{"finish_reason": "stop", "message": {"content": "ok"}}]}))
+                }
+            }),
+        );
+        let upstream_task =
+            tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+        let provider = SdkTracerProvider::builder().build();
+        let subscriber = tracing_subscriber::registry()
+            .with(tracing_subscriber::fmt::layer().with_test_writer())
+            .with(
+                tracing_opentelemetry::layer()
+                    .with_tracer(provider.tracer("test"))
+                    .with_filter(filter_fn(|metadata| metadata.is_span())),
+            );
+        // Keep callsite interest dispatch-dependent while other tests use these
+        // callsites without a subscriber. The test itself stays on one thread.
+        let _no_subscriber = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+        let _subscriber = tracing::subscriber::set_default(subscriber);
+
+        let mut config = test_config(None);
+        config.telemetry.otlp_endpoint = Some(format!("http://{addr}"));
+        let db = ai_db::connect_lazy(&config.database_url).unwrap();
+        let app = Router::new()
+            .route(
+                "/stream/{id}",
+                post(move || async move {
+                    let (tx, rx) = mpsc::channel(1);
+                    let span = tracing::Span::current();
+                    tokio::spawn(
+                        async move {
+                            let client = ai_core::LlmClient::new(
+                                format!("http://{addr}"),
+                                "test-key".into(),
+                                "test-model".into(),
+                            );
+                            let reply = client
+                                .chat_completion(&[ai_core::llm::ChatMessage {
+                                    role: "user",
+                                    content: "trace test",
+                                }])
+                                .await
+                                .unwrap();
+                            tx.send(Ok::<_, Infallible>(Event::default().data(reply)))
+                                .await
+                                .unwrap();
+                        }
+                        .instrument(span),
+                    );
+                    Sse::new(ReceiverStream::new(rx))
+                }),
+            )
+            .layer(middleware::from_fn_with_state(
+                AppState::new(config, db),
+                http_metrics_middleware,
+            ));
+
+        let trace_id = "4bf92f3577b34da6a3ce929d0e0e4736";
+        let remote_span_id = "00f067aa0ba902b7";
+        let response = app
+            .oneshot(
+                Request::post("/stream/test")
+                    .header("traceparent", format!("00-{trace_id}-{remote_span_id}-01"))
+                    .header("tracestate", "test=state")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = timeout(Duration::from_secs(5), body_text(response))
+            .await
+            .unwrap();
+        assert_eq!(body, "data: ok\n\n");
+        let outbound = outbound_rx.try_recv().unwrap();
+        let traceparent = outbound["traceparent"].to_str().unwrap();
+        let parts: Vec<_> = traceparent.split('-').collect();
+        assert_eq!(parts.len(), 4);
+        assert_eq!((parts[0], parts[1], parts[3]), ("00", trace_id, "01"));
+        let span_id = parts[2];
+        assert_eq!(span_id.len(), 16);
+        assert_ne!(span_id, remote_span_id);
+        assert_ne!(u64::from_str_radix(span_id, 16).unwrap(), 0);
+        assert_eq!(outbound["tracestate"], "test=state");
+        upstream_task.abort();
     }
 
     #[test]

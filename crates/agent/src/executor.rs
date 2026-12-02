@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use thiserror::Error;
 use tokio::sync::mpsc::UnboundedSender;
-use tracing::{debug, warn};
+use tracing::{Instrument, debug, warn};
 
 /// Default upper bound on LLM-tool reasoning iterations per agent turn.
 pub const DEFAULT_MAX_STEPS: usize = 6;
@@ -210,110 +210,195 @@ impl ToolLoopExecutor {
         let mut consecutive_failures: HashMap<String, usize> = HashMap::new();
 
         for step in 1..=max_steps {
-            debug!(step, max_steps, "Starting ToolLoopExecutor reasoning step");
+            let turn_span = tracing::info_span!(
+                "agent.loop.turn",
+                agent.turn = step,
+                agent.max_turns = max_steps,
+                agent.tools_count = tools.len(),
+            );
+            let turn_result: Option<Result<ToolLoopResult, ToolLoopError>> = async {
+                debug!(step, max_steps, "Starting ToolLoopExecutor reasoning step");
 
-            let response = self
-                .provider
-                .chat_with_tools(
-                    &messages,
-                    &tools,
-                    self.config.tool_choice.as_ref(),
-                    selection,
-                )
-                .await
-                .map_err(|err| ToolLoopError::LlmError(err.to_string()))?;
+                let response = match self
+                    .provider
+                    .chat_with_tools(
+                        &messages,
+                        &tools,
+                        self.config.tool_choice.as_ref(),
+                        selection,
+                    )
+                    .await
+                {
+                    Ok(resp) => resp,
+                    Err(err) => return Some(Err(ToolLoopError::LlmError(err.to_string()))),
+                };
 
-            if !response.has_tool_calls() {
-                let answer = response.content.unwrap_or_default();
-                if answer.trim().is_empty() {
-                    return Err(ToolLoopError::EmptyFinalAnswer);
+                if !response.has_tool_calls() {
+                    let answer = response.content.unwrap_or_default();
+                    if answer.trim().is_empty() {
+                        return Some(Err(ToolLoopError::EmptyFinalAnswer));
+                    }
+                    messages.push(AgentMessage::assistant_text(answer.clone()));
+                    emit_event(
+                        event_tx,
+                        AgentLoopEvent::FinalAnswer {
+                            step,
+                            content: answer.clone(),
+                        },
+                    );
+                    return Some(Ok(ToolLoopResult {
+                        answer,
+                        steps: step,
+                        messages: std::mem::take(&mut messages),
+                        trace: std::mem::take(&mut trace),
+                    }));
                 }
-                messages.push(AgentMessage::assistant_text(answer.clone()));
-                emit_event(
-                    event_tx,
-                    AgentLoopEvent::FinalAnswer {
-                        step,
-                        content: answer.clone(),
-                    },
-                );
-                return Ok(ToolLoopResult {
-                    answer,
-                    steps: step,
-                    messages,
-                    trace,
-                });
-            }
 
-            let tool_calls = response.tool_calls.clone();
-            messages.push(response.into_assistant_message());
+                let tool_calls = response.tool_calls.clone();
+                messages.push(response.into_assistant_message());
 
-            for call in tool_calls {
-                let call_id = call.id.clone();
-                let tool_name = call.function.name.clone();
-                let arguments_raw = call.function.arguments.clone();
+                for call in tool_calls {
+                    let call_id = call.id.clone();
+                    let tool_name = call.function.name.clone();
+                    let arguments_raw = call.function.arguments.clone();
 
-                emit_event(
-                    event_tx,
-                    AgentLoopEvent::ToolCall {
-                        step,
-                        call_id: call_id.clone(),
-                        tool_name: tool_name.clone(),
-                        arguments_raw: arguments_raw.clone(),
-                    },
-                );
-
-                let started = Instant::now();
-                let exec_result = self.dispatch_call(&tool_name, &arguments_raw).await;
-                let duration_ms = started.elapsed().as_millis() as u64;
-
-                match exec_result {
-                    Ok(output) => {
-                        consecutive_failures.insert(tool_name.clone(), 0);
-                        let preview = truncate_preview(&output.content, MAX_PREVIEW_CHARS);
-                        trace.push(ToolCallRecord {
+                    emit_event(
+                        event_tx,
+                        AgentLoopEvent::ToolCall {
                             step,
                             call_id: call_id.clone(),
                             tool_name: tool_name.clone(),
-                            arguments_raw,
-                            status: ToolCallStatus::Succeeded,
-                            output_preview: preview.clone(),
-                            duration_ms,
-                            consecutive_failures: 0,
-                        });
-                        emit_event(
-                            event_tx,
-                            AgentLoopEvent::ToolResult {
+                            arguments_raw: arguments_raw.clone(),
+                        },
+                    );
+
+                    let tool_span = tracing::info_span!(
+                        "agent.tool.execute",
+                        agent.tool.name = %tool_name,
+                        agent.tool.call_id = %call_id,
+                    );
+                    let started = Instant::now();
+                    let exec_result = self
+                        .dispatch_call(&tool_name, &arguments_raw)
+                        .instrument(tool_span)
+                        .await;
+                    let duration_ms = started.elapsed().as_millis() as u64;
+
+                    match exec_result {
+                        Ok(output) => {
+                            consecutive_failures.insert(tool_name.clone(), 0);
+                            let preview = truncate_preview(&output.content, MAX_PREVIEW_CHARS);
+                            trace.push(ToolCallRecord {
                                 step,
                                 call_id: call_id.clone(),
                                 tool_name: tool_name.clone(),
+                                arguments_raw,
                                 status: ToolCallStatus::Succeeded,
-                                output_preview: preview,
+                                output_preview: preview.clone(),
                                 duration_ms,
-                            },
-                        );
-                        messages.push(AgentMessage::tool_result(
-                            call_id,
-                            Some(tool_name),
-                            output.content,
-                        ));
-                    }
-                    Err(err) if err.is_recoverable() => {
-                        let count = consecutive_failures
-                            .entry(tool_name.clone())
-                            .and_modify(|c| *c += 1)
-                            .or_insert(1);
-                        let failure_count = *count;
-                        let feedback = err.to_model_feedback();
-                        let preview = truncate_preview(&feedback, MAX_PREVIEW_CHARS);
+                                consecutive_failures: 0,
+                            });
+                            emit_event(
+                                event_tx,
+                                AgentLoopEvent::ToolResult {
+                                    step,
+                                    call_id: call_id.clone(),
+                                    tool_name: tool_name.clone(),
+                                    status: ToolCallStatus::Succeeded,
+                                    output_preview: preview,
+                                    duration_ms,
+                                },
+                            );
+                            messages.push(AgentMessage::tool_result(
+                                call_id,
+                                Some(tool_name),
+                                output.content,
+                            ));
+                        }
+                        Err(err) if err.is_recoverable() => {
+                            let count = consecutive_failures
+                                .entry(tool_name.clone())
+                                .and_modify(|c| *c += 1)
+                                .or_insert(1);
+                            let failure_count = *count;
+                            let feedback = err.to_model_feedback();
+                            let preview = truncate_preview(&feedback, MAX_PREVIEW_CHARS);
 
-                        if failure_count >= max_failures {
+                            if failure_count >= max_failures {
+                                warn!(
+                                    step,
+                                    tool = %tool_name,
+                                    failures = failure_count,
+                                    error = %err,
+                                    "Tool consecutive failure threshold reached"
+                                );
+                                trace.push(ToolCallRecord {
+                                    step,
+                                    call_id: call_id.clone(),
+                                    tool_name: tool_name.clone(),
+                                    arguments_raw,
+                                    status: ToolCallStatus::Failed,
+                                    output_preview: preview.clone(),
+                                    duration_ms,
+                                    consecutive_failures: failure_count,
+                                });
+                                emit_event(
+                                    event_tx,
+                                    AgentLoopEvent::ToolResult {
+                                        step,
+                                        call_id,
+                                        tool_name: tool_name.clone(),
+                                        status: ToolCallStatus::Failed,
+                                        output_preview: preview,
+                                        duration_ms,
+                                    },
+                                );
+                                return Some(Err(ToolLoopError::ConsecutiveToolFailures {
+                                    tool: tool_name,
+                                    failures: failure_count,
+                                    last_error: err.to_string(),
+                                }));
+                            }
+
                             warn!(
                                 step,
                                 tool = %tool_name,
                                 failures = failure_count,
                                 error = %err,
-                                "Tool consecutive failure threshold reached"
+                                "Recoverable tool error; returning structured feedback for self-correction"
                             );
+                            trace.push(ToolCallRecord {
+                                step,
+                                call_id: call_id.clone(),
+                                tool_name: tool_name.clone(),
+                                arguments_raw,
+                                status: ToolCallStatus::Retrying,
+                                output_preview: preview.clone(),
+                                duration_ms,
+                                consecutive_failures: failure_count,
+                            });
+                            emit_event(
+                                event_tx,
+                                AgentLoopEvent::ToolResult {
+                                    step,
+                                    call_id: call_id.clone(),
+                                    tool_name: tool_name.clone(),
+                                    status: ToolCallStatus::Retrying,
+                                    output_preview: preview,
+                                    duration_ms,
+                                },
+                            );
+                            messages.push(AgentMessage::tool_result(
+                                call_id,
+                                Some(tool_name),
+                                feedback,
+                            ));
+                        }
+                        Err(err) => {
+                            let feedback = err.to_model_feedback();
+                            let preview = truncate_preview(&feedback, MAX_PREVIEW_CHARS);
+                            let prior_failures =
+                                consecutive_failures.get(&tool_name).copied().unwrap_or(0);
                             trace.push(ToolCallRecord {
                                 step,
                                 call_id: call_id.clone(),
@@ -322,7 +407,7 @@ impl ToolLoopExecutor {
                                 status: ToolCallStatus::Failed,
                                 output_preview: preview.clone(),
                                 duration_ms,
-                                consecutive_failures: failure_count,
+                                consecutive_failures: prior_failures + 1,
                             });
                             emit_event(
                                 event_tx,
@@ -335,79 +420,21 @@ impl ToolLoopExecutor {
                                     duration_ms,
                                 },
                             );
-                            return Err(ToolLoopError::ConsecutiveToolFailures {
+                            return Some(Err(ToolLoopError::ToolFailed {
                                 tool: tool_name,
-                                failures: failure_count,
-                                last_error: err.to_string(),
-                            });
+                                error: err,
+                            }));
                         }
-
-                        warn!(
-                            step,
-                            tool = %tool_name,
-                            failures = failure_count,
-                            error = %err,
-                            "Recoverable tool error; returning structured feedback for self-correction"
-                        );
-                        trace.push(ToolCallRecord {
-                            step,
-                            call_id: call_id.clone(),
-                            tool_name: tool_name.clone(),
-                            arguments_raw,
-                            status: ToolCallStatus::Retrying,
-                            output_preview: preview.clone(),
-                            duration_ms,
-                            consecutive_failures: failure_count,
-                        });
-                        emit_event(
-                            event_tx,
-                            AgentLoopEvent::ToolResult {
-                                step,
-                                call_id: call_id.clone(),
-                                tool_name: tool_name.clone(),
-                                status: ToolCallStatus::Retrying,
-                                output_preview: preview,
-                                duration_ms,
-                            },
-                        );
-                        messages.push(AgentMessage::tool_result(
-                            call_id,
-                            Some(tool_name),
-                            feedback,
-                        ));
-                    }
-                    Err(err) => {
-                        let feedback = err.to_model_feedback();
-                        let preview = truncate_preview(&feedback, MAX_PREVIEW_CHARS);
-                        let prior_failures =
-                            consecutive_failures.get(&tool_name).copied().unwrap_or(0);
-                        trace.push(ToolCallRecord {
-                            step,
-                            call_id: call_id.clone(),
-                            tool_name: tool_name.clone(),
-                            arguments_raw,
-                            status: ToolCallStatus::Failed,
-                            output_preview: preview.clone(),
-                            duration_ms,
-                            consecutive_failures: prior_failures + 1,
-                        });
-                        emit_event(
-                            event_tx,
-                            AgentLoopEvent::ToolResult {
-                                step,
-                                call_id,
-                                tool_name: tool_name.clone(),
-                                status: ToolCallStatus::Failed,
-                                output_preview: preview,
-                                duration_ms,
-                            },
-                        );
-                        return Err(ToolLoopError::ToolFailed {
-                            tool: tool_name,
-                            error: err,
-                        });
                     }
                 }
+
+                None
+            }
+            .instrument(turn_span)
+            .await;
+
+            if let Some(result) = turn_result {
+                return result;
             }
         }
 

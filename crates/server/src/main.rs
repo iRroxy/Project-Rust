@@ -25,15 +25,13 @@ use ai_core::{ModelTier, SystemInfo, llm::ChatMessage, report::TechReport};
 use axum::{
     Json, Router,
     extract::{DefaultBodyLimit, State},
-    handler::Handler,
     http::{HeaderName, HeaderValue, Method, StatusCode, header},
     middleware,
     routing::{delete, get, post},
 };
 use serde::{Deserialize, Serialize};
 use std::{net::SocketAddr, time::Duration};
-use tower_http::{cors::CorsLayer, timeout::TimeoutLayer, trace::TraceLayer};
-use tracing_subscriber::{EnvFilter, layer::SubscriberExt, util::SubscriberInitExt};
+use tower_http::{cors::CorsLayer, timeout::TimeoutLayer};
 
 #[derive(Serialize)]
 struct HealthResponse {
@@ -156,12 +154,10 @@ async fn chat(
 
 #[tokio::main]
 async fn main() {
-    let _ = dotenvy::dotenv();
-
-    tracing_subscriber::registry()
-        .with(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info,ai_server=debug".into()))
-        .with(tracing_subscriber::fmt::layer())
-        .init();
+    dotenvy::dotenv().ok();
+    let telemetry_config = telemetry::TelemetryConfig::from_env();
+    let _telemetry_guard =
+        telemetry::init_tracing(&telemetry_config).expect("Failed to initialize tracing");
 
     let config = AppConfig::from_env();
     let host = config.host;
@@ -225,6 +221,8 @@ pub fn build_app(state: AppState) -> Router {
             HeaderName::from_static("x-api-key"),
             HeaderName::from_static("idempotency-key"),
             HeaderName::from_static("x-billing-signature"),
+            HeaderName::from_static("traceparent"),
+            HeaderName::from_static("tracestate"),
         ])
         .expose_headers([
             header::RETRY_AFTER,
@@ -358,11 +356,9 @@ pub fn build_app(state: AppState) -> Router {
         .merge(public_routes)
         .merge(mcp_routes)
         .merge(protected_routes)
-        // route_layer covers registered paths. The fallback needs its own layer.
-        .fallback(telemetry::fallback_not_found.layer(http_metrics.clone()))
-        .route_layer(http_metrics)
-        .layer(TraceLayer::new_for_http())
+        .fallback(telemetry::fallback_not_found)
         .layer(cors)
+        .layer(http_metrics)
         .with_state(state)
 }
 

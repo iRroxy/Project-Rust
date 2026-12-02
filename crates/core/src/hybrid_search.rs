@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use std::time::Instant;
 use thiserror::Error;
-use tracing::{debug, warn};
+use tracing::{Instrument, debug, warn};
 
 /// Default number of candidates recalled per channel before RRF reranking.
 pub const DEFAULT_CHANNEL_LIMIT: usize = 20;
@@ -253,6 +253,11 @@ impl HybridSearchService {
             let doc_for_vec = document_id.clone();
             let limit = request.vector_limit;
             let min_similarity = request.min_similarity;
+            let span = tracing::info_span!(
+                "rag.vector_channel",
+                rag.vector_limit = limit,
+                rag.has_document_filter = doc_for_vec.is_some(),
+            );
 
             async move {
                 let started = Instant::now();
@@ -275,6 +280,7 @@ impl HybridSearchService {
                 let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
                 (result, elapsed_ms)
             }
+            .instrument(span)
         };
 
         let keyword_future = {
@@ -282,6 +288,11 @@ impl HybridSearchService {
             let query_for_kw = query.clone();
             let doc_for_kw = document_id;
             let limit = request.keyword_limit;
+            let span = tracing::info_span!(
+                "rag.keyword_channel",
+                rag.keyword_limit = limit,
+                rag.has_document_filter = doc_for_kw.is_some(),
+            );
 
             async move {
                 let started = Instant::now();
@@ -298,6 +309,7 @@ impl HybridSearchService {
                 let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
                 (result, elapsed_ms)
             }
+            .instrument(span)
         };
 
         // True concurrent execution: keyword recall runs immediately alongside embedding + vector search.
@@ -371,78 +383,101 @@ impl HybridSearchService {
         top_n: usize,
         rerank: bool,
     ) -> Result<HybridSearchResult, HybridSearchError> {
-        let recall = self.recall(request).await?;
-        let rrf_started = Instant::now();
-        let reranker = rerank.then_some(self.reranker.as_ref()).flatten();
-        let coarse_limit = if reranker.is_some() {
-            top_n.saturating_mul(2).clamp(top_n, 32)
-        } else {
-            top_n
-        };
-        let mut hits = rrf_merge(
-            &recall.vector_hits,
-            &recall.keyword_hits,
-            rrf_k,
-            coarse_limit,
+        let rerank_enabled = rerank && self.reranker.is_some();
+        let span = tracing::info_span!(
+            "rag.hybrid_search",
+            rag.top_k = top_n,
+            rag.rrf_k = rrf_k,
+            rag.rerank = rerank_enabled,
+            rag.vector_limit = request.vector_limit,
+            rag.keyword_limit = request.keyword_limit,
         );
-        let rrf_time_ms = rrf_started.elapsed().as_secs_f64() * 1000.0;
+        async move {
+            let recall = self.recall(request).await?;
+            let rrf_started = Instant::now();
+            let reranker = rerank.then_some(self.reranker.as_ref()).flatten();
+            let coarse_limit = if reranker.is_some() {
+                top_n.saturating_mul(2).clamp(top_n, 32)
+            } else {
+                top_n
+            };
+            let rrf_span = tracing::info_span!(
+                "rag.rrf_fusion",
+                rag.rrf_k = rrf_k,
+                rag.coarse_limit = coarse_limit,
+                rag.vector_candidates = recall.vector_hits.len(),
+                rag.keyword_candidates = recall.keyword_hits.len(),
+            );
+            let mut hits = rrf_span.in_scope(|| {
+                rrf_merge(
+                    &recall.vector_hits,
+                    &recall.keyword_hits,
+                    rrf_k,
+                    coarse_limit,
+                )
+            });
+            let rrf_time_ms = rrf_started.elapsed().as_secs_f64() * 1000.0;
 
-        let mut rerank_time_ms = None;
-        let mut rerank_error = None;
-        if let Some(reranker) = reranker
-            && hits.len() > 1
-            && top_n > 0
-        {
-            let rerank_started = Instant::now();
-            let docs: Vec<String> = hits.iter().map(|h| h.chunk.content.clone()).collect();
-            match reranker.rerank(&recall.query, &docs, top_n).await {
-                Ok(ranked) => {
-                    rerank_time_ms = Some(rerank_started.elapsed().as_secs_f64() * 1000.0);
-                    if ranked.is_empty() {
-                        hits.truncate(top_n);
-                    } else {
-                        let mut slots: Vec<Option<FusedChunk>> =
-                            hits.into_iter().map(Some).collect();
-                        let mut reordered = Vec::with_capacity(ranked.len().min(top_n));
-                        for item in ranked.into_iter().take(top_n) {
-                            if let Some(mut chunk) =
-                                slots.get_mut(item.index).and_then(Option::take)
-                            {
-                                chunk.rerank_score = Some(item.score);
-                                reordered.push(chunk);
+            let mut rerank_time_ms = None;
+            let mut rerank_error = None;
+            if let Some(reranker) = reranker
+                && hits.len() > 1
+                && top_n > 0
+            {
+                let rerank_started = Instant::now();
+                let docs: Vec<String> = hits.iter().map(|h| h.chunk.content.clone()).collect();
+                match reranker.rerank(&recall.query, &docs, top_n).await {
+                    Ok(ranked) => {
+                        rerank_time_ms = Some(rerank_started.elapsed().as_secs_f64() * 1000.0);
+                        if ranked.is_empty() {
+                            hits.truncate(top_n);
+                        } else {
+                            let mut slots: Vec<Option<FusedChunk>> =
+                                hits.into_iter().map(Some).collect();
+                            let mut reordered = Vec::with_capacity(ranked.len().min(top_n));
+                            for item in ranked.into_iter().take(top_n) {
+                                if let Some(mut chunk) =
+                                    slots.get_mut(item.index).and_then(Option::take)
+                                {
+                                    chunk.rerank_score = Some(item.score);
+                                    reordered.push(chunk);
+                                }
                             }
+                            hits = reordered;
                         }
-                        hits = reordered;
+                    }
+                    Err(err) => {
+                        rerank_time_ms = Some(rerank_started.elapsed().as_secs_f64() * 1000.0);
+                        warn!(error = %err, "Reranker failed; degrading gracefully to RRF ranking");
+                        rerank_error = Some(err.to_string());
+                        hits.truncate(top_n);
                     }
                 }
-                Err(err) => {
-                    rerank_time_ms = Some(rerank_started.elapsed().as_secs_f64() * 1000.0);
-                    warn!(error = %err, "Reranker failed; degrading gracefully to RRF ranking");
-                    rerank_error = Some(err.to_string());
-                    hits.truncate(top_n);
-                }
+            } else {
+                hits.truncate(top_n);
             }
-        } else {
-            hits.truncate(top_n);
+
+            let total_time_ms =
+                recall.total_time_ms + rrf_time_ms + rerank_time_ms.unwrap_or_default();
+
+            Ok(HybridSearchResult {
+                query: recall.query,
+                rrf_k,
+                vector_candidate_count: recall.vector_hits.len(),
+                keyword_candidate_count: recall.keyword_hits.len(),
+                hits,
+                vector_error: recall.vector_error,
+                keyword_error: recall.keyword_error,
+                vector_channel_ms: recall.vector_channel_ms,
+                keyword_channel_ms: recall.keyword_channel_ms,
+                rrf_time_ms,
+                rerank_time_ms,
+                rerank_error,
+                total_time_ms,
+            })
         }
-
-        let total_time_ms = recall.total_time_ms + rrf_time_ms + rerank_time_ms.unwrap_or_default();
-
-        Ok(HybridSearchResult {
-            query: recall.query,
-            rrf_k,
-            vector_candidate_count: recall.vector_hits.len(),
-            keyword_candidate_count: recall.keyword_hits.len(),
-            hits,
-            vector_error: recall.vector_error,
-            keyword_error: recall.keyword_error,
-            vector_channel_ms: recall.vector_channel_ms,
-            keyword_channel_ms: recall.keyword_channel_ms,
-            rrf_time_ms,
-            rerank_time_ms,
-            rerank_error,
-            total_time_ms,
-        })
+        .instrument(span)
+        .await
     }
 }
 

@@ -38,6 +38,7 @@ use tokio_stream::{
     Stream,
     wrappers::{ReceiverStream, UnboundedReceiverStream},
 };
+use tracing::{Instrument as _, Span, field::Empty};
 use uuid::Uuid;
 
 pub const MAX_AGENT_PROMPT_BYTES: usize = 16 * 1024;
@@ -396,6 +397,14 @@ pub async fn agent_chat_stream(
     )
     .await?;
     let tenant_id = ctx.tenant_id;
+    let span = tracing::info_span!(
+        "agent.execute",
+        agent.mode = "tool_loop",
+        llm.route = endpoint.as_str(),
+        agent.max_steps = config.max_steps,
+        agent.step_count = Empty,
+    )
+    .or_current();
     let executor = ToolLoopExecutor::new(
         Arc::clone(&state.llm),
         state.agent_tools_for_tenant(tenant_id),
@@ -403,7 +412,7 @@ pub async fn agent_chat_stream(
     );
     let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(32);
 
-    tokio::spawn(async move {
+    let stream_task = async move {
         let model_sel = owned_model_selection.as_selection();
         if let Some(memory) = &memory {
             tokio::select! {
@@ -454,6 +463,7 @@ pub async fn agent_chat_stream(
 
         match loop_result {
             Ok(result) => {
+                Span::current().record("agent.step_count", result.steps);
                 // The tool loop yields its final answer as a single assistant delta.
                 if !result.answer.is_empty() {
                     metrics.first_token();
@@ -524,7 +534,8 @@ pub async fn agent_chat_stream(
                 }
             }
         }
-    });
+    };
+    tokio::spawn(stream_task.instrument(span));
 
     Ok(Sse::new(ReceiverStream::new(rx)).keep_alive(KeepAlive::default()))
 }
@@ -939,7 +950,18 @@ pub async fn start_agent_run(
     );
     let goal_tokens = count_tokens(goal);
     let metrics = state.start_llm_request(endpoint, selection);
-    let mut outcome = match engine.run(goal, selection).await {
+    let span = tracing::info_span!(
+        "agent.execute",
+        agent.mode = "plan_and_execute",
+        llm.route = endpoint.as_str(),
+        agent.step_count = Empty,
+    );
+    let result = engine.run(goal, selection).instrument(span.clone()).await;
+    if let Ok(outcome) = &result {
+        span.record("agent.step_count", outcome.state.completed_steps().len());
+    }
+    drop(span);
+    let mut outcome = match result {
         Ok(outcome) => outcome,
         Err(err) => {
             metrics.finish(LlmOutcome::Error, goal_tokens, 0);
@@ -1016,7 +1038,14 @@ pub async fn start_agent_run_stream(
     let (run_rec, guard) = create_reserved_run(&state, &ctx, &goal, endpoint.as_str()).await?;
 
     let (tx, rx) = mpsc::unbounded_channel();
-    tokio::spawn(async move {
+    let span = tracing::info_span!(
+        "agent.execute",
+        agent.mode = "plan_and_execute",
+        llm.route = endpoint.as_str(),
+        agent.step_count = Empty,
+    )
+    .or_current();
+    let stream_task = async move {
         send_run_event(&tx, "run_started", json!({ "run_id": run_rec.id }));
         let engine = PlanAndExecuteEngine::new(
             Arc::clone(&state.llm),
@@ -1063,6 +1092,7 @@ pub async fn start_agent_run_stream(
                 return;
             }
         };
+        Span::current().record("agent.step_count", outcome.state.completed_steps().len());
         let (input_tokens, output_tokens) = count_run_tokens(goal_tokens, &outcome);
 
         let pending_rec =
@@ -1168,7 +1198,8 @@ pub async fn start_agent_run_stream(
                 reason,
             },
         );
-    });
+    };
+    tokio::spawn(stream_task.instrument(span));
 
     Ok(Sse::new(UnboundedReceiverStream::new(rx)).keep_alive(KeepAlive::default()))
 }
@@ -1194,7 +1225,7 @@ pub async fn approve_agent_run(
     ctx.require_admin_or_owner()?;
     // The HTTP request can disappear after the tool has been authorized. Keep
     // the decision and its checkpoint running independently of that request.
-    tokio::spawn(finish_approved_run(state, ctx, id, payload))
+    tokio::spawn(finish_approved_run(state, ctx, id, payload).instrument(Span::current()))
         .await
         .map_err(|err| AppError::Internal(err.into()))?
 }
@@ -1287,6 +1318,12 @@ async fn finish_approved_run(
     );
     let mut executed_steps = Vec::new();
     let metrics = state.start_llm_request(endpoint, selection);
+    let span = tracing::info_span!(
+        "agent.execute",
+        agent.mode = "resume",
+        llm.route = endpoint.as_str(),
+        agent.step_count = Empty,
+    );
     let resumed = engine
         .resume_after_approval_with_progress(
             agent_state.clone(),
@@ -1299,7 +1336,10 @@ async fn finish_approved_run(
                 }
             },
         )
+        .instrument(span.clone())
         .await;
+    span.record("agent.step_count", executed_steps.len());
+    drop(span);
     let usage = match &resumed {
         Ok(outcome) => {
             let (input, output) = count_resume_tokens(agent_state.goal(), outcome, &executed_steps);

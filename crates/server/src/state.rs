@@ -2,7 +2,7 @@ use crate::{
     error::{AppError, AppResult},
     rag::build_pg_hybrid_search,
     rate_limit::{RateLimitConfig, build_rate_limiter},
-    telemetry::{LlmEndpoint, LlmRequest, TelemetryConfig, TelemetryRegistry},
+    telemetry::{LlmEndpoint, LlmRequest, TelemetryRegistry},
 };
 use ai_core::{
     BatchEmbeddingConfig, BatchEmbeddingPipeline, ContextAssembler, DEFAULT_RERANK_API_BASE,
@@ -206,6 +206,76 @@ impl fmt::Debug for BillingConfig {
     }
 }
 
+pub struct TelemetryConfig {
+    pub metrics_auth_token: Option<String>,
+    pub otlp_endpoint: Option<String>,
+    pub otlp_headers: Vec<(String, String)>,
+    pub service_name: String,
+}
+
+impl Default for TelemetryConfig {
+    fn default() -> Self {
+        Self {
+            metrics_auth_token: None,
+            otlp_endpoint: None,
+            otlp_headers: Vec::new(),
+            service_name: "ai-server".to_string(),
+        }
+    }
+}
+
+impl TelemetryConfig {
+    pub fn from_env() -> Self {
+        Self::from_lookup(|key| env::var(key).ok())
+    }
+
+    pub(crate) fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Self {
+        let non_empty = |key| {
+            lookup(key).and_then(|value| {
+                let value = value.trim();
+                (!value.is_empty()).then(|| value.to_owned())
+            })
+        };
+        let otlp_headers = non_empty("OTEL_EXPORTER_OTLP_HEADERS")
+            .as_deref()
+            .unwrap_or_default()
+            .split(',')
+            .filter_map(|entry| {
+                let (key, value) = entry.split_once('=')?;
+                let (key, value) = (key.trim(), value.trim());
+                if key.is_empty() || value.is_empty() {
+                    return None;
+                }
+                // Canonicalize the name and discard invalid HTTP header pairs.
+                let name = axum::http::HeaderName::from_bytes(key.as_bytes()).ok()?;
+                axum::http::HeaderValue::from_str(value).ok()?;
+                Some((name.to_string(), value.to_owned()))
+            })
+            .collect();
+        Self {
+            metrics_auth_token: non_empty("METRICS_AUTH_TOKEN"),
+            otlp_endpoint: non_empty("OTEL_EXPORTER_OTLP_ENDPOINT"),
+            otlp_headers,
+            service_name: non_empty("OTEL_SERVICE_NAME")
+                .unwrap_or_else(|| Self::default().service_name),
+        }
+    }
+}
+
+impl fmt::Debug for TelemetryConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TelemetryConfig")
+            .field(
+                "metrics_auth_token",
+                &self.metrics_auth_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("otlp_endpoint", &self.otlp_endpoint)
+            .field("otlp_headers", &"[REDACTED]")
+            .field("service_name", &self.service_name)
+            .finish()
+    }
+}
+
 pub struct AppConfig {
     pub app_env: String,
     pub host: IpAddr,
@@ -338,9 +408,7 @@ impl AppConfig {
             reranker,
             rate_limit: RateLimitConfig::from_env(),
             billing: BillingConfig::from_env(),
-            telemetry: TelemetryConfig {
-                metrics_auth_token: env_non_empty("METRICS_AUTH_TOKEN"),
-            },
+            telemetry: TelemetryConfig::from_env(),
             database_url,
         }
     }
@@ -830,7 +898,7 @@ mod tests {
 
     #[test]
     fn app_config_debug_redacts_secrets() {
-        let mut cfg = AppConfig {
+        let cfg = AppConfig {
             app_env: "production".to_string(),
             host: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
             port: 3000,
@@ -862,10 +930,19 @@ mod tests {
                 webhook_secret: Some("billing-webhook-private-signing-key".to_string()),
                 ..BillingConfig::default()
             },
-            telemetry: TelemetryConfig::default(),
+            telemetry: TelemetryConfig {
+                metrics_auth_token: Some("private-metrics-scrape-token".to_string()),
+                otlp_headers: vec![
+                    (
+                        "authorization".into(),
+                        "Bearer private-collector-token".into(),
+                    ),
+                    ("x-api-key".into(), "private-collector-api-key".into()),
+                ],
+                ..TelemetryConfig::default()
+            },
             database_url: "postgres://user:dbpass@localhost:5432/db".to_string(),
         };
-        cfg.telemetry.metrics_auth_token = Some("private-metrics-scrape-token".to_string());
         let rendered = format!("{cfg:?}");
         assert!(!rendered.contains("sk-super-secret"));
         assert!(!rendered.contains("sk-reasoning-secret"));
@@ -880,7 +957,40 @@ mod tests {
         assert!(rendered.contains("webhook_secret: Some(\"[REDACTED]\")"));
         assert!(!rendered.contains("private-metrics-scrape-token"));
         assert!(rendered.contains("metrics_auth_token: Some(\"[REDACTED]\")"));
+        assert!(!rendered.contains("private-collector-token"));
+        assert!(!rendered.contains("private-collector-api-key"));
+        assert!(rendered.contains("otlp_headers: \"[REDACTED]\""));
         assert!(rendered.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn telemetry_config_trims_values_and_skips_malformed_headers() {
+        let config = TelemetryConfig::from_lookup(|key| {
+            match key {
+            "OTEL_EXPORTER_OTLP_ENDPOINT" => Some("  http://localhost:4318  ".into()),
+            "OTEL_EXPORTER_OTLP_HEADERS" => {
+                Some(" Authorization = Bearer abc==, , no-equals, =no-key, blank=, bad key=x, x-env= dev ".into())
+            }
+            "OTEL_SERVICE_NAME" => Some("  custom-server  ".into()),
+            _ => None,
+        }
+        });
+        assert_eq!(
+            config.otlp_endpoint.as_deref(),
+            Some("http://localhost:4318")
+        );
+        assert_eq!(config.service_name, "custom-server");
+        assert_eq!(
+            config.otlp_headers,
+            [
+                ("authorization".into(), "Bearer abc==".into()),
+                ("x-env".into(), "dev".into()),
+            ]
+        );
+        assert_eq!(
+            TelemetryConfig::from_lookup(|_| Some("  ".into())).service_name,
+            "ai-server"
+        );
     }
 
     #[tokio::test]

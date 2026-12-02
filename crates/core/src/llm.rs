@@ -1,4 +1,5 @@
 use crate::provider::{BoxFuture, ModelProvider, ModelSelection, ModelSelectionError, TokenStream};
+use crate::trace_context::inject_current_context_into_reqwest;
 use anyhow::{Context, Result, bail};
 use eventsource_stream::Eventsource;
 use futures_util::{Stream, StreamExt};
@@ -6,6 +7,7 @@ use reqwest::Client;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::time::Duration;
+use tracing::Instrument;
 
 const NON_STREAM_TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_ERROR_BODY_BYTES: usize = 1024;
@@ -281,6 +283,12 @@ fn is_placeholder_key(api_key: &str) -> bool {
     api_key.is_empty() || api_key == "sk-your-key-here"
 }
 
+fn trace_headers() -> reqwest::header::HeaderMap {
+    let mut headers = reqwest::header::HeaderMap::new();
+    inject_current_context_into_reqwest(&mut headers);
+    headers
+}
+
 fn truncate_error_body(body: &str) -> &str {
     if body.len() <= MAX_ERROR_BODY_BYTES {
         return body;
@@ -335,71 +343,82 @@ impl LlmClient {
         messages: &[ChatMessage<'_>],
         model: &str,
     ) -> Result<String> {
-        if is_placeholder_key(&self.api_key) {
-            if !self.allow_mock {
-                bail!("LLM_API_KEY is required in production mode");
+        let span = tracing::info_span!(
+            "llm.chat_completion",
+            gen_ai.operation.name = "chat",
+            gen_ai.request.model = %model,
+            llm.message_count = messages.len(),
+        );
+        async move {
+            if is_placeholder_key(&self.api_key) {
+                if !self.allow_mock {
+                    bail!("LLM_API_KEY is required in production mode");
+                }
+                tracing::warn!("LLM_API_KEY not configured, returning mock response");
+
+                let prompt = messages
+                    .iter()
+                    .rev()
+                    .find(|message| message.role == "user")
+                    .map(|message| message.content)
+                    .unwrap_or_default();
+
+                return Ok(format!("[Mock LLM ({model})] You said: {prompt}"));
             }
-            tracing::warn!("LLM_API_KEY not configured, returning mock response");
 
-            let prompt = messages
-                .iter()
-                .rev()
-                .find(|message| message.role == "user")
-                .map(|message| message.content)
-                .unwrap_or_default();
+            let url = format!("{}/chat/completions", self.api_base);
+            let req_body = ChatCompletionRequest {
+                model,
+                messages,
+                stream: false,
+                response_format: None,
+            };
 
-            return Ok(format!("[Mock LLM ({model})] You said: {prompt}"));
+            let resp = self
+                .http
+                .post(&url)
+                .timeout(NON_STREAM_TIMEOUT)
+                .bearer_auth(&self.api_key)
+                .headers(trace_headers())
+                .json(&req_body)
+                .send()
+                .await
+                .context("Failed to send request to LLM API")?;
+
+            if !resp.status().is_success() {
+                let status = resp.status();
+                let err_text = resp.text().await.unwrap_or_default();
+                bail!(
+                    "LLM API returned error {}: {}",
+                    status,
+                    truncate_error_body(&err_text)
+                );
+            }
+
+            let data: ChatCompletionResponse = resp
+                .json()
+                .await
+                .context("Failed to parse LLM response JSON")?;
+
+            let choice = data
+                .choices
+                .into_iter()
+                .next()
+                .context("LLM returned no completion choices")?;
+
+            if let Some(refusal) = choice.message.refusal {
+                bail!("LLM refused the request: {refusal}");
+            }
+
+            let reply = choice
+                .message
+                .content
+                .context("LLM returned null completion content")?;
+
+            Ok(reply)
         }
-
-        let url = format!("{}/chat/completions", self.api_base);
-        let req_body = ChatCompletionRequest {
-            model,
-            messages,
-            stream: false,
-            response_format: None,
-        };
-
-        let resp = self
-            .http
-            .post(&url)
-            .timeout(NON_STREAM_TIMEOUT)
-            .bearer_auth(&self.api_key)
-            .json(&req_body)
-            .send()
-            .await
-            .context("Failed to send request to LLM API")?;
-
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let err_text = resp.text().await.unwrap_or_default();
-            bail!(
-                "LLM API returned error {}: {}",
-                status,
-                truncate_error_body(&err_text)
-            );
-        }
-
-        let data: ChatCompletionResponse = resp
-            .json()
-            .await
-            .context("Failed to parse LLM response JSON")?;
-
-        let choice = data
-            .choices
-            .into_iter()
-            .next()
-            .context("LLM returned no completion choices")?;
-
-        if let Some(refusal) = choice.message.refusal {
-            bail!("LLM refused the request: {refusal}");
-        }
-
-        let reply = choice
-            .message
-            .content
-            .context("LLM returned null completion content")?;
-
-        Ok(reply)
+        .instrument(span)
+        .await
     }
 
     /// Perform a single-turn OpenAI-compatible chat completion with optional function `tools`
@@ -422,68 +441,80 @@ impl LlmClient {
         tool_choice: Option<&ToolChoice>,
         model: &str,
     ) -> Result<ToolChatResponse> {
-        if messages.is_empty() {
-            bail!("messages cannot be empty");
+        let span = tracing::info_span!(
+            "llm.chat_with_tools",
+            gen_ai.operation.name = "chat",
+            gen_ai.request.model = %model,
+            llm.message_count = messages.len(),
+            llm.tools_count = tools.len(),
+        );
+        async move {
+            if messages.is_empty() {
+                bail!("messages cannot be empty");
+            }
+            if is_placeholder_key(&self.api_key) {
+                bail!("LLM_API_KEY is required for tool calling");
+            }
+
+            let effective_tool_choice = if tools.is_empty() { None } else { tool_choice };
+            let url = format!("{}/chat/completions", self.api_base);
+            let req_body = ToolChatCompletionRequest {
+                model,
+                messages,
+                stream: false,
+                tools,
+                tool_choice: effective_tool_choice,
+            };
+
+            let resp = self
+                .http
+                .post(&url)
+                .timeout(NON_STREAM_TIMEOUT)
+                .bearer_auth(&self.api_key)
+                .headers(trace_headers())
+                .json(&req_body)
+                .send()
+                .await
+                .context("Failed to send tool-calling request to LLM API")?;
+
+            if !resp.status().is_success() {
+                let status = resp.status();
+                let err_text = resp.text().await.unwrap_or_default();
+                bail!(
+                    "LLM API returned error {}: {}",
+                    status,
+                    truncate_error_body(&err_text)
+                );
+            }
+
+            let data: ChatCompletionResponse = resp
+                .json()
+                .await
+                .context("Failed to parse tool-calling LLM response JSON")?;
+
+            let choice = data
+                .choices
+                .into_iter()
+                .next()
+                .context("LLM returned no completion choices")?;
+
+            if let Some(refusal) = choice.message.refusal {
+                bail!("LLM refused the request: {refusal}");
+            }
+
+            let tool_calls = choice.message.tool_calls.unwrap_or_default();
+            if choice.message.content.is_none() && tool_calls.is_empty() {
+                bail!("LLM returned null content and no tool calls");
+            }
+
+            Ok(ToolChatResponse {
+                content: choice.message.content,
+                tool_calls,
+                finish_reason: choice.finish_reason,
+            })
         }
-        if is_placeholder_key(&self.api_key) {
-            bail!("LLM_API_KEY is required for tool calling");
-        }
-
-        let effective_tool_choice = if tools.is_empty() { None } else { tool_choice };
-        let url = format!("{}/chat/completions", self.api_base);
-        let req_body = ToolChatCompletionRequest {
-            model,
-            messages,
-            stream: false,
-            tools,
-            tool_choice: effective_tool_choice,
-        };
-
-        let resp = self
-            .http
-            .post(&url)
-            .timeout(NON_STREAM_TIMEOUT)
-            .bearer_auth(&self.api_key)
-            .json(&req_body)
-            .send()
-            .await
-            .context("Failed to send tool-calling request to LLM API")?;
-
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let err_text = resp.text().await.unwrap_or_default();
-            bail!(
-                "LLM API returned error {}: {}",
-                status,
-                truncate_error_body(&err_text)
-            );
-        }
-
-        let data: ChatCompletionResponse = resp
-            .json()
-            .await
-            .context("Failed to parse tool-calling LLM response JSON")?;
-
-        let choice = data
-            .choices
-            .into_iter()
-            .next()
-            .context("LLM returned no completion choices")?;
-
-        if let Some(refusal) = choice.message.refusal {
-            bail!("LLM refused the request: {refusal}");
-        }
-
-        let tool_calls = choice.message.tool_calls.unwrap_or_default();
-        if choice.message.content.is_none() && tool_calls.is_empty() {
-            bail!("LLM returned null content and no tool calls");
-        }
-
-        Ok(ToolChatResponse {
-            content: choice.message.content,
-            tool_calls,
-            finish_reason: choice.finish_reason,
-        })
+        .instrument(span)
+        .await
     }
 
     /// Generate a JSON value guided by `T`'s schema, validate it, and decode it into `T`.
@@ -500,77 +531,88 @@ impl LlmClient {
         schema: &serde_json::Value,
         model: &str,
     ) -> Result<serde_json::Value> {
-        let prompt = prompt.trim();
-        if prompt.is_empty() {
-            bail!("Structured output prompt cannot be empty");
-        }
-        if is_placeholder_key(&self.api_key) {
-            bail!("LLM_API_KEY is required for structured output");
-        }
-
-        let instruction = format!(
-            "Return only valid JSON matching this JSON Schema. \
-             Put the requested value in the result field. \
-             Do not include Markdown or commentary.\nJSON Schema:\n{schema}"
+        let span = tracing::info_span!(
+            "llm.structured_completion",
+            gen_ai.operation.name = "chat",
+            gen_ai.request.model = %model,
+            llm.structured = true,
         );
-        let messages = [
-            ChatMessage {
-                role: "system",
-                content: &instruction,
-            },
-            ChatMessage {
-                role: "user",
-                content: prompt,
-            },
-        ];
-        let response = self
-            .http
-            .post(format!("{}/chat/completions", self.api_base))
-            .timeout(NON_STREAM_TIMEOUT)
-            .bearer_auth(&self.api_key)
-            .json(&ChatCompletionRequest {
-                model,
-                messages: &messages,
-                stream: false,
-                response_format: Some(ResponseFormat::JsonObject),
-            })
-            .send()
-            .await
-            .context("Failed to request structured output")?;
+        async move {
+            let prompt = prompt.trim();
+            if prompt.is_empty() {
+                bail!("Structured output prompt cannot be empty");
+            }
+            if is_placeholder_key(&self.api_key) {
+                bail!("LLM_API_KEY is required for structured output");
+            }
 
-        if !response.status().is_success() {
-            let status = response.status();
-            let err_text = response.text().await.unwrap_or_default();
-            bail!(
-                "LLM rejected structured output request ({status}): {}",
-                truncate_error_body(&err_text)
+            let instruction = format!(
+                "Return only valid JSON matching this JSON Schema. \
+                 Put the requested value in the result field. \
+                 Do not include Markdown or commentary.\nJSON Schema:\n{schema}"
             );
-        }
+            let messages = [
+                ChatMessage {
+                    role: "system",
+                    content: &instruction,
+                },
+                ChatMessage {
+                    role: "user",
+                    content: prompt,
+                },
+            ];
+            let response = self
+                .http
+                .post(format!("{}/chat/completions", self.api_base))
+                .timeout(NON_STREAM_TIMEOUT)
+                .bearer_auth(&self.api_key)
+                .headers(trace_headers())
+                .json(&ChatCompletionRequest {
+                    model,
+                    messages: &messages,
+                    stream: false,
+                    response_format: Some(ResponseFormat::JsonObject),
+                })
+                .send()
+                .await
+                .context("Failed to request structured output")?;
 
-        let data: ChatCompletionResponse = response
-            .json()
-            .await
-            .context("Failed to parse structured output response")?;
-        let choice = data
-            .choices
-            .into_iter()
-            .next()
-            .context("LLM returned no structured output choices")?;
-        if let Some(refusal) = choice.message.refusal {
-            bail!("LLM refused the structured output request: {refusal}");
-        }
-        if choice.finish_reason.as_deref() != Some("stop") {
-            bail!("LLM structured output did not finish normally");
-        }
-        let content = choice
-            .message
-            .content
-            .context("LLM returned null structured output")?;
-        if content.trim().is_empty() {
-            bail!("LLM returned empty structured output");
-        }
+            if !response.status().is_success() {
+                let status = response.status();
+                let err_text = response.text().await.unwrap_or_default();
+                bail!(
+                    "LLM rejected structured output request ({status}): {}",
+                    truncate_error_body(&err_text)
+                );
+            }
 
-        serde_json::from_str(&content).context("Invalid structured output JSON")
+            let data: ChatCompletionResponse = response
+                .json()
+                .await
+                .context("Failed to parse structured output response")?;
+            let choice = data
+                .choices
+                .into_iter()
+                .next()
+                .context("LLM returned no structured output choices")?;
+            if let Some(refusal) = choice.message.refusal {
+                bail!("LLM refused the structured output request: {refusal}");
+            }
+            if choice.finish_reason.as_deref() != Some("stop") {
+                bail!("LLM structured output did not finish normally");
+            }
+            let content = choice
+                .message
+                .content
+                .context("LLM returned null structured output")?;
+            if content.trim().is_empty() {
+                bail!("LLM returned empty structured output");
+            }
+
+            serde_json::from_str(&content).context("Invalid structured output JSON")
+        }
+        .instrument(span)
+        .await
     }
 
     pub async fn chat_stream(
@@ -586,71 +628,83 @@ impl LlmClient {
         messages: &[ChatMessage<'_>],
         model: &str,
     ) -> Result<impl Stream<Item = Result<String>> + Send + 'static + use<>> {
-        if is_placeholder_key(&self.api_key) {
-            bail!("LLM_API_KEY is required for real token streaming");
-        }
+        let span = tracing::info_span!(
+            "llm.chat_stream",
+            gen_ai.operation.name = "chat",
+            gen_ai.request.model = %model,
+            llm.message_count = messages.len(),
+            llm.stream = true,
+        );
+        async move {
+            if is_placeholder_key(&self.api_key) {
+                bail!("LLM_API_KEY is required for real token streaming");
+            }
 
-        let response = self
-            .http
-            .post(format!("{}/chat/completions", self.api_base))
-            .bearer_auth(&self.api_key)
-            .json(&ChatCompletionRequest {
-                model,
-                messages,
-                stream: true,
-                response_format: None,
+            let response = self
+                .http
+                .post(format!("{}/chat/completions", self.api_base))
+                .bearer_auth(&self.api_key)
+                .headers(trace_headers())
+                .json(&ChatCompletionRequest {
+                    model,
+                    messages,
+                    stream: true,
+                    response_format: None,
+                })
+                .send()
+                .await
+                .context("Failed to start LLM stream")?;
+
+            if !response.status().is_success() {
+                let status = response.status();
+                let err_text = response.text().await.unwrap_or_default();
+                bail!(
+                    "LLM rejected streaming request ({status}): {}",
+                    truncate_error_body(&err_text)
+                );
+            }
+
+            let body = response.bytes_stream();
+
+            Ok(async_stream::try_stream! {
+                let events = body.eventsource();
+                futures_util::pin_mut!(events);
+
+                let mut done = false;
+
+                while let Some(event) = events.next().await {
+                    let event = event.context("Failed to read LLM SSE event")?;
+                    let payload = event.data.trim();
+
+                    // Skip empty SSE keep-alive frames
+                    if payload.is_empty() {
+                        continue;
+                    }
+
+                    if payload == "[DONE]" {
+                        done = true;
+                        break;
+                    }
+
+                    let chunk: ChatStreamResponse =
+                        serde_json::from_str(payload)
+                            .context("Invalid LLM stream JSON")?;
+
+                    if let Some(choice) = chunk.choices.into_iter().next()
+                        && let Some(content) = choice.delta.content
+                        && !content.is_empty()
+                    {
+                        yield content;
+                    }
+                }
+
+                if !done {
+                    Err(anyhow::anyhow!("LLM stream ended before [DONE]"))?;
+                }
             })
-            .send()
-            .await
-            .context("Failed to start LLM stream")?;
-
-        if !response.status().is_success() {
-            let status = response.status();
-            let err_text = response.text().await.unwrap_or_default();
-            bail!(
-                "LLM rejected streaming request ({status}): {}",
-                truncate_error_body(&err_text)
-            );
         }
-
-        let body = response.bytes_stream();
-
-        Ok(async_stream::try_stream! {
-            let events = body.eventsource();
-            futures_util::pin_mut!(events);
-
-            let mut done = false;
-
-            while let Some(event) = events.next().await {
-                let event = event.context("Failed to read LLM SSE event")?;
-                let payload = event.data.trim();
-
-                // Skip empty SSE keep-alive frames
-                if payload.is_empty() {
-                    continue;
-                }
-
-                if payload == "[DONE]" {
-                    done = true;
-                    break;
-                }
-
-                let chunk: ChatStreamResponse =
-                    serde_json::from_str(payload)
-                        .context("Invalid LLM stream JSON")?;
-
-                if let Some(choice) = chunk.choices.into_iter().next()
-                    && let Some(content) = choice.delta.content
-                    && !content.is_empty()
-                {
-                    yield content;
-                }
-            }
-
-            if !done {
-                Err(anyhow::anyhow!("LLM stream ended before [DONE]"))?;
-            }
-        })
+        .instrument(span)
+        .await
     }
 }
 
@@ -1198,5 +1252,117 @@ mod tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[test]
+    fn llm_client_propagates_traceparent_only_when_otel_layer_is_active() {
+        use axum::http::HeaderMap;
+        use opentelemetry::trace::{TraceContextExt, TracerProvider};
+        use opentelemetry_sdk::trace::SdkTracerProvider;
+        use std::collections::HashMap;
+        use tracing_opentelemetry::OpenTelemetrySpanExt;
+        use tracing_subscriber::layer::SubscriberExt;
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        let captured_headers: Arc<Mutex<Vec<Option<String>>>> = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&captured_headers);
+
+        let address = rt.block_on(async move {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let app = Router::new().route(
+                "/chat/completions",
+                post(move |headers: HeaderMap| {
+                    let log = Arc::clone(&log);
+                    async move {
+                        let tp = headers
+                            .get("traceparent")
+                            .and_then(|v| v.to_str().ok())
+                            .map(ToOwned::to_owned);
+                        log.lock().unwrap().push(tp);
+                        Json(json!({
+                            "choices": [{
+                                "finish_reason": "stop",
+                                "message": { "content": "ok" }
+                            }]
+                        }))
+                    }
+                }),
+            );
+            tokio::spawn(async move {
+                axum::serve(listener, app).await.unwrap();
+            });
+            address
+        });
+
+        let client = LlmClient::new(
+            format!("http://{address}"),
+            "local-test-only".into(),
+            "gpt-4o-mini".into(),
+        );
+        let messages = [ChatMessage {
+            role: "user",
+            content: "ping",
+        }];
+
+        // 1. Without an active OTel layer, no traceparent header is sent.
+        rt.block_on(async {
+            let span = tracing::info_span!("no_otel_root");
+            let reply = client
+                .chat_completion(&messages)
+                .instrument(span)
+                .await
+                .unwrap();
+            assert_eq!(reply, "ok");
+        });
+
+        // 2. With an active tracing_opentelemetry layer + parent context, traceparent propagates.
+        let otel_provider = SdkTracerProvider::builder().build();
+        let tracer = otel_provider.tracer("llm-test");
+        let subscriber = tracing_subscriber::registry()
+            .with(tracing_opentelemetry::layer().with_tracer(tracer));
+
+        let expected_trace_id = "4bf92f3577b34da6a3ce929d0e0e4736";
+        let incoming = HashMap::from([(
+            "traceparent",
+            format!("00-{expected_trace_id}-00f067aa0ba902b7-01"),
+        )]);
+        let parent_cx =
+            crate::trace_context::extract_context_from_headers(|k| incoming.get(k).map(String::as_str));
+        assert!(parent_cx.span().span_context().is_valid());
+
+        tracing::subscriber::with_default(subscriber, || {
+            rt.block_on(async {
+                let root = tracing::info_span!("http.request");
+                root.set_parent(parent_cx).expect("set_parent should succeed");
+                let reply = client
+                    .chat_completion(&messages)
+                    .instrument(root)
+                    .await
+                    .unwrap();
+                assert_eq!(reply, "ok");
+            });
+        });
+
+        let seen = captured_headers.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        assert!(
+            seen[0].is_none(),
+            "expected no traceparent when OTel layer is inactive, got {:?}",
+            seen[0]
+        );
+        let propagated = seen[1]
+            .as_deref()
+            .expect("expected traceparent header when OTel layer is active");
+        let parts: Vec<&str> = propagated.split('-').collect();
+        assert_eq!(parts.len(), 4);
+        assert_eq!(parts[0], "00");
+        assert_eq!(parts[1], expected_trace_id);
+        assert_ne!(parts[2], "00f067aa0ba902b7");
+        assert_ne!(parts[2], "0000000000000000");
     }
 }

@@ -25,6 +25,7 @@ use serde::{Deserialize, Serialize};
 use std::{convert::Infallible, sync::Arc};
 use tokio::sync::mpsc;
 use tokio_stream::{Stream, wrappers::ReceiverStream};
+use tracing::{Instrument as _, Span, field::Empty};
 use uuid::Uuid;
 
 /// Default number of RRF-fused candidate chunks passed to [`ContextAssembler`].
@@ -280,6 +281,12 @@ pub fn validate_rag_prompt(state: &AppState, prompt: &str) -> AppResult<()> {
 }
 
 /// Execute dual-channel hybrid retrieval + RRF fusion and budget both history and references.
+#[tracing::instrument(
+    name = "rag.pipeline",
+    skip_all,
+    fields(rag.top_k = options.top_k, rag.rerank = options.rerank,
+        rag.route = Empty, rag.chunk_count = Empty)
+)]
 pub async fn retrieve_and_assemble_context<'history, 'text>(
     state: &AppState,
     tenant_id: Uuid,
@@ -315,6 +322,9 @@ pub async fn retrieve_and_assemble_context<'history, 'text>(
             .await;
 
         if options.auto_route && outcome.intent == RetrievalIntent::DirectAnswer {
+            let span = Span::current();
+            span.record("rag.route", "direct");
+            span.record("rag.chunk_count", 0);
             let (history, assembled) = assembler
                 .assemble_with_history(query, prior_history, &[])
                 .ok_or_else(prompt_budget_error)?;
@@ -359,15 +369,27 @@ pub async fn retrieve_and_assemble_context<'history, 'text>(
         search_req = search_req.with_document_id(doc_id);
     }
 
+    Span::current().record("rag.route", "hybrid");
+    let retrieve_span = tracing::info_span!(
+        "rag.retrieve",
+        rag.top_k = options.top_k,
+        rag.channel_limit = channel_limit,
+        rag.rerank = options.rerank,
+        rag.hit_count = Empty,
+    );
     let search_result = state
         .hybrid_search_for_tenant(tenant_id)
         .search_rrf_with_rerank(search_req, options.rrf_k, options.top_k, options.rerank)
+        .instrument(retrieve_span.clone())
         .await?;
+    retrieve_span.record("rag.hit_count", search_result.hits.len());
+    drop(retrieve_span);
     state.telemetry.observe_rag(&search_result);
 
     let (history, assembled) = assembler
         .assemble_with_history(query, prior_history, &search_result.hits)
         .ok_or_else(prompt_budget_error)?;
+    Span::current().record("rag.chunk_count", assembled.citations.len());
 
     tracing::debug!(
         vector_candidates = search_result.vector_candidate_count,
@@ -533,7 +555,18 @@ pub async fn rag_chat_stream(
     let llm_messages = rag_chat_messages(&system_prompt, history, prompt);
     let input_tokens = count_chat_input(&llm_messages);
     let mut metrics = state.start_llm_request(LlmEndpoint::RagChatStream, selection);
-    let stream = match state.llm.chat_stream(&llm_messages, selection).await {
+    let span = tracing::info_span!(
+        "llm.stream",
+        llm.route = LlmEndpoint::RagChatStream.as_str(),
+        rag.chunk_count = packet.citations.len(),
+    )
+    .or_current();
+    let stream = match state
+        .llm
+        .chat_stream(&llm_messages, selection)
+        .instrument(span.clone())
+        .await
+    {
         Ok(stream) => stream,
         Err(error) => {
             metrics.finish(LlmOutcome::Error, input_tokens, 0);
@@ -543,7 +576,7 @@ pub async fn rag_chat_stream(
 
     let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(16);
 
-    tokio::spawn(async move {
+    let stream_task = async move {
         let result: anyhow::Result<()> = async {
             let mut full_response = String::new();
             let streamed = async {
@@ -578,7 +611,8 @@ pub async fn rag_chat_stream(
             tracing::error!(error = ?error, "Streaming RAG chat failed");
             send_reply_error(&tx).await;
         }
-    });
+    };
+    tokio::spawn(stream_task.instrument(span));
 
     Ok(Sse::new(ReceiverStream::new(rx)).keep_alive(KeepAlive::default()))
 }

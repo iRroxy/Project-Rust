@@ -133,7 +133,7 @@
     2. 埋点 HTTP 请求状态、RAG 检索/RRF/Rerank 耗时直方图、LLM 首字延迟（TTFT）与消耗 Token 计数。
   - **验收 Commit**：`git commit -m "feat(telemetry): add Prometheus metrics instrumentation and /metrics endpoint"`
 
-- [ ] **Day 106：OpenTelemetry Span 全链路追踪导出（`tracing-opentelemetry`）**
+- [x] **Day 106：OpenTelemetry Span 全链路追踪导出（`tracing-opentelemetry`）**
   - **10 min 速览**：梳理 `tracing` Subscriber 与 `opentelemetry-otlp` exporter 的非阻塞异步批处理集成。
   - **30 min 实战**：
     1. 为 RAG、Agent Plan/Step、Embedding 与上游 LLM 调用注入结构化 Span 属性与 W3C `traceparent` 传播。

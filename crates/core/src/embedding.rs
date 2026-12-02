@@ -1,10 +1,11 @@
 use crate::provider::BoxFuture;
+use crate::trace_context::inject_current_context_into_reqwest;
 use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::time::Duration;
 use thiserror::Error;
-use tracing::{debug, warn};
+use tracing::{Instrument, debug, warn};
 
 /// Default OpenAI API base URL for embedding requests.
 pub const DEFAULT_OPENAI_EMBEDDING_BASE: &str = "https://api.openai.com/v1";
@@ -151,6 +152,12 @@ fn build_http_client(timeout: Duration) -> reqwest::Client {
         .timeout(timeout)
         .build()
         .expect("failed to build reqwest client for embedding provider")
+}
+
+fn trace_headers() -> reqwest::header::HeaderMap {
+    let mut headers = reqwest::header::HeaderMap::new();
+    inject_current_context_into_reqwest(&mut headers);
+    headers
 }
 
 fn truncate_error_body(body: &str) -> String {
@@ -350,104 +357,116 @@ impl EmbeddingProvider for OpenAiEmbeddingProvider {
         &'a self,
         texts: &'a [String],
     ) -> BoxFuture<'a, Result<Vec<Vec<f32>>, EmbeddingError>> {
-        Box::pin(async move {
-            if texts.is_empty() {
-                return Ok(Vec::new());
-            }
+        let span = tracing::info_span!(
+            "embedding.request",
+            gen_ai.operation.name = "embeddings",
+            gen_ai.request.model = %self.model,
+            embedding.provider = "openai",
+            embedding.batch_size = texts.len(),
+            embedding.dimensions = self.dimensions,
+        );
+        Box::pin(
+            async move {
+                if texts.is_empty() {
+                    return Ok(Vec::new());
+                }
 
-            if self.api_key.is_empty() {
-                return Err(EmbeddingError::MissingApiKey);
-            }
+                if self.api_key.is_empty() {
+                    return Err(EmbeddingError::MissingApiKey);
+                }
 
-            let url = format!("{}/embeddings", self.api_base);
-            let payload = OpenAiEmbeddingRequest {
-                model: &self.model,
-                input: texts,
-                dimensions: self.send_dimensions_param.then_some(self.dimensions),
-                encoding_format: "float",
-            };
+                let url = format!("{}/embeddings", self.api_base);
+                let payload = OpenAiEmbeddingRequest {
+                    model: &self.model,
+                    input: texts,
+                    dimensions: self.send_dimensions_param.then_some(self.dimensions),
+                    encoding_format: "float",
+                };
 
-            debug!(
-                provider = "openai",
-                model = %self.model,
-                batch_size = texts.len(),
-                dimensions = self.dimensions,
-                "Sending batch embedding request"
-            );
+                debug!(
+                    provider = "openai",
+                    model = %self.model,
+                    batch_size = texts.len(),
+                    dimensions = self.dimensions,
+                    "Sending batch embedding request"
+                );
 
-            let response = self
-                .client
-                .post(&url)
-                .bearer_auth(&self.api_key)
-                .json(&payload)
-                .send()
-                .await
-                .map_err(|err| EmbeddingError::Network(err.to_string()))?;
+                let response = self
+                    .client
+                    .post(&url)
+                    .bearer_auth(&self.api_key)
+                    .headers(trace_headers())
+                    .json(&payload)
+                    .send()
+                    .await
+                    .map_err(|err| EmbeddingError::Network(err.to_string()))?;
 
-            let status = response.status();
-            let headers = response.headers().clone();
+                let status = response.status();
+                let headers = response.headers().clone();
 
-            if !status.is_success() {
-                let body = response.text().await.unwrap_or_default();
-                let message = truncate_error_body(&body);
-                if status == StatusCode::TOO_MANY_REQUESTS {
-                    return Err(EmbeddingError::RateLimited {
-                        retry_after_secs: parse_retry_after(&headers),
+                if !status.is_success() {
+                    let body = response.text().await.unwrap_or_default();
+                    let message = truncate_error_body(&body);
+                    if status == StatusCode::TOO_MANY_REQUESTS {
+                        return Err(EmbeddingError::RateLimited {
+                            retry_after_secs: parse_retry_after(&headers),
+                            message,
+                        });
+                    }
+                    return Err(EmbeddingError::Upstream {
+                        status: status.as_u16(),
                         message,
                     });
                 }
-                return Err(EmbeddingError::Upstream {
-                    status: status.as_u16(),
-                    message,
-                });
-            }
 
-            let parsed: OpenAiEmbeddingResponse = response
-                .json()
-                .await
-                .map_err(|err| EmbeddingError::InvalidResponse(err.to_string()))?;
+                let parsed: OpenAiEmbeddingResponse = response
+                    .json()
+                    .await
+                    .map_err(|err| EmbeddingError::InvalidResponse(err.to_string()))?;
 
-            if parsed.data.len() != texts.len() {
-                return Err(EmbeddingError::CountMismatch {
-                    expected: texts.len(),
-                    actual: parsed.data.len(),
-                });
-            }
-
-            // Reorder items strictly by `index` and detect duplicate/out-of-range indices.
-            let mut ordered: Vec<Option<Vec<f32>>> = vec![None; texts.len()];
-            for item in parsed.data {
-                if item.index >= texts.len() {
-                    return Err(EmbeddingError::InvalidResponse(format!(
-                        "embedding item index {} out of bounds for batch size {}",
-                        item.index,
-                        texts.len()
-                    )));
+                if parsed.data.len() != texts.len() {
+                    return Err(EmbeddingError::CountMismatch {
+                        expected: texts.len(),
+                        actual: parsed.data.len(),
+                    });
                 }
-                if ordered[item.index].is_some() {
-                    return Err(EmbeddingError::InvalidResponse(format!(
-                        "duplicate embedding index {} in OpenAI response",
-                        item.index
-                    )));
-                }
-                ordered[item.index] = Some(item.embedding);
-            }
 
-            let embeddings: Vec<Vec<f32>> = ordered
-                .into_iter()
-                .enumerate()
-                .map(|(idx, slot)| {
-                    slot.ok_or_else(|| {
-                        EmbeddingError::InvalidResponse(format!(
-                            "missing embedding for batch index {idx}"
-                        ))
+                // Reorder items strictly by `index` and detect duplicate/out-of-range indices.
+                let mut ordered: Vec<Option<Vec<f32>>> = vec![None; texts.len()];
+                for item in parsed.data {
+                    if item.index >= texts.len() {
+                        return Err(EmbeddingError::InvalidResponse(format!(
+                            "embedding item index {} out of bounds for batch size {}",
+                            item.index,
+                            texts.len()
+                        )));
+                    }
+                    if ordered[item.index].is_some() {
+                        return Err(EmbeddingError::InvalidResponse(format!(
+                            "duplicate embedding index {} in OpenAI response",
+                            item.index
+                        )));
+                    }
+                    ordered[item.index] = Some(item.embedding);
+                }
+
+                let embeddings: Vec<Vec<f32>> = ordered
+                    .into_iter()
+                    .enumerate()
+                    .map(|(idx, slot)| {
+                        slot.ok_or_else(|| {
+                            EmbeddingError::InvalidResponse(format!(
+                                "missing embedding for batch index {idx}"
+                            ))
+                        })
                     })
-                })
-                .collect::<Result<Vec<_>, _>>()?;
+                    .collect::<Result<Vec<_>, _>>()?;
 
-            validate_embeddings(&embeddings, texts.len(), self.dimensions)?;
-            Ok(embeddings)
-        })
+                validate_embeddings(&embeddings, texts.len(), self.dimensions)?;
+                Ok(embeddings)
+            }
+            .instrument(span),
+        )
     }
 }
 
@@ -569,6 +588,7 @@ impl OllamaEmbeddingProvider {
             let response = self
                 .client
                 .post(&legacy_url)
+                .headers(trace_headers())
                 .json(&payload)
                 .send()
                 .await
@@ -635,68 +655,80 @@ impl EmbeddingProvider for OllamaEmbeddingProvider {
         &'a self,
         texts: &'a [String],
     ) -> BoxFuture<'a, Result<Vec<Vec<f32>>, EmbeddingError>> {
-        Box::pin(async move {
-            if texts.is_empty() {
-                return Ok(Vec::new());
-            }
+        let span = tracing::info_span!(
+            "embedding.request",
+            gen_ai.operation.name = "embeddings",
+            gen_ai.request.model = %self.model,
+            embedding.provider = "ollama",
+            embedding.batch_size = texts.len(),
+            embedding.dimensions = self.dimensions,
+        );
+        Box::pin(
+            async move {
+                if texts.is_empty() {
+                    return Ok(Vec::new());
+                }
 
-            let url = format!("{}/api/embed", self.api_base);
-            let payload = OllamaBatchEmbedRequest {
-                model: &self.model,
-                input: texts,
-                truncate: self.truncate,
-            };
+                let url = format!("{}/api/embed", self.api_base);
+                let payload = OllamaBatchEmbedRequest {
+                    model: &self.model,
+                    input: texts,
+                    truncate: self.truncate,
+                };
 
-            debug!(
-                provider = "ollama",
-                model = %self.model,
-                batch_size = texts.len(),
-                dimensions = self.dimensions,
-                "Sending batch embedding request to Ollama"
-            );
-
-            let response = self
-                .client
-                .post(&url)
-                .json(&payload)
-                .send()
-                .await
-                .map_err(|err| EmbeddingError::Network(err.to_string()))?;
-
-            let status = response.status();
-            let headers = response.headers().clone();
-
-            if status == StatusCode::NOT_FOUND {
-                warn!(
-                    api_base = %self.api_base,
-                    "Ollama /api/embed returned 404; falling back to legacy /api/embeddings"
+                debug!(
+                    provider = "ollama",
+                    model = %self.model,
+                    batch_size = texts.len(),
+                    dimensions = self.dimensions,
+                    "Sending batch embedding request to Ollama"
                 );
-                return self.embed_via_legacy_endpoint(texts).await;
-            }
 
-            if !status.is_success() {
-                let body = response.text().await.unwrap_or_default();
-                let message = truncate_error_body(&body);
-                if status == StatusCode::TOO_MANY_REQUESTS {
-                    return Err(EmbeddingError::RateLimited {
-                        retry_after_secs: parse_retry_after(&headers),
+                let response = self
+                    .client
+                    .post(&url)
+                    .headers(trace_headers())
+                    .json(&payload)
+                    .send()
+                    .await
+                    .map_err(|err| EmbeddingError::Network(err.to_string()))?;
+
+                let status = response.status();
+                let headers = response.headers().clone();
+
+                if status == StatusCode::NOT_FOUND {
+                    warn!(
+                        api_base = %self.api_base,
+                        "Ollama /api/embed returned 404; falling back to legacy /api/embeddings"
+                    );
+                    return self.embed_via_legacy_endpoint(texts).await;
+                }
+
+                if !status.is_success() {
+                    let body = response.text().await.unwrap_or_default();
+                    let message = truncate_error_body(&body);
+                    if status == StatusCode::TOO_MANY_REQUESTS {
+                        return Err(EmbeddingError::RateLimited {
+                            retry_after_secs: parse_retry_after(&headers),
+                            message,
+                        });
+                    }
+                    return Err(EmbeddingError::Upstream {
+                        status: status.as_u16(),
                         message,
                     });
                 }
-                return Err(EmbeddingError::Upstream {
-                    status: status.as_u16(),
-                    message,
-                });
+
+                let parsed: OllamaBatchEmbedResponse = response
+                    .json()
+                    .await
+                    .map_err(|err| EmbeddingError::InvalidResponse(err.to_string()))?;
+
+                validate_embeddings(&parsed.embeddings, texts.len(), self.dimensions)?;
+                Ok(parsed.embeddings)
             }
-
-            let parsed: OllamaBatchEmbedResponse = response
-                .json()
-                .await
-                .map_err(|err| EmbeddingError::InvalidResponse(err.to_string()))?;
-
-            validate_embeddings(&parsed.embeddings, texts.len(), self.dimensions)?;
-            Ok(parsed.embeddings)
-        })
+            .instrument(span),
+        )
     }
 }
 
@@ -785,7 +817,15 @@ impl EmbeddingProvider for MockEmbeddingProvider {
         &'a self,
         texts: &'a [String],
     ) -> BoxFuture<'a, Result<Vec<Vec<f32>>, EmbeddingError>> {
-        Box::pin(async move { Ok(texts.iter().map(|t| self.embed_text(t)).collect()) })
+        let span = tracing::info_span!(
+            "embedding.request",
+            gen_ai.operation.name = "embeddings",
+            gen_ai.request.model = %self.model,
+            embedding.provider = "mock",
+            embedding.batch_size = texts.len(),
+            embedding.dimensions = self.dimensions,
+        );
+        Box::pin(async move { Ok(texts.iter().map(|t| self.embed_text(t)).collect()) }.instrument(span))
     }
 }
 
@@ -1010,5 +1050,96 @@ mod tests {
             sim_related > sim_unrelated,
             "related={sim_related} should exceed unrelated={sim_unrelated}"
         );
+    }
+
+    #[test]
+    fn openai_embedding_provider_propagates_traceparent_only_when_otel_layer_is_active() {
+        use opentelemetry::trace::TracerProvider;
+        use opentelemetry_sdk::trace::SdkTracerProvider;
+        use std::collections::HashMap;
+        use tracing_opentelemetry::OpenTelemetrySpanExt;
+        use tracing_subscriber::layer::SubscriberExt;
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        let captured_headers: Arc<Mutex<Vec<Option<String>>>> = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&captured_headers);
+
+        let base = rt.block_on(async move {
+            let app = Router::new().route(
+                "/embeddings",
+                post(move |headers: HeaderMap| {
+                    let log = Arc::clone(&log);
+                    async move {
+                        let tp = headers
+                            .get("traceparent")
+                            .and_then(|v| v.to_str().ok())
+                            .map(ToOwned::to_owned);
+                        log.lock().unwrap().push(tp);
+                        Json(json!({
+                            "object": "list",
+                            "data": [
+                                { "object": "embedding", "index": 0, "embedding": [1.0, 0.0, 0.0, 0.0] }
+                            ],
+                            "model": "text-embedding-3-small"
+                        }))
+                    }
+                }),
+            );
+            spawn_mock_server(app).await
+        });
+
+        let provider =
+            OpenAiEmbeddingProvider::new(base, "sk-test-secret", "text-embedding-3-small", 4);
+
+        // 1. Without an active OTel layer, no traceparent header is sent.
+        rt.block_on(async {
+            let span = tracing::info_span!("no_otel_embed_root");
+            let vec = provider.embed_one("hello").instrument(span).await.unwrap();
+            assert_eq!(vec, vec![1.0, 0.0, 0.0, 0.0]);
+        });
+
+        // 2. With an active tracing_opentelemetry layer + parent context, traceparent propagates.
+        let otel_provider = SdkTracerProvider::builder().build();
+        let tracer = otel_provider.tracer("embedding-test");
+        let subscriber = tracing_subscriber::registry()
+            .with(tracing_opentelemetry::layer().with_tracer(tracer));
+
+        let expected_trace_id = "0af7651916cd43dd8448eb211c80319c";
+        let incoming = HashMap::from([(
+            "traceparent",
+            format!("00-{expected_trace_id}-b7ad6b7169203331-01"),
+        )]);
+        let parent_cx =
+            crate::trace_context::extract_context_from_headers(|k| incoming.get(k).map(String::as_str));
+
+        tracing::subscriber::with_default(subscriber, || {
+            rt.block_on(async {
+                let root = tracing::info_span!("http.request");
+                root.set_parent(parent_cx).expect("set_parent should succeed");
+                let vec = provider.embed_one("hello").instrument(root).await.unwrap();
+                assert_eq!(vec, vec![1.0, 0.0, 0.0, 0.0]);
+            });
+        });
+
+        let seen = captured_headers.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        assert!(
+            seen[0].is_none(),
+            "expected no traceparent when OTel layer is inactive, got {:?}",
+            seen[0]
+        );
+        let propagated = seen[1]
+            .as_deref()
+            .expect("expected traceparent header when OTel layer is active");
+        let parts: Vec<&str> = propagated.split('-').collect();
+        assert_eq!(parts.len(), 4);
+        assert_eq!(parts[0], "00");
+        assert_eq!(parts[1], expected_trace_id);
+        assert_ne!(parts[2], "b7ad6b7169203331");
+        assert_ne!(parts[2], "0000000000000000");
     }
 }

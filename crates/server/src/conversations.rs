@@ -26,6 +26,7 @@ use serde_json::json;
 use std::convert::Infallible;
 use tokio::sync::mpsc;
 use tokio_stream::{Stream, wrappers::ReceiverStream};
+use tracing::Instrument as _;
 use uuid::Uuid;
 
 const DEFAULT_LIMIT: i64 = 50;
@@ -226,6 +227,7 @@ async fn save_assistant_reply(
 }
 
 /// POST /api/conversations/{id}/chat
+#[tracing::instrument(name = "conversation.chat", skip_all, fields(rag.enabled = payload.use_rag))]
 pub async fn chat(
     State(state): State<AppState>,
     ctx: TenantContext,
@@ -323,6 +325,13 @@ pub async fn chat_stream(
     let prompt = payload.prompt.trim();
     let history_messages = history_to_chat_messages(&history);
 
+    let span = tracing::info_span!(
+        "llm.stream",
+        llm.route = endpoint.as_str(),
+        rag.enabled = payload.use_rag,
+        rag.chunk_count = tracing::field::Empty,
+    )
+    .or_current();
     let setup: AppResult<_> = async {
         let system_prompt;
         let (messages, packet) = if payload.use_rag {
@@ -342,6 +351,10 @@ pub async fn chat_stream(
         } else {
             (history_messages, None)
         };
+        tracing::Span::current().record(
+            "rag.chunk_count",
+            packet.as_ref().map_or(0, |packet| packet.citations.len()),
+        );
         let input_tokens = count_chat_input(&messages);
         let metrics = state.start_llm_request(endpoint, selection);
         match state.llm.chat_stream(&messages, selection).await {
@@ -352,6 +365,7 @@ pub async fn chat_stream(
             }
         }
     }
+    .instrument(span.clone())
     .await;
     let (citations_packet, stream, input_tokens, mut metrics) = match setup {
         Ok(setup) => setup,
@@ -365,7 +379,7 @@ pub async fn chat_stream(
 
     let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(16);
 
-    tokio::spawn(async move {
+    let stream_task = async move {
         let reply_result: anyhow::Result<_> = async {
             let mut full_response = String::new();
             let streamed = async {
@@ -441,7 +455,8 @@ pub async fn chat_stream(
             tracing::error!(conversation_id = %id, error = ?error, "Streaming conversation failed");
             send_reply_error(&tx).await;
         }
-    });
+    };
+    tokio::spawn(stream_task.instrument(span));
 
     Ok(Sse::new(ReceiverStream::new(rx)).keep_alive(KeepAlive::default()))
 }
