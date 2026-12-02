@@ -201,7 +201,7 @@
     2. 真实浏览器验收桌面/移动端排版、对比度与页面跳转闭环。
   - **验收 Commit**：`git commit -m "feat(web): add SaaS pricing page and unified product navigation"`
 
-- [ ] **Day 115：编写 SaaS 多租户、计费与可观测性运维手册 (`docs/SAAS.md`)**
+- [x] **Day 115：编写 SaaS 多租户、计费与可观测性运维手册 (`docs/SAAS.md`)**
   - **10 min 速览**：沉淀环境变量清单、HMAC Webhook 验签调试指引、Prometheus 抓取配置与故障排查手册。
   - **30 min 实战**：
     1. 编写 `docs/SAAS.md` 并核对所有端口、接口路径与命令行示例均已在仓库实测。
