@@ -3,6 +3,7 @@ pub mod chunks;
 pub mod conversations;
 pub mod message;
 pub mod models;
+pub mod semantic_cache;
 pub mod tenants;
 pub mod user_memories;
 
@@ -16,6 +17,12 @@ pub use chunks::{
     MAX_KEYWORD_QUERY_BYTES, MAX_SEARCH_LIMIT, NewDocumentChunk, SimilarChunk, StoredDocumentChunk,
     UnchangedChunkMetadata, cosine_similarity, format_pgvector, normalize_keyword_query,
     normalize_valid_hashes, plan_incremental_sync,
+};
+pub use semantic_cache::{
+    DEFAULT_SEMANTIC_CACHE_SIMILARITY, DEFAULT_SEMANTIC_CACHE_TTL_SECS,
+    MAX_SEMANTIC_CACHE_TTL_SECS, MIN_SEMANTIC_CACHE_SIMILARITY, NewSemanticCacheEntry,
+    SemanticCacheHit, SemanticCacheQuery, SemanticCacheRecord, SemanticCacheRepoError,
+    SemanticCacheRepository,
 };
 pub use sqlx::PgPool;
 use sqlx::postgres::PgPoolOptions;
@@ -58,6 +65,26 @@ mod tests {
             .fetch_one(pool)
             .await
             .unwrap()
+    }
+
+    #[test]
+    fn embedded_migrations_include_semantic_cache_and_tenant_epoch() {
+        let migration = MIGRATOR
+            .iter()
+            .find(|m| m.description == "add semantic cache")
+            .expect("semantic cache migration must be embedded");
+
+        assert!(migration.sql.contains("CREATE TABLE semantic_cache"));
+        assert!(migration.sql.contains("vector(1536) NOT NULL"));
+        assert!(migration.sql.contains("idx_semantic_cache_embedding_hnsw"));
+        assert!(
+            migration
+                .sql
+                .contains("USING hnsw (embedding vector_cosine_ops)")
+        );
+        assert!(migration.sql.contains(
+            "ALTER TABLE tenants ADD COLUMN kb_epoch BIGINT NOT NULL DEFAULT 1 CHECK (kb_epoch >= 1)"
+        ));
     }
 
     #[test]

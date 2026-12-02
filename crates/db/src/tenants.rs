@@ -41,6 +41,7 @@ pub struct TenantRecord {
     pub plan_tier: String,
     pub token_balance: i64,
     pub rpm_limit: i32,
+    pub kb_epoch: i64,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -189,7 +190,9 @@ pub struct TenantSignupResult {
     pub initial_ledger: TokenLedgerEntry,
 }
 
-pub struct TenantRepository;
+pub struct TenantRepository {
+    pool: PgPool,
+}
 
 fn map_sqlx_err(err: sqlx::Error, conflict_context: &str) -> TenantRepoError {
     if let sqlx::Error::Database(ref db_err) = err
@@ -396,6 +399,29 @@ fn merge_metadata(mut metadata: Value, fields: Value) -> Value {
 }
 
 impl TenantRepository {
+    pub fn new(pool: PgPool) -> Self {
+        Self { pool }
+    }
+
+    pub async fn get_kb_epoch(&self, tenant_id: Uuid) -> Result<i64, TenantRepoError> {
+        sqlx::query_scalar("SELECT kb_epoch FROM tenants WHERE id = $1")
+            .bind(tenant_id)
+            .fetch_optional(&self.pool)
+            .await?
+            .ok_or_else(|| TenantRepoError::NotFound(format!("tenant {tenant_id}")))
+    }
+
+    pub async fn bump_kb_epoch(&self, tenant_id: Uuid) -> Result<i64, TenantRepoError> {
+        sqlx::query_scalar(
+            "UPDATE tenants SET kb_epoch = kb_epoch + 1, updated_at = NOW()
+             WHERE id = $1 RETURNING kb_epoch",
+        )
+        .bind(tenant_id)
+        .fetch_optional(&self.pool)
+        .await?
+        .ok_or_else(|| TenantRepoError::NotFound(format!("tenant {tenant_id}")))
+    }
+
     pub async fn reserve_tokens(
         pool: &PgPool,
         tenant_id: Uuid,
@@ -583,7 +609,7 @@ impl TenantRepository {
             r#"
             INSERT INTO tenants (slug, name, plan_tier, token_balance, rpm_limit)
             VALUES ($1, $2, 'free', $3, $4)
-            RETURNING id, slug, name, plan_tier, token_balance, rpm_limit, created_at, updated_at
+            RETURNING id, slug, name, plan_tier, token_balance, rpm_limit, kb_epoch, created_at, updated_at
             "#,
         )
         .bind(&slug)
@@ -639,7 +665,7 @@ impl TenantRepository {
     ) -> Result<Option<TenantRecord>, TenantRepoError> {
         let row = sqlx::query_as::<_, TenantRecord>(
             r#"
-            SELECT id, slug, name, plan_tier, token_balance, rpm_limit, created_at, updated_at
+            SELECT id, slug, name, plan_tier, token_balance, rpm_limit, kb_epoch, created_at, updated_at
             FROM tenants
             WHERE id = $1
             "#,
@@ -1106,12 +1132,14 @@ impl TenantRepository {
 
         let reference_id = format!("payment_event:{provider_event_id}");
         let mut tx = pool.begin().await?;
-        let tenant =
-            sqlx::query_as::<_, TenantRecord>("SELECT * FROM tenants WHERE id = $1 FOR UPDATE")
-                .bind(tenant_id)
-                .fetch_optional(&mut *tx)
-                .await?
-                .ok_or_else(|| TenantRepoError::NotFound("tenant not found".to_string()))?;
+        let tenant = sqlx::query_as::<_, TenantRecord>(
+            "SELECT id, slug, name, plan_tier, token_balance, rpm_limit, kb_epoch, created_at, updated_at
+             FROM tenants WHERE id = $1 FOR UPDATE",
+        )
+        .bind(tenant_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| TenantRepoError::NotFound("tenant not found".to_string()))?;
 
         if let Some(event) = sqlx::query_as::<_, PaymentEventRecord>(
             "SELECT * FROM payment_events WHERE provider_event_id = $1",
@@ -1206,7 +1234,8 @@ impl TenantRepository {
         let updated_tenant = sqlx::query_as::<_, TenantRecord>(
             r#"
             UPDATE tenants SET plan_tier = $1, rpm_limit = $2, token_balance = token_balance + $3, updated_at = NOW()
-            WHERE id = $4 RETURNING *
+            WHERE id = $4
+            RETURNING id, slug, name, plan_tier, token_balance, rpm_limit, kb_epoch, created_at, updated_at
             "#,
         )
         .bind(next_plan)
@@ -1990,19 +2019,61 @@ mod tests {
         );
         assert_eq!(summary.total_entries, 1 + 3 * admitted as i64);
 
-        let entries: Vec<(Uuid, i64)> = sqlx::query_as(
-            "SELECT id, delta FROM token_ledger WHERE tenant_id = $1 ORDER BY created_at, id",
+        let entries: Vec<(Uuid, i64, i64)> = sqlx::query_as(
+            "SELECT id, delta, balance_after FROM token_ledger WHERE tenant_id = $1",
         )
         .bind(tenant)
         .fetch_all(&pool)
         .await
         .unwrap();
-        let mut running_balance = 0;
-        for (id, delta) in entries {
-            running_balance += delta;
-            assert!(running_balance >= 0, "negative running balance after {id}");
+        let mut total_delta = 0_i64;
+        let mut out_degree: std::collections::HashMap<i64, usize> =
+            std::collections::HashMap::new();
+        let mut in_degree: std::collections::HashMap<i64, usize> = std::collections::HashMap::new();
+        for (id, delta, balance_after) in entries {
+            assert!(
+                balance_after >= 0,
+                "negative balance_after {balance_after} after {id}"
+            );
+            let before = balance_after - delta;
+            assert!(before >= 0, "negative balance before {id}: {before}");
+            total_delta += delta;
+            *out_degree.entry(before).or_insert(0) += 1;
+            *in_degree.entry(balance_after).or_insert(0) += 1;
         }
-        assert_eq!(running_balance, expected_balance);
+        assert_eq!(total_delta, expected_balance);
+
+        // `created_at` uses PostgreSQL transaction start time (`NOW()`) and `id` is UUIDv4,
+        // so serialize-order verification must inspect the state transition chain `(before -> balance_after)`.
+        let states: std::collections::BTreeSet<i64> =
+            out_degree.keys().chain(in_degree.keys()).copied().collect();
+        if expected_balance == 0 {
+            assert!(out_degree.get(&0).copied().unwrap_or(0) >= 1);
+            for state in states {
+                assert_eq!(
+                    in_degree.get(&state).copied().unwrap_or(0),
+                    out_degree.get(&state).copied().unwrap_or(0),
+                    "unbalanced ledger transition degree at state {state}"
+                );
+            }
+        } else {
+            for state in states {
+                let in_cnt = in_degree.get(&state).copied().unwrap_or(0) as isize;
+                let out_cnt = out_degree.get(&state).copied().unwrap_or(0) as isize;
+                let expected_net = if state == 0 {
+                    -1
+                } else if state == expected_balance {
+                    1
+                } else {
+                    0
+                };
+                assert_eq!(
+                    in_cnt - out_cnt,
+                    expected_net,
+                    "unbalanced ledger transition degree at state {state}"
+                );
+            }
+        }
     }
 
     #[sqlx::test(migrations = "../../migrations")]

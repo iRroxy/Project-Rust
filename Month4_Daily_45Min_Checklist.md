@@ -140,7 +140,7 @@
     2. 支持通过 `OTEL_EXPORTER_OTLP_ENDPOINT` 动态开关 OTLP 导出（未配置时零开销回退标准结构化日志）。
   - **验收 Commit**：`git commit -m "feat(telemetry): wire OpenTelemetry tracing spans and optional OTLP export"`
 
-- [ ] **Day 107：PostgreSQL `pgvector` 语义缓存表设计与向量命中引擎**
+- [x] **Day 107：PostgreSQL `pgvector` 语义缓存表设计与向量命中引擎**
   - **10 min 速览**：分析语义缓存（Semantic Cache）的相似度阈值（如 cosine ≥ 0.96）、模型/知识库版本与租户严格隔离原则。
   - **30 min 实战**：
     1. 新增 `semantic_cache` 迁移（`tenant_id`、`embedding vector(1536)` + HNSW 索引、`model_identity`、`kb_epoch`、`expires_at`、`hit_count`）。
