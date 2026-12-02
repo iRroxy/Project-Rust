@@ -39,7 +39,8 @@ function MessageBubble(props: { message: Message }) {
 
 export function Chat(props: { workspace: Workspace }) {
   const workspace = props.workspace;
-  const messages = () => workspace.conversation().messages;
+  const messages = () => workspace.conversation()?.messages ?? [];
+  const disabled = () => workspace.authenticated() && (workspace.busy() || !workspace.conversation());
   let end: ViewRef | undefined;
 
   effect(() => {
@@ -48,23 +49,26 @@ export function Chat(props: { workspace: Workspace }) {
 
   return (
     <View class="min-h-0 flex-1 flex-row overflow-hidden rounded-(--radius-panel) border border-border bg-card">
-      <View class="w-48 shrink-0 gap-2 border-r border-border bg-chrome p-3">
+      <Scroll class="w-48 shrink-0 border-r border-border bg-chrome" contentClass="gap-2 p-3">
         <Text role="header" class="px-2 pb-1 pt-1 text-xs font-semibold text-muted-foreground">会话</Text>
+        <If when={workspace.authenticated()}>
+          <Button label="新建会话" icon="plus" size="compact" variant="outline" onPress={workspace.newConversation} disabled={workspace.busy()} />
+        </If>
         <Each of={workspace.conversations()} key={(conversation) => conversation.id}>
           {(conversation) => <SidebarItem
             label={conversation().title}
             icon="chat"
-            selected={workspace.conversation().id === conversation().id}
+            selected={workspace.conversation()?.id === conversation().id}
             onPress={() => workspace.selectConversation(conversation().id)}
             testID={`conversation-${conversation().id}`}
           />}
         </Each>
-      </View>
+      </Scroll>
       <View class="min-h-0 min-w-0 flex-1">
         <View class="shrink-0 flex-row items-center justify-between gap-3 border-b border-border px-5 py-3">
           <View class="min-w-0 flex-1 gap-0.5">
-            <Text role="header" class="text-base font-semibold text-foreground">{workspace.conversation().title}</Text>
-            <Text class="text-xs text-muted-foreground">{workspace.conversation().topic}</Text>
+            <Text role="header" class="text-base font-semibold text-foreground">{workspace.conversation()?.title ?? "选择或新建会话"}</Text>
+            <Text class="text-xs text-muted-foreground">{workspace.conversation()?.topic}</Text>
           </View>
           <Segmented options={modes} value={workspace.mode()} onChange={workspace.mode.set} />
         </View>
@@ -80,19 +84,19 @@ export function Chat(props: { workspace: Workspace }) {
         </Scroll>
         <View class="shrink-0 gap-2 border-t border-border px-5 py-3">
           <View class="flex-row items-end gap-3">
-            <Input label="消息" placeholder="例如，如何验证引用命中？" value={workspace.draft()} onChange={workspace.setDraft} onSubmit={workspace.send} maxLength={2000} />
+            <Input label="消息" placeholder="例如，如何验证引用命中？" value={workspace.draft()} onChange={workspace.setDraft} onSubmit={workspace.send} maxLength={2000} readonly={disabled()} />
             <Button
               label={workspace.pendingConversation() ? "生成中…" : "发送"}
               variant="primary"
               icon="send"
               onPress={workspace.send}
-              disabled={!workspace.draft().trim() || !!workspace.pendingConversation()}
+              disabled={disabled() || !workspace.draft().trim() || !!workspace.pendingConversation()}
               busy={!!workspace.pendingConversation()}
               testID="send"
             />
           </View>
           <Text class={workspace.chatError() ? "text-xs text-destructive" : "text-xs text-muted-foreground"}>
-            {workspace.chatError() ?? `Enter 发送 · 每轮消耗 ${workspace.mode() === "RAG" ? "256" : "512"} 演示 Token`}
+            {workspace.chatError() ?? (workspace.authenticated() ? "Enter 发送" : `Enter 发送 · 每轮消耗 ${workspace.mode() === "RAG" ? "256" : "512"} 演示 Token`)}
           </Text>
         </View>
       </View>

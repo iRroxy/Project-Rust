@@ -5,6 +5,7 @@ const outlines = {
   chat: "M5 4h14a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H9l-5 4v-4a2 2 0 0 1-1-2V6a2 2 0 0 1 2-2Zm2 5h10M7 13h6",
   documents: "M4 6h5l2 2h9a1 1 0 0 1 1 1v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7a1 1 0 0 1 1-1Z",
   quota: "M3 7h18v12H3zM3 10h18m-14 5h4M6 4h12",
+  account: "M4 21v-2a4 4 0 0 1 4-4h8a4 4 0 0 1 4 4v2M16 7a4 4 0 1 1-8 0 4 4 0 0 1 8 0Z",
   document: "M6 3h8l4 4v14H6zM14 3v5h4m-9 4h6m-6 4h6",
   refresh: "M20 7v5h-5M4 17v-5h5m-4.4-3A8 8 0 0 1 18 6l2 6m-16 0 2 6a8 8 0 0 0 13.4-3",
   sun: "M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5M16 12a4 4 0 1 1-8 0 4 4 0 0 1 8 0Z",

@@ -1,5 +1,6 @@
 import { batch, cleanup, reduceMotion, signal } from "nsh";
 import { requestReply, type BackendStatus } from "./backend";
+import { createSaasWorkspace } from "./saas-workspace";
 import { motion } from "./ui/motion";
 
 export const modes = ["RAG", "Agent"] as const;
@@ -16,11 +17,12 @@ export type Message = {
   source?: "demo" | "backend";
   citations?: string[];
   pending?: boolean;
+  createdAt?: number;
 };
 
-type LedgerEntry = { id: string; type: LedgerType; label: string; delta: number; balance: number; time: string };
-type Account = { tier: Tier; balance: number; ledger: LedgerEntry[] };
-type Conversation = { id: string; title: string; topic: string; messages: Message[] };
+type LedgerEntry = { id: string; type: string; label: string; delta: number; balance: number; time: string };
+export type Account = { tier: string; balance: number; ledger: LedgerEntry[]; rpm?: number; reconciled?: boolean; ledgerTotal?: number };
+export type Conversation = { id: string; title: string; topic: string; messages: Message[] };
 
 export const documentStatuses = {
   ready: { label: "已索引", tone: "positive" },
@@ -37,7 +39,6 @@ export const ledgerTypes: Record<LedgerType, string> = {
 
 export const topUpTokens = 100_000;
 export const upgradeTokens = 1_000_000;
-const rpm = { FREE: 30, PRO: 120 };
 const initialBalance = 100_000;
 
 const initialDocuments: Document[] = [
@@ -119,7 +120,7 @@ function demoReply(prompt: string, mode: ChatMode, conversationId: string) {
   return { steps, citations: [reference.citation] };
 }
 
-export function createWorkspace(backendStatus: () => BackendStatus) {
+function createDemoWorkspace(backendStatus: () => BackendStatus) {
   const account = signal<Account>({
     tier: "FREE",
     balance: initialBalance,
@@ -229,7 +230,7 @@ export function createWorkspace(backendStatus: () => BackendStatus) {
 
   return {
     account,
-    rpm: () => rpm[account().tier],
+    rpm: () => account().tier === "PRO" ? 120 : 30,
     reconciled: () => {
       const { ledger, balance } = account();
       let running = balance;
@@ -252,6 +253,44 @@ export function createWorkspace(backendStatus: () => BackendStatus) {
     pendingConversation,
     chatError,
     send,
+  };
+}
+
+export function createWorkspace(backendStatus: () => BackendStatus, reachable: (online: boolean) => void) {
+  const demo = createDemoWorkspace(backendStatus);
+  const saas = createSaasWorkspace(reachable);
+  const authenticated = () => saas.session() !== null;
+  return {
+    ...demo,
+    authenticated,
+    credentialKind: () => saas.session()?.kind,
+    identity: saas.identity,
+    busy: saas.busy,
+    connectionError: saas.connectionError,
+    documentError: saas.documentError,
+    billingError: saas.billingError,
+    intent: saas.intent,
+    connect: saas.connect,
+    signOut: saas.signOut,
+    sync: saas.sync,
+    newConversation: saas.newConversation,
+    ingest: saas.ingest,
+    refreshBilling: saas.refreshBilling,
+    account: () => saas.account() ?? demo.account(),
+    rpm: () => saas.account()?.rpm ?? demo.rpm(),
+    reconciled: () => authenticated() ? saas.account()?.reconciled : demo.reconciled(),
+    topUp: () => authenticated() ? saas.purchase("topup_100k") : demo.topUp(),
+    upgrade: () => authenticated() ? saas.purchase("pro_monthly") : demo.upgrade(),
+    documents: () => authenticated() ? saas.documents() : demo.documents(),
+    uploadDemo: () => { if (!authenticated()) demo.uploadDemo(); },
+    conversations: () => authenticated() ? saas.conversations() : demo.conversations(),
+    conversation: () => authenticated() ? saas.conversation() : demo.conversation(),
+    selectConversation: (id: string) => authenticated() ? saas.selectConversation(id) : demo.selectConversation(id),
+    draft: () => authenticated() ? saas.draft() : demo.draft(),
+    setDraft: (value: string) => authenticated() ? saas.setDraft(value) : demo.setDraft(value),
+    pendingConversation: () => authenticated() ? saas.pendingConversation() : demo.pendingConversation(),
+    chatError: () => authenticated() ? saas.chatError() : demo.chatError(),
+    send: () => authenticated() ? saas.send(demo.mode()) : demo.send(),
   };
 }
 

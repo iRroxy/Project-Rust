@@ -96,6 +96,9 @@ export function Input(props: {
   onChange: (value: string) => void;
   onSubmit?: () => void;
   maxLength?: number;
+  masked?: boolean;
+  multiline?: boolean;
+  readonly?: boolean;
 }) {
   return (
     <View class="min-w-0 flex-1 gap-1.5">
@@ -106,9 +109,12 @@ export function Input(props: {
         value={props.value}
         onChange={({ value }) => props.onChange(value)}
         onSubmit={() => props.onSubmit?.()}
-        submitBehavior="submit"
+        submitBehavior={props.multiline ? "newline" : "submit"}
+        masked={props.masked}
+        multiline={props.multiline}
+        readonly={props.readonly}
         maxLength={props.maxLength}
-        class={`h-10 rounded-(--radius) border border-input bg-card px-3 text-sm text-foreground placeholder:text-muted-foreground ${focus}`}
+        class={`${props.multiline ? "h-24 py-2" : "h-10"} rounded-(--radius) border border-input bg-card px-3 text-sm text-foreground placeholder:text-muted-foreground ${focus}`}
         style={transition("border-color")}
       />
     </View>

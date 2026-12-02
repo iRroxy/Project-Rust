@@ -30,6 +30,12 @@ export function Documents(props: { workspace: Workspace }) {
   const workspace = props.workspace;
   const query = signal("");
   const status = signal("all");
+  const filename = signal("");
+  const content = signal("");
+  const canIngest = () => !workspace.busy() && !!filename().trim() && !!content().trim();
+  function ingest() {
+    if (canIngest()) void workspace.ingest({ filename: filename().trim(), content: content() });
+  }
   const indexed = computed(() => workspace.documents().filter((document) => document.status === "ready").length);
   const filtered = computed(() => {
     const keyword = query().trim().toLowerCase();
@@ -39,10 +45,25 @@ export function Documents(props: { workspace: Workspace }) {
   });
   return (
     <View class="min-h-0 flex-1 gap-3">
+      <If when={workspace.authenticated()}>
+        <View class="shrink-0 gap-2">
+          <Input label="文档路径或名称" placeholder="例如，notes/architecture.md" value={filename()} onChange={filename.set} readonly={workspace.busy()} />
+          <Input label="文档内容" placeholder="粘贴要索引的文本" value={content()} onChange={content.set} multiline readonly={workspace.busy()} />
+          <View class="flex-row items-center gap-2">
+            <Button label="入库到知识库" variant="primary" icon="plus" onPress={ingest} disabled={!canIngest()} busy={workspace.busy()} />
+            <Text class="text-xs text-muted-foreground">此处显示本次连接内入库的文档。</Text>
+          </View>
+          <If when={workspace.documentError()}>
+            <Text role="alert" class="text-sm text-destructive">{workspace.documentError()}</Text>
+          </If>
+        </View>
+      </If>
       <View class="shrink-0 flex-row items-end gap-3">
         <Input label="搜索文档" placeholder="输入文档名称" value={query()} onChange={query.set} />
         <Filter label="索引状态" items={statuses} value={status()} onChange={status.set} />
-        <Button label="模拟上传" icon="plus" variant="primary" onPress={workspace.uploadDemo} />
+        <If when={!workspace.authenticated()}>
+          <Button label="模拟上传" icon="plus" variant="primary" onPress={workspace.uploadDemo} />
+        </If>
       </View>
       <View class="shrink-0 flex-row items-center gap-2">
         <Badge label={`${workspace.documents().length} 篇文档`} />

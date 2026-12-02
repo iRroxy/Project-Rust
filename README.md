@@ -286,7 +286,7 @@ Project-Rust/
 │   └── server/   # Axum HTTP/SSE SaaS 网关（租户鉴权、限流、计费、语义缓存、用量与指标、RAG、Agent、MCP）
 ├── migrations/   # PostgreSQL 17 迁移（会话/消息、检索索引、Agent、租户、计费账本与支付事件、语义缓存、用量事件）
 ├── web/          # Next.js 工作台（RAG、Agent、AST、/login、/settings/api-keys、/pricing、/analytics）
-├── desktop-nsh/  # Native Shell (nsh) 桌面工作台（Win32/Direct2D，对话/文档/配额三视图与离线演示模式）
+├── desktop-nsh/  # Native Shell 桌面工作台（Win32/Direct2D，SaaS 账号、对话、文档入库、账本及离线演示）
 └── docs/         # SAAS.md、BENCHMARKS.md、DEPLOYMENT.md、MCP.md
 ```
 
@@ -337,7 +337,9 @@ nsh build
 nsh dev
 ```
 
-桌面端通过 `GET /api/health` 探测 `http://127.0.0.1:3000`，在线时使用 `POST /api/chat`。后端不可达或对话请求返回 HTTP `401` 时，自动降级为本地离线演示。详见 [desktop-nsh/README.md](desktop-nsh/README.md)。
+按方式 A 启动本机 `ai-server` 后，在「账号与连接」中使用邮箱登录、注册工作区或输入已有的工作区 API Key。桌面端连接 `http://127.0.0.1:3000`，同步工作区、会话和账本，支持 RAG 引用、Agent 运行、文本入库和待结算的充值或升级意向。
+
+无需登录即可体验本地演示，后端不可达时也可使用。已认证的操作会显示服务端或网络错误，退出登录即可返回演示。详见 [desktop-nsh/README.md](desktop-nsh/README.md)。
 
 ---
 
@@ -396,7 +398,7 @@ JSON 请求需要 `event_id`、`tenant_id` 和 `event_type`，事件类型支持
 <a name="english-documentation"></a>
 ## English Documentation
 
-See [desktop-nsh/README.md](desktop-nsh/README.md) for the Windows Native Shell workbench setup and offline demo behavior.
+The Windows Native Shell workbench connects to local `ai-server` using email login, workspace registration, or a scoped API key. It syncs conversations and billing, runs RAG and Agent turns, ingests text documents, and creates billing intents that await webhook settlement. The signed-out demo also runs offline. [Native Shell workbench setup](desktop-nsh/README.md)
 
 **Project Rust (`v0.4.0`)** is a production-grade, ultra-low-memory **AI Native Full-Stack SaaS, High-Performance Hybrid RAG Engine & Deterministic Agent/MCP Platform** built with **Rust (`Axum 0.8` + `Tokio` + `SQLx` + `Tree-sitter` + `Rayon`)**, **PostgreSQL 17 (`pgvector` HNSW + `tsvector` GIN)**, and **Next.js 16 (`App Router` + `Tailwind CSS v4` + `shadcn/ui`)**.
 
