@@ -208,7 +208,7 @@
     2. 更新 `docs/DEPLOYMENT.md` 串联新增 Redis 与生产密钥检查项。
   - **验收 Commit**：`git commit -m "docs: add SaaS multi-tenancy, billing, and observability operations guide"`
 
-- [ ] **Day 116：端到端商业化闭环集成测试（注册 → API Key → 限流 → 预扣费 → Webhook 充值 → 缓存）**
+- [x] **Day 116：端到端商业化闭环集成测试（注册 → API Key → 限流 → 预扣费 → Webhook 充值 → 缓存）**
   - **45 min 实战**：
     1. 在 `crates/server` 编写单测链路贯穿「注册领免费额度 → 生成 API Key → 对话扣费与缓存命中 → 触发限流/402 → Webhook 充值升级 → 余额恢复」完整商业化生命期。
     2. 结合真实 PostgreSQL 17（及可选 Redis）跑通全量测试。

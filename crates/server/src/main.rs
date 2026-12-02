@@ -9,6 +9,8 @@ mod error;
 mod mcp;
 mod rag;
 mod rate_limit;
+#[cfg(test)]
+mod saas_lifecycle_e2e;
 mod search;
 mod security;
 #[cfg(test)]
