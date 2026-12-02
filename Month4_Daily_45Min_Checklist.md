@@ -220,7 +220,7 @@
     2. 检查无明显锁争用与内存泄漏风险。
   - **验收 Commit**：`git commit -m "test(perf): record v0.4.0 SaaS gateway and semantic cache release benchmarks"`
 
-- [ ] **Day 118：全仓静态检查、SQLx 离线缓存与前端构建全量体检**
+- [x] **Day 118：全仓静态检查、SQLx 离线缓存与前端构建全量体检**
   - **45 min 实战**：
     1. 运行 `cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo sqlx prepare --workspace --check`。
     2. 运行全量 `cargo test --workspace` 与 `web` `tsc` / `lint` / `next build`。

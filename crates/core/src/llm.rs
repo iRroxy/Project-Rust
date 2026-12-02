@@ -1323,22 +1323,24 @@ mod tests {
         // 2. With an active tracing_opentelemetry layer + parent context, traceparent propagates.
         let otel_provider = SdkTracerProvider::builder().build();
         let tracer = otel_provider.tracer("llm-test");
-        let subscriber = tracing_subscriber::registry()
-            .with(tracing_opentelemetry::layer().with_tracer(tracer));
+        let subscriber =
+            tracing_subscriber::registry().with(tracing_opentelemetry::layer().with_tracer(tracer));
 
         let expected_trace_id = "4bf92f3577b34da6a3ce929d0e0e4736";
         let incoming = HashMap::from([(
             "traceparent",
             format!("00-{expected_trace_id}-00f067aa0ba902b7-01"),
         )]);
-        let parent_cx =
-            crate::trace_context::extract_context_from_headers(|k| incoming.get(k).map(String::as_str));
+        let parent_cx = crate::trace_context::extract_context_from_headers(|k| {
+            incoming.get(k).map(String::as_str)
+        });
         assert!(parent_cx.span().span_context().is_valid());
 
         tracing::subscriber::with_default(subscriber, || {
             rt.block_on(async {
                 let root = tracing::info_span!("http.request");
-                root.set_parent(parent_cx).expect("set_parent should succeed");
+                root.set_parent(parent_cx)
+                    .expect("set_parent should succeed");
                 let reply = client
                     .chat_completion(&messages)
                     .instrument(root)

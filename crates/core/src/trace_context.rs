@@ -174,8 +174,8 @@ mod tests {
     fn inject_current_context_propagates_child_span_under_otel_layer() {
         let provider = SdkTracerProvider::builder().build();
         let tracer = provider.tracer("ai-core-test");
-        let subscriber = tracing_subscriber::registry()
-            .with(tracing_opentelemetry::layer().with_tracer(tracer));
+        let subscriber =
+            tracing_subscriber::registry().with(tracing_opentelemetry::layer().with_tracer(tracer));
 
         let parent_trace_id = "4bf92f3577b34da6a3ce929d0e0e4736";
         let parent_span_id = "00f067aa0ba902b7";
@@ -188,10 +188,12 @@ mod tests {
 
         tracing::subscriber::with_default(subscriber, || {
             let root = tracing::info_span!("http.request");
-            root.set_parent(parent_cx).expect("set_parent should succeed");
+            root.set_parent(parent_cx)
+                .expect("set_parent should succeed");
             let _enter = root.enter();
 
-            let traceparent = current_traceparent().expect("active OTel span should format traceparent");
+            let traceparent =
+                current_traceparent().expect("active OTel span should format traceparent");
             let parts: Vec<&str> = traceparent.split('-').collect();
             assert_eq!(parts.len(), 4);
             assert_eq!(parts[0], "00");

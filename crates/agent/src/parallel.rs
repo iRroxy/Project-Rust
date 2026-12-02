@@ -2,7 +2,6 @@ use crate::planner::{ExecutionPlan, PlanStep, PlannerError};
 use crate::registry::ToolRegistry;
 use crate::tool::ToolRiskLevel;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -314,18 +313,12 @@ impl ParallelStepRunner {
     }
 }
 
-/// Convenience helper checking whether `value` is safe to inspect without cloning large JSON.
-#[allow(dead_code)]
-fn _is_empty_args(value: &Value) -> bool {
-    value.is_null() || value.as_object().is_some_and(serde_json::Map::is_empty)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::tool::ToolOutput;
     use schemars::JsonSchema;
-    use serde_json::json;
+    use serde_json::{Value, json};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[derive(Debug, Deserialize, JsonSchema)]

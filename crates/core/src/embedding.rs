@@ -825,7 +825,9 @@ impl EmbeddingProvider for MockEmbeddingProvider {
             embedding.batch_size = texts.len(),
             embedding.dimensions = self.dimensions,
         );
-        Box::pin(async move { Ok(texts.iter().map(|t| self.embed_text(t)).collect()) }.instrument(span))
+        Box::pin(
+            async move { Ok(texts.iter().map(|t| self.embed_text(t)).collect()) }.instrument(span),
+        )
     }
 }
 
@@ -1105,21 +1107,23 @@ mod tests {
         // 2. With an active tracing_opentelemetry layer + parent context, traceparent propagates.
         let otel_provider = SdkTracerProvider::builder().build();
         let tracer = otel_provider.tracer("embedding-test");
-        let subscriber = tracing_subscriber::registry()
-            .with(tracing_opentelemetry::layer().with_tracer(tracer));
+        let subscriber =
+            tracing_subscriber::registry().with(tracing_opentelemetry::layer().with_tracer(tracer));
 
         let expected_trace_id = "0af7651916cd43dd8448eb211c80319c";
         let incoming = HashMap::from([(
             "traceparent",
             format!("00-{expected_trace_id}-b7ad6b7169203331-01"),
         )]);
-        let parent_cx =
-            crate::trace_context::extract_context_from_headers(|k| incoming.get(k).map(String::as_str));
+        let parent_cx = crate::trace_context::extract_context_from_headers(|k| {
+            incoming.get(k).map(String::as_str)
+        });
 
         tracing::subscriber::with_default(subscriber, || {
             rt.block_on(async {
                 let root = tracing::info_span!("http.request");
-                root.set_parent(parent_cx).expect("set_parent should succeed");
+                root.set_parent(parent_cx)
+                    .expect("set_parent should succeed");
                 let vec = provider.embed_one("hello").instrument(root).await.unwrap();
                 assert_eq!(vec, vec![1.0, 0.0, 0.0, 0.0]);
             });

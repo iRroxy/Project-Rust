@@ -43,6 +43,9 @@ jobs:
           psql -v ON_ERROR_STOP=1 -h localhost -U ai_saas -d ai_saas -f "$file"
         done
 
+    - name: Fmt
+      run: cargo fmt --all -- --check
+
     - name: Clippy
       env:
         SQLX_OFFLINE: "true"

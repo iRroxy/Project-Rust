@@ -49,11 +49,11 @@ pub use reranker::{
     LocalLexicalReranker, RerankHit, Reranker, RerankerError,
 };
 pub use rrf::{DEFAULT_RRF_K, FusedChunk, rrf_contribution, rrf_merge};
+use serde::Serialize;
 pub use trace_context::{
     current_traceparent, extract_context_from_headers, inject_context_into_reqwest,
     inject_current_context_into_reqwest, install_w3c_propagator,
 };
-use serde::Serialize;
 
 #[derive(Debug, Serialize)]
 pub struct SystemInfo {
