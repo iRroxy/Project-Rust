@@ -143,6 +143,7 @@ pub fn init_tracing(config: &TelemetryConfig) -> anyhow::Result<TelemetryGuard> 
 
 #[derive(Clone, Copy)]
 pub enum LlmEndpoint {
+    Analyze,
     Chat,
     RagChatStream,
     ConversationChat,
@@ -156,6 +157,7 @@ pub enum LlmEndpoint {
 impl LlmEndpoint {
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::Analyze => "analyze",
             Self::Chat => "chat",
             Self::RagChatStream => "rag_chat_stream",
             Self::ConversationChat => "conversation_chat",
@@ -638,8 +640,12 @@ pub async fn http_metrics_middleware(
         http.request.method = method,
         http.route = route,
         request_id = request_id,
+        client_request_id = tracing::field::Empty,
         http.response.status_code = tracing::field::Empty,
     );
+    if let Some(client_id) = crate::security::client_request_id(req.headers()) {
+        span.record("client_request_id", client_id);
+    }
     if state.config.telemetry.otlp_endpoint.is_some() && !span.is_disabled() {
         let parent = ai_core::extract_context_from_headers(|key| {
             req.headers().get(key).and_then(|value| value.to_str().ok())
@@ -1100,8 +1106,8 @@ mod tests {
         assert!(!other_instance.contains("route="));
     }
 
-    #[tokio::test]
-    async fn rag_stream_records_retrieval_ttft_outcome_and_tokens_without_ids() {
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn rag_stream_records_retrieval_ttft_outcome_and_tokens_without_ids(db: ai_db::PgPool) {
         let conversation_id = Uuid::new_v4().to_string();
         let document_id = Uuid::new_v4().to_string();
         let chunk = |index, content| {
@@ -1117,6 +1123,7 @@ mod tests {
         let first = chunk(0, "RRF combines rankings.");
         let second = chunk(1, "Hybrid search finds relevant documents.");
         let (app, _, upstream) = rag_fixtures::spawn_rag_test_app(
+            db,
             concat!(
                 "data: {\"choices\":[{\"delta\":{\"content\":\"RRF \"}}]}\n\n",
                 "data: {\"choices\":[{\"delta\":{\"content\":\"combines ranks.\"}}]}\n\n",

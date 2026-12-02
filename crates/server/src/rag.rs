@@ -1,6 +1,6 @@
 use crate::{
     auth::TenantContext,
-    billing::count_tokens,
+    billing::{TokenReservationGuard, count_tokens},
     error::{AppError, AppResult},
     semantic_cache::{self, CacheLookupResult, CacheRequest, CacheStatus, is_false, is_zero},
     state::AppState,
@@ -23,7 +23,8 @@ use axum::{
     },
 };
 use serde::{Deserialize, Serialize};
-use std::{convert::Infallible, sync::Arc};
+use serde_json::json;
+use std::{convert::Infallible, sync::Arc, time::Instant};
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use tracing::{Instrument as _, Span, field::Empty};
@@ -531,6 +532,7 @@ pub async fn rag_chat_stream(
     ctx: TenantContext,
     Json(payload): Json<RagStreamRequest>,
 ) -> AppResult<Response> {
+    let started = Instant::now();
     let endpoint = LlmEndpoint::RagChatStream;
     let prompt = payload.prompt.trim();
     validate_rag_prompt(&state, prompt)?;
@@ -549,7 +551,17 @@ pub async fn rag_chat_stream(
     }
 
     let selection = state.resolve_model_selection(payload.tier, payload.model.as_deref())?;
-    let mut usage = crate::analytics::Usage::start(&state, &ctx, endpoint, selection);
+    let mut usage = crate::analytics::Usage::start_at(&state, &ctx, endpoint, selection, started);
+    let prior_history: Vec<ChatMessage<'_>> = payload
+        .history
+        .iter()
+        .map(|turn| ChatMessage {
+            role: turn.role.as_str(),
+            content: turn.content.as_str(),
+        })
+        .collect();
+    let estimate = count_tokens(prompt).saturating_add(count_chat_input(&prior_history));
+    let guard = TokenReservationGuard::reserve_chat(&state, &ctx, endpoint, estimate).await?;
     let span = tracing::info_span!(
         "llm.stream",
         llm.route = endpoint.as_str(),
@@ -579,10 +591,11 @@ pub async fn rag_chat_stream(
                 .as_ref()
                 .map_or_else(Vec::new, |p| p.citations.clone());
             let saved_tokens = semantic_cache::saved_tokens(&hit);
+            guard.refund(json!({ "reason": "semantic_cache_hit", "endpoint": endpoint.as_str(), "saved_tokens": saved_tokens })).await?;
             state
                 .telemetry
                 .observe_semantic_cache(&span, endpoint, CacheStatus::Hit, saved_tokens);
-            usage.record_hit(&state, &hit).await;
+            usage.record_hit(&state, &hit);
             let done = RagStreamDone {
                 referenced_citations: extract_citation_indices(
                     &hit.record.response_text,
@@ -601,19 +614,20 @@ pub async fn rag_chat_stream(
     state
         .telemetry
         .observe_semantic_cache(&span, endpoint, cache_status, 0);
-    let prior_history: Vec<ChatMessage<'_>> = payload
-        .history
-        .iter()
-        .map(|turn| ChatMessage {
-            role: turn.role.as_str(),
-            content: turn.content.as_str(),
-        })
-        .collect();
-
-    let (system_prompt, history, packet) =
+    let retrieval =
         retrieve_and_assemble_context(&state, ctx.tenant_id, prompt, &prior_history, &payload.rag)
             .instrument(span.clone())
-            .await?;
+            .await;
+    let (system_prompt, history, packet) = match retrieval {
+        Ok(context) => context,
+        Err(error) => {
+            guard
+                .refund_best_effort(json!({"reason": "retrieval_failed"}))
+                .await;
+            usage.record(&state, LlmOutcome::Error, 0, 0);
+            return Err(error);
+        }
+    };
     let llm_messages = rag_chat_messages(&system_prompt, history, prompt);
     let input_tokens = count_chat_input(&llm_messages);
     let mut metrics = state.start_llm_request(endpoint, selection);
@@ -625,16 +639,18 @@ pub async fn rag_chat_stream(
     {
         Ok(stream) => stream,
         Err(error) => {
-            metrics.finish(LlmOutcome::Error, input_tokens, 0);
-            usage
-                .record(&state, LlmOutcome::Error, input_tokens, 0)
+            guard
+                .refund_best_effort(json!({"reason": "stream_setup_failed"}))
                 .await;
+            metrics.finish(LlmOutcome::Error, input_tokens, 0);
+            usage.record(&state, LlmOutcome::Error, input_tokens, 0);
             return Err(error.into());
         }
     };
 
     let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(16);
 
+    let tasks = state.background_tasks.clone();
     let stream_task = async move {
         let result: anyhow::Result<()> = async {
             let mut full_response = String::new();
@@ -647,24 +663,32 @@ pub async fn rag_chat_stream(
             }
             .await;
             let output_tokens = count_tokens(&full_response);
-            let outcome = LlmOutcome::from_stream(&streamed);
-            metrics.finish(outcome, input_tokens, output_tokens);
-            usage
-                .record(&state, outcome, input_tokens, output_tokens)
+            let settlement = guard.settle_stream(&streamed, input_tokens, output_tokens, json!({
+                "endpoint": endpoint.as_str(), "interrupted": matches!(&streamed, Ok(false)),
+                "input_tokens": input_tokens, "output_tokens": output_tokens,
+            })).await;
+            if matches!(&streamed, Ok(true)) && settlement.is_ok() {
+                semantic_cache::store_best_effort(
+                    &state,
+                    prepared,
+                    &full_response,
+                    Some(&packet),
+                    input_tokens,
+                    output_tokens,
+                )
                 .await;
+            }
+            let outcome = if settlement.is_ok() {
+                LlmOutcome::from_stream(&streamed)
+            } else {
+                LlmOutcome::Error
+            };
+            metrics.finish(outcome, input_tokens, output_tokens);
+            usage.record(&state, outcome, input_tokens, output_tokens);
+            settlement?;
             if !streamed? {
                 return Ok(());
             }
-
-            semantic_cache::store_best_effort(
-                &state,
-                prepared,
-                &full_response,
-                Some(&packet),
-                input_tokens,
-                output_tokens,
-            )
-            .await;
             let citations = packet.citations;
             let referenced_citations = extract_citation_indices(&full_response, citations.len());
             let done = Event::default().event("done").json_data(RagStreamDone {
@@ -683,7 +707,7 @@ pub async fn rag_chat_stream(
             send_reply_error(&tx).await;
         }
     };
-    tokio::spawn(stream_task.instrument(span));
+    tasks.spawn(stream_task.instrument(span));
 
     let sse = Sse::new(ReceiverStream::new(rx)).keep_alive(KeepAlive::default());
     Ok((semantic_cache::cache_headers(cache_status, None), sse).into_response())
@@ -786,6 +810,7 @@ pub(crate) mod tests {
             billing: crate::state::BillingConfig::default(),
             telemetry: crate::telemetry::TelemetryConfig::default(),
             database_url: "postgres://test:test@localhost:5432/test".to_string(),
+            config_errors: Vec::new(),
         }
     }
 
@@ -838,6 +863,7 @@ pub(crate) mod tests {
     }
 
     pub(crate) async fn spawn_rag_test_app(
+        db: ai_db::PgPool,
         sse_body: &'static str,
         vector_hits: Vec<RetrievedChunk>,
         keyword_hits: Vec<RetrievedChunk>,
@@ -871,7 +897,6 @@ pub(crate) mod tests {
             Arc::new(StaticKeywordRetriever { hits: keyword_hits }),
         )
         .with_reranker(Arc::new(ai_core::LocalLexicalReranker::new()));
-        let db = ai_db::connect_lazy("postgres://test:test@localhost:5432/test").unwrap();
         let mut state = AppState::new(
             test_config(format!("http://{addr}"), "test-rag-key".to_string()),
             db,
@@ -895,8 +920,10 @@ pub(crate) mod tests {
         assert!(prompt_tokens + budget.reserved_response_tokens <= budget.context_window_tokens);
     }
 
-    #[tokio::test]
-    async fn rag_chat_stream_emits_citations_first_injects_doc_tags_and_tracks_inline_markers() {
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn rag_chat_stream_emits_citations_first_injects_doc_tags_and_tracks_inline_markers(
+        db: ai_db::PgPool,
+    ) {
         let chunk_rrf = sample_chunk(
             "chunk-rrf",
             "crates/core/src/rrf.rs",
@@ -930,6 +957,7 @@ pub(crate) mod tests {
             .with_context_window(512)
             .with_reserved_response(128);
         let (app, captured_request, server_task) = spawn_rag_test_app(
+            db,
             sse_body,
             vec![chunk_rrf.clone(), chunk_hnsw],
             vec![chunk_rrf],
@@ -1055,8 +1083,8 @@ pub(crate) mod tests {
         server_task.abort();
     }
 
-    #[tokio::test]
-    async fn rag_chat_stream_preserves_citations_even_with_long_history() {
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn rag_chat_stream_preserves_citations_even_with_long_history(db: ai_db::PgPool) {
         let chunk = sample_chunk(
             "chunk-long-hist",
             "docs/rag.md",
@@ -1072,8 +1100,14 @@ pub(crate) mod tests {
         let budget = ai_core::ContextBudgetConfig::default()
             .with_context_window(512)
             .with_reserved_response(128);
-        let (app, captured_request, server_task) =
-            spawn_rag_test_app(sse_body, vec![chunk.clone()], vec![chunk], budget.clone()).await;
+        let (app, captured_request, server_task) = spawn_rag_test_app(
+            db,
+            sse_body,
+            vec![chunk.clone()],
+            vec![chunk],
+            budget.clone(),
+        )
+        .await;
 
         let long_history: Vec<_> = (0..10)
             .map(|i| {
@@ -1136,8 +1170,8 @@ pub(crate) mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn rag_chat_stream_supports_query_rewrite_and_auto_route_skip() {
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn rag_chat_stream_supports_query_rewrite_and_auto_route_skip(db: ai_db::PgPool) {
         use axum::response::IntoResponse;
 
         let rewrite_decision = Arc::new(Mutex::new(json!({
@@ -1197,7 +1231,6 @@ pub(crate) mod tests {
                 queries: Arc::clone(&recorded_queries),
             }),
         );
-        let db = ai_db::connect_lazy("postgres://test:test@localhost:5432/test").unwrap();
         let state = AppState::new(
             test_config(format!("http://{addr}"), "test-rag-key".to_string()),
             db,

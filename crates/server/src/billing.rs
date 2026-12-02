@@ -439,6 +439,8 @@ pub fn estimate_approve_reserve(input_tokens: i64) -> i64 {
 
 pub struct TokenReservationGuard {
     db: PgPool,
+    tasks: tokio_util::task::TaskTracker,
+    _tracking: tokio_util::task::task_tracker::TaskTrackerToken,
     tenant_id: Uuid,
     user_id: Option<Uuid>,
     reserved_tokens: i64,
@@ -447,8 +449,47 @@ pub struct TokenReservationGuard {
 }
 
 impl TokenReservationGuard {
+    pub(crate) async fn reserve_chat(
+        state: &AppState,
+        ctx: &TenantContext,
+        endpoint: crate::telemetry::LlmEndpoint,
+        input_tokens: i64,
+    ) -> AppResult<Self> {
+        Self::reserve(
+            state,
+            ctx,
+            estimate_chat_reserve(input_tokens),
+            Uuid::new_v4().to_string(),
+            json!({ "endpoint": endpoint.as_str() }),
+        )
+        .await
+    }
+
+    pub(crate) async fn settle_stream(
+        self,
+        streamed: &anyhow::Result<bool>,
+        input_tokens: i64,
+        output_tokens: i64,
+        metadata: Value,
+    ) -> AppResult<()> {
+        match streamed {
+            Err(_) => self
+                .refund(json!({"reason": "stream_reply_failed"}))
+                .await
+                .map(|_| ()),
+            Ok(false) if output_tokens == 0 => self
+                .refund(json!({"reason": "client_disconnected_before_output"}))
+                .await
+                .map(|_| ()),
+            Ok(_) => self
+                .commit(input_tokens.saturating_add(output_tokens), metadata)
+                .await
+                .map(|_| ()),
+        }
+    }
+
     pub async fn reserve(
-        db: PgPool,
+        state: &AppState,
         ctx: &TenantContext,
         amount: i64,
         reference_id: String,
@@ -458,26 +499,40 @@ impl TokenReservationGuard {
         let user_id = ctx.user_id;
         // If the caller is cancelled during COMMIT, the resulting guard is
         // dropped with the task output and refunds the reservation.
-        tokio::spawn(async move {
-            let entry = TenantRepository::reserve_tokens(
-                &db,
-                tenant_id,
-                user_id,
-                amount,
-                &reference_id,
-                metadata,
-            )
-            .await?;
-            Ok(Self::from_reservation(db, entry))
-        })
-        .await
-        .map_err(|err| AppError::Internal(err.into()))?
+        let db = state.db.clone();
+        let tasks = state.background_tasks.clone();
+        state
+            .background_tasks
+            .spawn(async move {
+                let entry = TenantRepository::reserve_tokens(
+                    &db,
+                    tenant_id,
+                    user_id,
+                    amount,
+                    &reference_id,
+                    metadata,
+                )
+                .await?;
+                Ok(Self::with_tracker(db, tasks, entry))
+            })
+            .await
+            .map_err(|err| AppError::Internal(err.into()))?
     }
 
     /// Owns a reservation after the transaction that created it has committed.
-    pub fn from_reservation(db: PgPool, entry: TokenLedgerEntry) -> Self {
+    pub fn from_reservation(state: &AppState, entry: TokenLedgerEntry) -> Self {
+        Self::with_tracker(state.db.clone(), state.background_tasks.clone(), entry)
+    }
+
+    fn with_tracker(
+        db: PgPool,
+        tasks: tokio_util::task::TaskTracker,
+        entry: TokenLedgerEntry,
+    ) -> Self {
         Self {
             db,
+            _tracking: tasks.token(),
+            tasks,
             tenant_id: entry.tenant_id,
             user_id: entry.user_id,
             reserved_tokens: -entry.delta,
@@ -495,40 +550,44 @@ impl TokenReservationGuard {
     ) -> AppResult<TokenSettlementResult> {
         self.settled = true;
         // Finish the settlement even if its HTTP request is cancelled.
-        tokio::spawn(async move {
-            let result = TenantRepository::commit_tokens(
-                &self.db,
-                self.tenant_id,
-                self.user_id,
-                actual_tokens,
-                &self.reference_id,
-                metadata,
-            )
-            .await;
-            if let Err(ai_db::TenantRepoError::Database(_)) = &result {
-                self.refund_best_effort(json!({ "reason": "settlement_failed" }))
-                    .await;
-            }
-            Ok(result?)
-        })
-        .await
-        .map_err(|err| AppError::Internal(err.into()))?
+        self.tasks
+            .clone()
+            .spawn(async move {
+                let result = TenantRepository::commit_tokens(
+                    &self.db,
+                    self.tenant_id,
+                    self.user_id,
+                    actual_tokens,
+                    &self.reference_id,
+                    metadata,
+                )
+                .await;
+                if let Err(ai_db::TenantRepoError::Database(_)) = &result {
+                    self.refund_best_effort(json!({ "reason": "settlement_failed" }))
+                        .await;
+                }
+                Ok(result?)
+            })
+            .await
+            .map_err(|err| AppError::Internal(err.into()))?
     }
 
     pub async fn refund(mut self, metadata: Value) -> AppResult<TokenLedgerEntry> {
         self.settled = true;
-        tokio::spawn(async move {
-            Ok(TenantRepository::refund_tokens(
-                &self.db,
-                self.tenant_id,
-                self.user_id,
-                &self.reference_id,
-                metadata,
-            )
-            .await?)
-        })
-        .await
-        .map_err(|err| AppError::Internal(err.into()))?
+        self.tasks
+            .clone()
+            .spawn(async move {
+                Ok(TenantRepository::refund_tokens(
+                    &self.db,
+                    self.tenant_id,
+                    self.user_id,
+                    &self.reference_id,
+                    metadata,
+                )
+                .await?)
+            })
+            .await
+            .map_err(|err| AppError::Internal(err.into()))?
     }
 
     pub async fn refund_best_effort(self, metadata: Value) {
@@ -549,7 +608,7 @@ impl Drop for TokenReservationGuard {
         let user_id = self.user_id;
         let reference_id = std::mem::take(&mut self.reference_id);
         tracing::debug!(%tenant_id, %reference_id, reserved_tokens = self.reserved_tokens, "Refunding dropped token reservation");
-        tokio::spawn(async move {
+        self.tasks.spawn(async move {
             if let Err(error) = TenantRepository::refund_tokens(
                 &db,
                 tenant_id,
@@ -838,6 +897,7 @@ mod tests {
     fn webhook_app(pool: &PgPool, secret: Option<&str>) -> Router {
         let mut config = test_config();
         config.app_env = "production".to_owned();
+        config.cors_allow_origins = vec!["https://app.example.com".into()];
         config.auth_required = true;
         config.jwt_secret = Some("billing-webhook-test-authentication-secret".to_owned());
         config.billing.webhook_secret = secret.map(str::to_owned);
@@ -2323,8 +2383,9 @@ mod tests {
     #[sqlx::test(migrations = "../../migrations")]
     async fn dropping_a_reservation_guard_refunds_the_balance(pool: PgPool) {
         let reference = "drop-test";
+        let state = AppState::new(test_config(), pool.clone());
         let guard = TokenReservationGuard::reserve(
-            pool.clone(),
+            &state,
             &TenantContext::dev_default(),
             10,
             reference.to_owned(),

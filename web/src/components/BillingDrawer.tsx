@@ -91,6 +91,7 @@ function BillingOverview({ summary }: { summary: BillingSummaryResponse }) {
 
 interface BillingDrawerProps {
   open: boolean;
+  selectedPackageId?: string;
   onClose: () => void;
   token: string | null;
   canManage: boolean;
@@ -99,7 +100,7 @@ interface BillingDrawerProps {
 }
 
 export function BillingDrawer({
-  open, onClose, token, canManage, billingRevision, refreshBilling,
+  open, selectedPackageId, onClose, token, canManage, billingRevision, refreshBilling,
 }: BillingDrawerProps) {
   const dialogRef = useRef<HTMLDialogElement>(null);
   const pointerOnBackdrop = useRef(false);
@@ -125,6 +126,9 @@ export function BillingDrawer({
   const summary = overview?.summary.value;
   const intents = canManage ? overview?.intents.value : undefined;
   const demoAvailable = isDevBillingWebhookAvailable();
+  const plans = summary?.plans ?? [];
+  const selectedPlan = plans.find((plan) => plan.package_id === selectedPackageId);
+  const displayedPlans = selectedPlan ? [selectedPlan, ...plans.filter((plan) => plan !== selectedPlan)] : plans;
 
   useEffect(() => {
     if (!open) return;
@@ -191,7 +195,7 @@ export function BillingDrawer({
         ...current,
         intents: { value: [intent, ...(current.intents.value ?? []).filter((item) => item.id !== intent.id)].slice(0, 20) },
       });
-      setNotice({ message: replayed ? "已取回此笔充值意图。" : "充值意图已创建，请在近期意图中查看到账状态。" });
+      setNotice({ message: replayed ? "已取回此笔计费意图。" : "计费意图已创建。请在近期意图中查看到账状态。" });
     });
   }
 
@@ -248,12 +252,18 @@ export function BillingDrawer({
 
           <section aria-labelledby="billing-plans" className="space-y-3">
             <h3 id="billing-plans" className="text-sm font-semibold">充值与升级</h3>
-            {!canManage && <p className="text-sm text-muted-foreground">请联系工作区 Owner 或 Admin 充值或升级套餐。</p>}
+            {!canManage && <p className="text-sm text-muted-foreground">仅工作区所有者（Owner）或管理员（Admin）可创建计费意图。请联系他们办理充值或升级。</p>}
+            {!demoAvailable && (
+              <p className="rounded-lg border bg-muted/35 px-3 py-2 text-sm">
+                创建意图只会登记待到账记录。请联系销售安排付款，支付服务商的签名 Webhook 确认后才会入账或升级。
+              </p>
+            )}
             {summary && (
               <div className="grid gap-2 sm:grid-cols-3">
-                {summary.plans.map((plan) => (
-                  <article key={plan.package_id} className="flex flex-col gap-3 rounded-xl border bg-card p-3.5">
+                {displayedPlans.map((plan) => (
+                  <article key={plan.package_id} className={`flex flex-col gap-3 rounded-xl border bg-card p-3.5 ${plan === selectedPlan ? "border-primary bg-primary/5" : ""}`}>
                     <h4 className="text-xs font-medium">{packageNames[plan.package_id] ?? plan.name}</h4>
+                    {plan === selectedPlan && <Badge variant="secondary">已选套餐</Badge>}
                     <p className="text-lg font-semibold tracking-tight tabular-nums">{price(plan.amount_cents, plan.currency)}</p>
                     <p className="text-xs leading-5 text-muted-foreground tabular-nums">
                       +{number.format(plan.tokens_to_grant)} Tokens<br />
@@ -261,9 +271,9 @@ export function BillingDrawer({
                     </p>
                     {canManage && (
                       <Button type="button" size="sm" variant="outline" className="mt-auto"
-                        aria-label={`选择${packageNames[plan.package_id] ?? plan.name}`}
+                        aria-label={`为${packageNames[plan.package_id] ?? plan.name}创建计费意图`}
                         disabled={busy !== null || overviewLoading} onClick={() => createIntent(plan.package_id)}>
-                        {busy === plan.package_id ? "正在创建…" : "创建充值意图"}
+                        {busy === plan.package_id ? "正在创建…" : plan.package_id === "topup_100k" ? "创建充值意图" : "创建升级意图"}
                       </Button>
                     )}
                   </article>
@@ -274,9 +284,9 @@ export function BillingDrawer({
 
           {canManage && (
             <section aria-labelledby="billing-intents" className="space-y-3">
-              <h3 id="billing-intents" className="text-sm font-semibold">近期充值意图</h3>
-              {!overviewLoading && overview?.intents.error && <p role="alert" className={errorStyle}>加载充值意图失败。{overview.intents.error}</p>}
-              {intents?.length === 0 && <p className="text-sm text-muted-foreground">暂无充值意图。</p>}
+              <h3 id="billing-intents" className="text-sm font-semibold">近期计费意图</h3>
+              {!overviewLoading && overview?.intents.error && <p role="alert" className={errorStyle}>加载计费意图失败。{overview.intents.error}</p>}
+              {intents?.length === 0 && <p className="text-sm text-muted-foreground">暂无计费意图。</p>}
               {demoAvailable && intents?.some((intent) => intent.status === "pending") && (
                 <p className="text-xs text-muted-foreground">Dev 模拟仅用于本地演示，不会发起实际付款。</p>
               )}

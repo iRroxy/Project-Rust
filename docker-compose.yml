@@ -34,7 +34,7 @@ services:
         "--maxmemory",
         "256mb",
         "--maxmemory-policy",
-        "allkeys-lru",
+        "noeviction",
         "--save",
         "60",
         "1000",
@@ -72,7 +72,7 @@ services:
       # Runtime & Graceful Shutdown
       APP_ENV: ${APP_ENV:-production}
       HOST: "0.0.0.0"
-      PORT: ${PORT:-3000}
+      PORT: "3000"
       RUN_MIGRATIONS: ${RUN_MIGRATIONS:-true}
       SHUTDOWN_DRAIN_TIMEOUT_SECS: ${SHUTDOWN_DRAIN_TIMEOUT_SECS:-15}
       RUST_LOG: ${RUST_LOG:-info,ai_server=info,tower_http=warn}
@@ -82,9 +82,9 @@ services:
       JWT_SECRET: ${JWT_SECRET:-}
       JWT_TTL_SECS: ${JWT_TTL_SECS:-86400}
       MCP_AUTH_TOKEN: ${MCP_AUTH_TOKEN:-}
-      # Production startup guard rejects wildcards (*), localhost, and loopback/unspecified IPs.
-      # Override CORS_ALLOW_ORIGINS with your explicit https:// domain before launching with APP_ENV=production.
-      CORS_ALLOW_ORIGINS: "${CORS_ALLOW_ORIGINS:-http://localhost:3000,http://127.0.0.1:3000,http://localhost:3001,http://127.0.0.1:3001,http://localhost:8080,http://127.0.0.1:8080}"
+      # Local development can set APP_ENV=development and allow the local web origin explicitly.
+      # Production startup requires explicit https:// origins.
+      CORS_ALLOW_ORIGINS: "${CORS_ALLOW_ORIGINS:-}"
 
       # PostgreSQL
       DATABASE_URL: ${DATABASE_URL:-postgres://ai_saas:${POSTGRES_PASSWORD:-ai_saas_dev}@postgres:5432/ai_saas}
@@ -112,7 +112,7 @@ services:
       LLM_REASONING_API_KEY: ${LLM_REASONING_API_KEY:-}
 
       # Embeddings & Second-Stage Reranker
-      EMBEDDING_PROVIDER: ${EMBEDDING_PROVIDER:-}
+      EMBEDDING_PROVIDER: ${EMBEDDING_PROVIDER:-openai}
       EMBEDDING_API_BASE: ${EMBEDDING_API_BASE:-}
       EMBEDDING_API_KEY: ${EMBEDDING_API_KEY:-}
       EMBEDDING_MODEL: ${EMBEDDING_MODEL:-}
@@ -133,7 +133,7 @@ services:
       OTEL_EXPORTER_OTLP_HEADERS: ${OTEL_EXPORTER_OTLP_HEADERS:-}
       OTEL_SERVICE_NAME: ${OTEL_SERVICE_NAME:-ai-server}
     ports:
-      - "127.0.0.1:3000:3000"
+      - "127.0.0.1:${SERVER_PORT:-3000}:3000"
     depends_on:
       postgres:
         condition: service_healthy

@@ -260,21 +260,38 @@ impl AnalyticsRepository {
     ) -> Result<Vec<DailyUsageBucket>, AnalyticsRepoError> {
         validate_window(window_days)?;
         let mut buckets = sqlx::query_as::<_, DailyUsageBucket>(
-            "SELECT to_char(date_trunc('day', created_at AT TIME ZONE 'UTC'), 'YYYY-MM-DD') AS day,
-                    COUNT(*) AS requests,
-                    SUM(input_tokens) AS input_tokens,
-                    SUM(output_tokens) AS output_tokens,
-                    SUM(input_tokens::bigint + output_tokens)::bigint AS total_tokens,
-                    COUNT(*) FILTER (WHERE cache_status = 'hit') AS cache_hits,
-                    COUNT(*) FILTER (WHERE cache_status = 'miss') AS cache_misses,
-                    SUM(saved_tokens) AS saved_tokens,
-                    percentile_cont(0.95) WITHIN GROUP (ORDER BY latency_ms) AS p95_latency_ms,
-                    SUM(estimated_cost_micros)::bigint AS estimated_cost_micros,
-                    SUM(saved_cost_micros)::bigint AS estimated_saved_cost_micros
-             FROM usage_events
-             WHERE tenant_id = $1 AND created_at >= NOW() - make_interval(days => $2)
-             GROUP BY day
-             ORDER BY day",
+            "WITH bounds AS (SELECT (now() AT TIME ZONE 'UTC')::date AS today),
+                  dates AS (SELECT today - offset_days AS day FROM bounds, generate_series(0, $2::int - 1) offset_days),
+                  usage AS (
+                      SELECT (created_at AT TIME ZONE 'UTC')::date AS day,
+                             COUNT(*) AS requests, SUM(input_tokens) AS input_tokens,
+                             SUM(output_tokens) AS output_tokens,
+                             SUM(input_tokens::bigint + output_tokens)::bigint AS total_tokens,
+                             COUNT(*) FILTER (WHERE cache_status = 'hit') AS cache_hits,
+                             COUNT(*) FILTER (WHERE cache_status = 'miss') AS cache_misses,
+                             SUM(saved_tokens) AS saved_tokens,
+                             percentile_cont(0.95) WITHIN GROUP (ORDER BY latency_ms) AS p95_latency_ms,
+                             SUM(estimated_cost_micros)::bigint AS estimated_cost_micros,
+                             SUM(saved_cost_micros)::bigint AS estimated_saved_cost_micros
+                      FROM usage_events CROSS JOIN bounds
+                      WHERE tenant_id = $1
+                        AND created_at >= ((today - ($2 - 1))::timestamp AT TIME ZONE 'UTC')
+                        AND created_at < ((today + 1)::timestamp AT TIME ZONE 'UTC')
+                      GROUP BY 1
+                  )
+             SELECT to_char(dates.day, 'YYYY-MM-DD') AS day,
+                    COALESCE(requests, 0) AS requests,
+                    COALESCE(input_tokens, 0) AS input_tokens,
+                    COALESCE(output_tokens, 0) AS output_tokens,
+                    COALESCE(total_tokens, 0) AS total_tokens,
+                    COALESCE(cache_hits, 0) AS cache_hits,
+                    COALESCE(cache_misses, 0) AS cache_misses,
+                    COALESCE(saved_tokens, 0) AS saved_tokens,
+                    COALESCE(p95_latency_ms, 0) AS p95_latency_ms,
+                    COALESCE(estimated_cost_micros, 0) AS estimated_cost_micros,
+                    COALESCE(estimated_saved_cost_micros, 0) AS estimated_saved_cost_micros
+             FROM dates LEFT JOIN usage USING (day)
+             ORDER BY dates.day",
         )
         .bind(tenant_id)
         .bind(window_days)
@@ -459,7 +476,13 @@ mod tests {
         assert_eq!(empty.p95_latency_ms, 0.0);
         assert_eq!(empty.estimated_cost_micros, 0);
         assert_eq!(empty.current_token_balance, 100_000);
-        assert!(repo.get_daily_usage(tenant_a, 30).await.unwrap().is_empty());
+        let daily = repo.get_daily_usage(tenant_a, 30).await.unwrap();
+        assert_eq!(daily.len(), 30);
+        assert!(
+            daily
+                .iter()
+                .all(|bucket| bucket.requests == 0 && bucket.total_tokens == 0)
+        );
         assert!(
             repo.get_model_breakdown(tenant_a, 30, 20)
                 .await
@@ -564,10 +587,16 @@ mod tests {
         );
 
         let daily = repo.get_daily_usage(tenant_a, 30).await.unwrap();
-        assert_eq!(daily.len(), 2);
-        assert!(daily[0].day < daily[1].day);
-        assert_eq!(daily[0].requests, 1);
-        assert_eq!(daily[1].requests, 2);
+        assert_eq!(daily.len(), 30);
+        assert!(daily.windows(2).all(|days| days[0].day < days[1].day));
+        assert_eq!(
+            daily
+                .iter()
+                .filter(|day| day.requests > 0)
+                .map(|day| day.requests)
+                .collect::<Vec<_>>(),
+            [1, 2]
+        );
         assert_eq!(daily.iter().map(|b| b.total_tokens).sum::<i64>(), 800);
 
         let models = repo.get_model_breakdown(tenant_a, 30, 10).await.unwrap();

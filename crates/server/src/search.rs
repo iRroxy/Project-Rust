@@ -269,6 +269,7 @@ mod tests {
             billing: crate::state::BillingConfig::default(),
             telemetry: crate::telemetry::TelemetryConfig::default(),
             database_url: "postgres://test:test@localhost:5432/test".to_string(),
+            config_errors: Vec::new(),
         }
     }
 

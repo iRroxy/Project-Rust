@@ -27,23 +27,23 @@ import { cn } from "@/lib/utils";
 
 const BENCHMARKS = [
   {
-    value: "14.5×",
-    label: "语义缓存 P50 加速比",
-    detail: "14 ms 缓存直出 vs 203 ms 上游推理",
+    value: "pgvector",
+    label: "语义缓存机制",
+    detail: "缓存命中时复用答案，跳过上游生成",
   },
   {
     value: "600 RPM",
-    label: "Redis Lua 滑窗限流",
-    detail: "分布式原子计数，故障自动本地降级",
+    label: "Enterprise 套餐限流配额",
+    detail: "Redis Lua 滑窗，默认窗口 60 秒",
   },
   {
-    value: "100%",
-    label: "多租户隔离与账本守恒",
-    detail: "行级 Tenant ID 隔离 + 预扣多退少补",
+    value: "Tenant ID",
+    label: "租户隔离与计费设计",
+    detail: "按租户过滤数据，账本按用量结算",
   },
   {
-    value: "< 15 MB",
-    label: "并发 AST 解析内存峰值",
+    value: "AST",
+    label: "源码解析机制",
     detail: "tree-sitter + blake3 指纹增量索引",
   },
 ] as const;
@@ -168,9 +168,9 @@ export default function PricingPage() {
   const { status, tenant, openBillingDrawer } = useAuth();
   const isAuthenticated = status === "authenticated" && tenant !== null;
 
-  function handleUpgradeOrTopup() {
+  function handleUpgradeOrTopup(packageId?: string) {
     if (isAuthenticated) {
-      openBillingDrawer();
+      openBillingDrawer(packageId);
     } else {
       router.push("/login?mode=register&next=/pricing");
     }
@@ -296,8 +296,8 @@ export default function PricingPage() {
                   <span>pgvector 语义缓存与 Epoch 自动失效</span>
                 </div>
                 <p className="text-xs leading-relaxed text-muted-foreground">
-                  按 tenant_id + scope + model + kb_epoch 四维严格隔离。高频相似问题 P50 延迟降至 14 ms 并全额退还预扣费；
-                  文档入库或删除自动递增 kb_epoch，零陈旧污染。
+                  按 tenant_id + scope + model + kb_epoch 查找缓存，命中时复用答案并退还预扣费。
+                  文档入库或删除会递增 kb_epoch，使旧版本缓存失效。
                 </p>
               </div>
               <div>
@@ -320,7 +320,7 @@ export default function PricingPage() {
                 </p>
               </div>
               <div>
-                <Button type="button" size="sm" variant="outline" onClick={handleUpgradeOrTopup}>
+                <Button type="button" size="sm" variant="outline" onClick={() => handleUpgradeOrTopup()}>
                   <Wallet aria-hidden="true" className="size-3.5" />
                   <span>{isAuthenticated ? "打开账单与配额抽屉" : "注册并体验配额账本"}</span>
                 </Button>
@@ -364,7 +364,7 @@ export default function PricingPage() {
               </p>
             </div>
             <Badge variant="outline" className="font-mono text-[11px]">
-              100% 原子账本对账 · 余额永不过期不清零
+              账本支持预扣、结算与退款
             </Badge>
           </div>
 
@@ -431,9 +431,9 @@ export default function PricingPage() {
                         type="button"
                         variant={tier.highlight ? "default" : "outline"}
                         className="w-full"
-                        onClick={handleUpgradeOrTopup}
+                        onClick={() => handleUpgradeOrTopup(tier.id === "pro" ? "pro_monthly" : "enterprise_pack")}
                       >
-                        {isAuthenticated ? `升级或充值 ${tier.name}` : `注册后升级 ${tier.name}`}
+                        {isAuthenticated ? `升级意图（${tier.name}）` : `注册后查看 ${tier.name} 升级方案`}
                       </Button>
                     )}
                   </div>
@@ -452,13 +452,13 @@ export default function PricingPage() {
                 <h3 className="text-sm font-semibold">Starter Token Top-Up · 按需增量加油包</h3>
               </div>
               <p className="text-xs text-muted-foreground">
-                $5 USD 即时充入 <span className="font-mono font-medium tabular-nums">100,000 Tokens</span>，
+                $5 USD，付款确认后到账 <span className="font-mono font-medium tabular-nums">100,000 Tokens</span>，
                 保留当前套餐等级（Free / Pro / Enterprise）与现有 RPM 限流上限，适合流量峰值弹性扩容。
               </p>
             </div>
-            <Button type="button" variant="outline" className="shrink-0" onClick={handleUpgradeOrTopup}>
+            <Button type="button" variant="outline" className="shrink-0" onClick={() => handleUpgradeOrTopup("topup_100k")}>
               <Database aria-hidden="true" className="size-3.5" />
-              <span>{isAuthenticated ? "购买 Token 充值包" : "登录后购买充值包"}</span>
+              <span>{isAuthenticated ? "Token 充值意图" : "登录后查看充值方案"}</span>
             </Button>
           </Card>
         </section>

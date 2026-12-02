@@ -18,9 +18,12 @@ use ai_core::{
 use ai_db::PgPool;
 use serde::Serialize;
 use std::{
+    cell::RefCell,
     env, fmt,
     net::{IpAddr, Ipv4Addr},
+    str::FromStr,
     sync::Arc,
+    time::{Duration, Instant},
 };
 
 const DEFAULT_CORS_ORIGINS: [&str; 4] = [
@@ -37,13 +40,72 @@ fn env_non_empty(key: &str) -> Option<String> {
         .filter(|value| !value.is_empty())
 }
 
+pub(crate) struct ConfigEnv<F> {
+    pub(crate) lookup: F,
+    pub(crate) errors: RefCell<Vec<String>>,
+}
+
+impl<F: Fn(&str) -> Result<String, env::VarError>> ConfigEnv<F> {
+    pub(crate) fn value(&self, name: &str) -> Option<String> {
+        self.raw_value(name).filter(|raw| !raw.is_empty())
+    }
+
+    fn raw_value(&self, name: &str) -> Option<String> {
+        match (self.lookup)(name) {
+            Ok(raw) => Some(raw.trim().to_owned()),
+            Err(env::VarError::NotPresent) => None,
+            Err(env::VarError::NotUnicode(_)) => {
+                self.errors
+                    .borrow_mut()
+                    .push(format!("{name} must be valid Unicode"));
+                None
+            }
+        }
+    }
+
+    pub(crate) fn parse_with<T>(
+        &self,
+        name: &str,
+        parse: impl FnOnce(&str) -> Option<T>,
+    ) -> Option<T> {
+        let raw = self.value(name)?;
+        let parsed = parse(&raw);
+        if parsed.is_none() {
+            self.errors
+                .borrow_mut()
+                .push(format!("{name} has an invalid or out-of-range value"));
+        }
+        parsed
+    }
+
+    pub(crate) fn parse<T: FromStr>(
+        &self,
+        name: &str,
+        valid: impl FnOnce(&T) -> bool,
+    ) -> Option<T> {
+        self.parse_with(name, |raw| raw.parse().ok().filter(valid))
+    }
+
+    fn boolean(&self, name: &str) -> Option<bool> {
+        self.parse_with(name, |raw| match raw.to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" => Some(true),
+            "0" | "false" | "no" => Some(false),
+            _ => None,
+        })
+    }
+}
+
+pub(crate) fn positive_timeout(duration: Duration) -> bool {
+    !duration.is_zero() && Instant::now().checked_add(duration).is_some()
+}
+
 fn parse_cors_origins(raw: Option<String>) -> Vec<String> {
     let origins: Vec<String> = raw
         .into_iter()
         .flat_map(|value| {
             value
                 .split(',')
-                .map(|origin| origin.trim().trim_end_matches('/').to_string())
+                .map(|origin| origin.trim().to_string())
                 .filter(|origin| !origin.is_empty())
                 .collect::<Vec<_>>()
         })
@@ -100,34 +162,22 @@ impl fmt::Debug for EmbeddingConfig {
 }
 
 impl EmbeddingConfig {
-    pub fn from_env() -> Self {
-        let provider = env_non_empty("EMBEDDING_PROVIDER");
-        let api_base = env_non_empty("EMBEDDING_API_BASE");
-        let api_key = env_non_empty("EMBEDDING_API_KEY");
-        let model = env_non_empty("EMBEDDING_MODEL");
-        let dimensions = env_non_empty("EMBEDDING_DIMENSIONS").and_then(|raw| {
-            raw.parse::<usize>().ok().filter(|&d| d > 0).or_else(|| {
-                tracing::warn!(dimensions = %raw, "Invalid EMBEDDING_DIMENSIONS; using provider default");
-                None
-            })
-        });
-        let batch_size = env_non_empty("EMBEDDING_BATCH_SIZE")
-            .and_then(|raw| raw.parse::<usize>().ok())
-            .filter(|&n| n > 0)
-            .unwrap_or(ai_core::embedding_pipeline::DEFAULT_EMBEDDING_BATCH_SIZE);
-        let max_concurrency = env_non_empty("EMBEDDING_MAX_CONCURRENCY")
-            .and_then(|raw| raw.parse::<usize>().ok())
-            .filter(|&n| n > 0)
-            .unwrap_or(ai_core::embedding_pipeline::DEFAULT_EMBEDDING_MAX_CONCURRENCY);
-
+    fn from_lookup(env: &ConfigEnv<impl Fn(&str) -> Result<String, env::VarError>>) -> Self {
+        let defaults = Self::default();
         Self {
-            provider,
-            api_base,
-            api_key,
-            model,
-            dimensions,
-            batch_size,
-            max_concurrency,
+            provider: env.value("EMBEDDING_PROVIDER"),
+            api_base: env.value("EMBEDDING_API_BASE"),
+            api_key: env.value("EMBEDDING_API_KEY"),
+            model: env.value("EMBEDDING_MODEL"),
+            dimensions: env.parse("EMBEDDING_DIMENSIONS", |dims| (1..=16_000).contains(dims)),
+            batch_size: env
+                .parse("EMBEDDING_BATCH_SIZE", |&size| size > 0)
+                .unwrap_or(defaults.batch_size),
+            max_concurrency: env
+                .parse("EMBEDDING_MAX_CONCURRENCY", |permits| {
+                    (1..=tokio::sync::Semaphore::MAX_PERMITS).contains(permits)
+                })
+                .unwrap_or(defaults.max_concurrency),
         }
     }
 }
@@ -181,14 +231,15 @@ impl Default for BillingConfig {
 }
 
 impl BillingConfig {
-    pub fn from_env() -> Self {
+    fn from_lookup(env: &ConfigEnv<impl Fn(&str) -> Result<String, env::VarError>>) -> Self {
         Self {
-            webhook_secret: env::var("BILLING_WEBHOOK_SECRET")
+            webhook_secret: (env.lookup)("BILLING_WEBHOOK_SECRET")
                 .ok()
                 .filter(|secret| !secret.is_empty()),
-            webhook_tolerance_secs: env_non_empty("BILLING_WEBHOOK_TOLERANCE_SECS")
-                .and_then(|raw| raw.parse::<u64>().ok())
-                .filter(|&secs| secs > 0)
+            webhook_tolerance_secs: env
+                .parse("BILLING_WEBHOOK_TOLERANCE_SECS", |&secs| {
+                    secs > 0 && i64::try_from(secs).is_ok()
+                })
                 .unwrap_or(DEFAULT_BILLING_WEBHOOK_TOLERANCE_SECS),
         }
     }
@@ -294,26 +345,28 @@ impl Default for SemanticCacheConfig {
 }
 
 impl SemanticCacheConfig {
-    pub fn from_env() -> Self {
+    fn from_lookup(env: &ConfigEnv<impl Fn(&str) -> Result<String, env::VarError>>) -> Self {
         let defaults = Self::default();
         Self {
-            enabled: env_non_empty("SEMANTIC_CACHE_ENABLED")
-                .map(|raw| !matches!(raw.to_ascii_lowercase().as_str(), "0" | "false" | "no"))
+            enabled: env
+                .boolean("SEMANTIC_CACHE_ENABLED")
                 .unwrap_or(defaults.enabled),
-            similarity_threshold: env_non_empty("SEMANTIC_CACHE_SIMILARITY")
-                .and_then(|raw| raw.parse::<f32>().ok())
-                .filter(|value| value.is_finite())
-                .unwrap_or(defaults.similarity_threshold)
-                .clamp(ai_db::MIN_SEMANTIC_CACHE_SIMILARITY, 1.0),
-            ttl_secs: env_non_empty("SEMANTIC_CACHE_TTL_SECS")
-                .and_then(|raw| raw.parse::<i64>().ok())
-                .unwrap_or(defaults.ttl_secs)
-                .clamp(1, ai_db::MAX_SEMANTIC_CACHE_TTL_SECS),
+            similarity_threshold: env
+                .parse("SEMANTIC_CACHE_SIMILARITY", |value| {
+                    (ai_db::MIN_SEMANTIC_CACHE_SIMILARITY..=1.0).contains(value)
+                })
+                .unwrap_or(defaults.similarity_threshold),
+            ttl_secs: env
+                .parse("SEMANTIC_CACHE_TTL_SECS", |secs| {
+                    (1..=ai_db::MAX_SEMANTIC_CACHE_TTL_SECS).contains(secs)
+                })
+                .unwrap_or(defaults.ttl_secs),
         }
     }
 }
 
 pub struct AppConfig {
+    pub(crate) config_errors: Vec<String>,
     pub app_env: String,
     pub host: IpAddr,
     pub port: u16,
@@ -406,23 +459,26 @@ impl fmt::Display for StartupConfigError {
 
 impl std::error::Error for StartupConfigError {}
 
-fn validate_production_cors_origin(origin: &str) -> Result<(), String> {
+pub(crate) fn canonical_cors_origin(origin: &str, production: bool) -> Result<String, String> {
+    let origin = origin.trim();
     if origin.contains('*') {
-        return Err(format!(
-            "wildcard origin '{origin}' is forbidden in production"
-        ));
+        return Err(format!("wildcard origin '{origin}' is forbidden"));
     }
     let uri: axum::http::Uri = origin
         .parse()
         .map_err(|err| format!("invalid origin '{origin}': {err}"))?;
-    if !matches!(uri.scheme_str(), Some("http" | "https")) {
-        return Err(format!(
-            "origin '{origin}' must use http:// or https:// scheme in production"
-        ));
+    if production && uri.scheme_str() != Some("https") {
+        return Err(format!("origin '{origin}' must use https:// in production"));
     }
-    if uri.query().is_some() || (!uri.path().is_empty() && uri.path() != "/") {
+    if !matches!(uri.scheme_str(), Some("http" | "https")) {
+        return Err(format!("origin '{origin}' must use http:// or https://"));
+    }
+    if origin.contains('#')
+        || uri.query().is_some()
+        || (!uri.path().is_empty() && uri.path() != "/")
+    {
         return Err(format!(
-            "origin '{origin}' must not include a path or query string"
+            "origin '{origin}' must not include a path, query or fragment"
         ));
     }
     let Some(authority) = uri.authority() else {
@@ -431,56 +487,54 @@ fn validate_production_cors_origin(origin: &str) -> Result<(), String> {
     if authority.as_str().contains('@') {
         return Err(format!("origin '{origin}' must not contain userinfo"));
     }
-    let host = authority
-        .host()
-        .trim_start_matches('[')
-        .trim_end_matches(']');
-    if host.is_empty() {
-        return Err(format!("origin '{origin}' is missing a hostname"));
+    let url = url::Url::parse(origin).map_err(|err| format!("invalid origin '{origin}': {err}"))?;
+    if production {
+        let ip = match url.host() {
+            Some(url::Host::Domain(host)) => {
+                let host = host.trim_end_matches('.');
+                if host == "localhost" || host.ends_with(".localhost") {
+                    return Err(format!(
+                        "loopback origin '{origin}' is forbidden in production"
+                    ));
+                }
+                None
+            }
+            Some(url::Host::Ipv4(ip)) => Some(IpAddr::V4(ip)),
+            Some(url::Host::Ipv6(ip)) => Some(IpAddr::V6(ip).to_canonical()),
+            None => return Err(format!("origin '{origin}' is missing a hostname")),
+        };
+        if ip.is_some_and(|ip| ip.is_loopback() || ip.is_unspecified()) {
+            return Err(format!(
+                "loopback/unspecified IP origin '{origin}' is forbidden in production"
+            ));
+        }
     }
-    if host.eq_ignore_ascii_case("localhost") || host.to_ascii_lowercase().ends_with(".localhost") {
-        return Err(format!(
-            "loopback origin '{origin}' is forbidden in production"
-        ));
-    }
-    if let Ok(ip) = host.parse::<IpAddr>()
-        && (ip.is_loopback() || ip.is_unspecified())
-    {
-        return Err(format!(
-            "loopback/unspecified IP origin '{origin}' is forbidden in production"
-        ));
-    }
-    Ok(())
+    Ok(url.origin().ascii_serialization())
 }
 
 impl AppConfig {
     pub fn from_env() -> Self {
-        let app_env = env_non_empty("APP_ENV").unwrap_or_else(|| "development".to_string());
-        let host = match env_non_empty("HOST") {
-            Some(raw) => match raw.parse::<IpAddr>() {
-                Ok(addr) => addr,
-                Err(_) => {
-                    tracing::warn!(host = %raw, "Invalid HOST value, falling back to 127.0.0.1");
-                    IpAddr::V4(Ipv4Addr::LOCALHOST)
-                }
-            },
-            None => IpAddr::V4(Ipv4Addr::LOCALHOST),
+        Self::from_lookup(|name| env::var(name))
+    }
+
+    fn from_lookup(lookup: impl Fn(&str) -> Result<String, env::VarError>) -> Self {
+        let env = ConfigEnv {
+            lookup,
+            errors: RefCell::default(),
         };
-        let port = match env_non_empty("PORT") {
-            Some(raw) => match raw.parse::<u16>() {
-                Ok(p) => p,
-                Err(_) => {
-                    tracing::warn!(port = %raw, "Invalid PORT value, falling back to 3000");
-                    3000
-                }
-            },
-            None => 3000,
-        };
-        let run_migrations = env_non_empty("RUN_MIGRATIONS")
-            .map(|v| !matches!(v.to_ascii_lowercase().as_str(), "0" | "false" | "no"))
-            .unwrap_or(true);
-        let shutdown_drain_timeout_secs = env_non_empty("SHUTDOWN_DRAIN_TIMEOUT_SECS")
-            .and_then(|raw| raw.parse::<u64>().ok())
+        let env_non_empty = |name| env.value(name);
+        let app_env = env
+            .raw_value("APP_ENV")
+            .unwrap_or_else(|| "development".to_string());
+        let host = env
+            .parse("HOST", |_: &IpAddr| true)
+            .unwrap_or(Ipv4Addr::LOCALHOST.into());
+        let port = env.parse("PORT", |&port| port > 0).unwrap_or(3000);
+        let run_migrations = env.boolean("RUN_MIGRATIONS").unwrap_or(true);
+        let shutdown_drain_timeout_secs = env
+            .parse("SHUTDOWN_DRAIN_TIMEOUT_SECS", |&secs| {
+                positive_timeout(Duration::from_secs(secs))
+            })
             .unwrap_or(DEFAULT_SHUTDOWN_DRAIN_TIMEOUT_SECS);
         let cors_allow_origins = parse_cors_origins(env_non_empty("CORS_ALLOW_ORIGINS"));
         let llm_api_base = env_non_empty("LLM_API_BASE")
@@ -492,17 +546,16 @@ impl AppConfig {
         let llm_reasoning_api_key = env_non_empty("LLM_REASONING_API_KEY");
         let mcp_auth_token = env_non_empty("MCP_AUTH_TOKEN");
         let jwt_secret = env_non_empty("JWT_SECRET");
-        let jwt_ttl_secs = env_non_empty("JWT_TTL_SECS")
-            .and_then(|raw| raw.parse::<u64>().ok())
-            .filter(|&secs| secs > 0)
+        let jwt_ttl_secs = env
+            .parse("JWT_TTL_SECS", |&secs| {
+                secs > 0 && i64::try_from(secs).is_ok()
+            })
             .unwrap_or(DEFAULT_JWT_TTL_SECS);
         let is_prod = app_env.eq_ignore_ascii_case("production");
-        let auth_required = env_non_empty("AUTH_REQUIRED")
-            .map(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
-            .unwrap_or(is_prod);
-        let embedding = EmbeddingConfig::from_env();
+        let auth_required = env.boolean("AUTH_REQUIRED").unwrap_or(is_prod);
+        let embedding = EmbeddingConfig::from_lookup(&env);
         let reranker = RerankerConfig::from_env();
-        let database_url = env_non_empty("DATABASE_URL").expect("DATABASE_URL must be set");
+        let database_url = env_non_empty("DATABASE_URL").unwrap_or_default();
 
         Self {
             app_env,
@@ -522,12 +575,13 @@ impl AppConfig {
             jwt_ttl_secs,
             auth_required,
             embedding,
-            semantic_cache: SemanticCacheConfig::from_env(),
+            semantic_cache: SemanticCacheConfig::from_lookup(&env),
             reranker,
-            rate_limit: RateLimitConfig::from_env(),
-            billing: BillingConfig::from_env(),
+            rate_limit: RateLimitConfig::from_lookup(&env),
+            billing: BillingConfig::from_lookup(&env),
             telemetry: TelemetryConfig::from_env(),
             database_url,
+            config_errors: env.errors.into_inner(),
         }
     }
 
@@ -563,7 +617,13 @@ impl AppConfig {
 
     /// Enforce startup invariants across environments, failing closed under `APP_ENV=production`.
     pub fn validate_for_startup(&self) -> Result<(), StartupConfigError> {
-        let mut violations = Vec::new();
+        let mut violations = self.config_errors.clone();
+        if !matches!(
+            self.app_env.to_ascii_lowercase().as_str(),
+            "development" | "test" | "production"
+        ) {
+            violations.push("APP_ENV must be development, test, or production".to_string());
+        }
 
         if self.database_url.trim().is_empty() {
             violations.push("DATABASE_URL must be set and non-empty".to_string());
@@ -575,10 +635,8 @@ impl AppConfig {
             violations.push("JWT_TTL_SECS must be greater than 0".to_string());
         }
         for origin in &self.cors_allow_origins {
-            if origin.parse::<axum::http::HeaderValue>().is_err() {
-                violations.push(format!(
-                    "CORS_ALLOW_ORIGINS contains invalid HTTP header value: '{origin}'"
-                ));
+            if let Err(reason) = canonical_cors_origin(origin, self.is_production()) {
+                violations.push(format!("CORS_ALLOW_ORIGINS violation: {reason}"));
             }
         }
         if let Some(endpoint) = self
@@ -633,12 +691,25 @@ impl AppConfig {
                     "CORS_ALLOW_ORIGINS must specify explicit allowed origins in production"
                         .to_string(),
                 );
-            } else {
-                for origin in &self.cors_allow_origins {
-                    if let Err(reason) = validate_production_cors_origin(origin) {
-                        violations.push(format!("CORS_ALLOW_ORIGINS violation: {reason}"));
-                    }
-                }
+            }
+
+            if !matches!(
+                self.embedding
+                    .provider
+                    .as_deref()
+                    .map(str::to_ascii_lowercase)
+                    .as_deref(),
+                Some("ollama" | "mock")
+            ) && self
+                .embedding
+                .api_key
+                .as_deref()
+                .is_none_or(|key| key.trim().is_empty())
+            {
+                violations.push(
+                    "EMBEDDING_API_KEY must be configured for OpenAI embeddings in production"
+                        .to_string(),
+                );
             }
 
             if self.llm_api_key.trim().is_empty() {
@@ -707,6 +778,8 @@ pub struct AppState {
     pub db: PgPool,
     pub semantic_cache: ai_db::SemanticCacheRepository,
     pub analytics: ai_db::AnalyticsRepository,
+    pub(crate) usage_recorder: crate::analytics::UsageRecorder,
+    pub(crate) background_tasks: tokio_util::task::TaskTracker,
     models: Arc<ModelsInfo>,
     custom_hybrid_search: bool,
     custom_agent_tools: bool,
@@ -926,6 +999,10 @@ impl AppState {
             mcp_server,
             semantic_cache: ai_db::SemanticCacheRepository::new(db.clone()),
             analytics: ai_db::AnalyticsRepository::new(db.clone()),
+            usage_recorder: crate::analytics::UsageRecorder::new(ai_db::AnalyticsRepository::new(
+                db.clone(),
+            )),
+            background_tasks: Default::default(),
             db,
             models: Arc::new(models),
             custom_hybrid_search: false,
@@ -976,6 +1053,10 @@ impl AppState {
             mcp_server,
             semantic_cache: ai_db::SemanticCacheRepository::new(db.clone()),
             analytics: ai_db::AnalyticsRepository::new(db.clone()),
+            usage_recorder: crate::analytics::UsageRecorder::new(ai_db::AnalyticsRepository::new(
+                db.clone(),
+            )),
+            background_tasks: Default::default(),
             db,
             models: Arc::new(models_info),
             custom_hybrid_search: false,
@@ -1135,7 +1216,7 @@ mod tests {
             parse_cors_origins(Some(
                 " http://localhost:3001/ , , https://app.example.com/ ".to_string()
             )),
-            vec!["http://localhost:3001", "https://app.example.com"]
+            vec!["http://localhost:3001/", "https://app.example.com/"]
         );
     }
 
@@ -1187,6 +1268,7 @@ mod tests {
                 ..TelemetryConfig::default()
             },
             database_url: "postgres://user:dbpass@localhost:5432/db".to_string(),
+            config_errors: Vec::new(),
         };
         let rendered = format!("{cfg:?}");
         assert!(!rendered.contains("sk-super-secret"));
@@ -1287,6 +1369,7 @@ mod tests {
                 billing: crate::state::BillingConfig::default(),
                 telemetry: crate::telemetry::TelemetryConfig::default(),
                 database_url: String::new(),
+                config_errors: Vec::new(),
             },
             db,
         );
@@ -1359,6 +1442,7 @@ mod tests {
                 billing: crate::state::BillingConfig::default(),
                 telemetry: crate::telemetry::TelemetryConfig::default(),
                 database_url: String::new(),
+                config_errors: Vec::new(),
             },
             db,
         );
@@ -1396,7 +1480,10 @@ mod tests {
             jwt_secret: Some("prod-jwt-secret-key-at-least-32-bytes-long".to_string()),
             jwt_ttl_secs: 3600,
             auth_required: true,
-            embedding: EmbeddingConfig::default(),
+            embedding: EmbeddingConfig {
+                api_key: Some("sk-prod-embedding".to_string()),
+                ..EmbeddingConfig::default()
+            },
             semantic_cache: SemanticCacheConfig::default(),
             reranker: RerankerConfig::default(),
             rate_limit: RateLimitConfig::default(),
@@ -1406,6 +1493,7 @@ mod tests {
             },
             telemetry: TelemetryConfig::default(),
             database_url: "postgres://ai_saas:secret@postgres:5432/ai_saas".to_string(),
+            config_errors: Vec::new(),
         }
     }
 
@@ -1425,6 +1513,57 @@ mod tests {
 
         let prod_cfg = valid_prod_config();
         assert!(prod_cfg.validate_for_startup().is_ok());
+    }
+
+    #[test]
+    fn startup_validation_rejects_malformed_explicit_env() {
+        for (name, value) in [
+            ("APP_ENV", "prodution"),
+            ("APP_ENV", " "),
+            ("HOST", "not-an-ip"),
+            ("PORT", "abc"),
+            ("PORT", "0"),
+            ("JWT_TTL_SECS", "0"),
+            ("SHUTDOWN_DRAIN_TIMEOUT_SECS", "0"),
+            ("BILLING_WEBHOOK_TOLERANCE_SECS", "-1"),
+            ("RATE_LIMIT_BACKEND", "typo"),
+            ("RATE_LIMIT_FAILURE_POLICY", "typo"),
+            ("RATE_LIMIT_WINDOW_SECS", "0"),
+            ("REDIS_CONNECT_TIMEOUT_MS", "0"),
+            ("REDIS_RESPONSE_TIMEOUT_MS", "nope"),
+            ("REDIS_RETRIES", "-1"),
+            ("SEMANTIC_CACHE_ENABLED", "maybe"),
+            ("SEMANTIC_CACHE_SIMILARITY", "NaN"),
+            ("SEMANTIC_CACHE_TTL_SECS", "0"),
+            ("EMBEDDING_DIMENSIONS", "0"),
+            ("EMBEDDING_BATCH_SIZE", "0"),
+            ("EMBEDDING_MAX_CONCURRENCY", "0"),
+        ] {
+            let config = AppConfig::from_lookup(|key| match key {
+                key if key == name => Ok(value.into()),
+                "DATABASE_URL" => Ok("postgres://db/example".into()),
+                _ => Err(env::VarError::NotPresent),
+            });
+            let error = config.validate_for_startup().unwrap_err().to_string();
+            assert!(error.contains(name), "{name}={value:?}: {error}");
+        }
+    }
+
+    #[test]
+    fn production_requires_openai_embedding_key_even_without_cache() {
+        let mut config = valid_prod_config();
+        config.semantic_cache.enabled = false;
+        for provider in [None, Some("openai".into())] {
+            config.embedding.provider = provider;
+            config.embedding.api_key = Some("   ".into());
+            let error = config.validate_for_startup().unwrap_err().to_string();
+            assert!(error.contains("EMBEDDING_API_KEY"));
+        }
+        for provider in ["ollama", "mock"] {
+            config.embedding.provider = Some(provider.into());
+            config.embedding.api_key = None;
+            assert!(config.validate_for_startup().is_ok());
+        }
     }
 
     #[test]
@@ -1477,15 +1616,15 @@ mod tests {
             "wildcard origin",
         );
         assert_fails(
-            |c| c.cors_allow_origins = vec!["http://localhost:3000".to_string()],
+            |c| c.cors_allow_origins = vec!["https://localhost:3000".to_string()],
             "loopback origin",
         );
         assert_fails(
-            |c| c.cors_allow_origins = vec!["http://127.0.0.1:3000".to_string()],
+            |c| c.cors_allow_origins = vec!["https://127.0.0.1:3000".to_string()],
             "loopback/unspecified IP origin",
         );
         assert_fails(
-            |c| c.cors_allow_origins = vec!["http://[::1]:3000".to_string()],
+            |c| c.cors_allow_origins = vec!["https://[::1]:3000".to_string()],
             "loopback/unspecified IP origin",
         );
         assert_fails(
@@ -1493,6 +1632,20 @@ mod tests {
             "must not include a path",
         );
         assert_fails(|c| c.llm_api_key.clear(), "LLM_API_KEY");
+        for origin in [
+            "http://app.example.com",
+            "https://a.localhost.",
+            "https://0.0.0.0",
+            "https://[::]",
+            "https://[::ffff:127.0.0.1]",
+            "https://[::ffff:0.0.0.0]",
+            "https://user@app.example.com",
+            "https://app.example.com?query",
+        ] {
+            let mut config = valid_prod_config();
+            config.cors_allow_origins = vec![origin.into()];
+            assert!(config.validate_for_startup().is_err(), "{origin}");
+        }
         assert_fails(|c| c.mcp_auth_token = None, "MCP_AUTH_TOKEN");
         assert_fails(
             |c| c.mcp_auth_token = Some("   ".to_string()),

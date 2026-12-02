@@ -5,6 +5,10 @@ edition.workspace = true
 
 [dependencies]
 tokio.workspace = true
+tokio-util = { version = "0.7", features = ["rt"] }
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["service", "tokio"] }
+url = "2"
 serde.workspace = true
 serde_json.workspace = true
 tracing.workspace = true

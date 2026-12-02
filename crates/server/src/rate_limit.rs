@@ -1,7 +1,7 @@
 use crate::{
     auth::TenantContext,
     error::{AppError, AppResult},
-    state::AppState,
+    state::{AppState, ConfigEnv, positive_timeout},
 };
 use ai_core::{
     InMemoryRateLimiter, RateLimitDecision, RateLimitError, RateLimitFailurePolicy, RateLimiter,
@@ -120,44 +120,49 @@ impl fmt::Debug for RateLimitConfig {
 }
 
 impl RateLimitConfig {
-    pub fn from_env() -> Self {
-        Self::from_lookup(|name| env::var(name).ok())
-    }
-
-    fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Self {
-        let value = |name| {
-            lookup(name)
-                .map(|raw| raw.trim().to_string())
-                .filter(|raw| !raw.is_empty())
-        };
+    pub(crate) fn from_lookup(
+        env: &ConfigEnv<impl Fn(&str) -> Result<String, env::VarError>>,
+    ) -> Self {
         let defaults = Self::default();
+        let timeout = |name, default| {
+            env.parse(name, |&millis| {
+                positive_timeout(Duration::from_millis(millis))
+            })
+            .unwrap_or(default)
+        };
         Self {
-            backend: value("RATE_LIMIT_BACKEND")
-                .as_deref()
-                .and_then(RateLimitBackend::parse_str)
+            backend: env
+                .parse_with("RATE_LIMIT_BACKEND", RateLimitBackend::parse_str)
                 .unwrap_or(defaults.backend),
-            redis_url: value("REDIS_URL"),
-            failure_policy: value("RATE_LIMIT_FAILURE_POLICY")
-                .as_deref()
-                .and_then(RateLimitFailurePolicy::parse_str)
+            redis_url: env.value("REDIS_URL"),
+            failure_policy: env
+                .parse_with(
+                    "RATE_LIMIT_FAILURE_POLICY",
+                    RateLimitFailurePolicy::parse_str,
+                )
                 .unwrap_or(defaults.failure_policy),
-            connect_timeout_ms: value("REDIS_CONNECT_TIMEOUT_MS")
-                .and_then(|raw| raw.parse().ok())
-                .filter(|&timeout| timeout > 0)
-                .unwrap_or(defaults.connect_timeout_ms),
-            response_timeout_ms: value("REDIS_RESPONSE_TIMEOUT_MS")
-                .and_then(|raw| raw.parse().ok())
-                .filter(|&timeout| timeout > 0)
-                .unwrap_or(defaults.response_timeout_ms),
-            retries: value("REDIS_RETRIES")
-                .and_then(|raw| raw.parse().ok())
+            connect_timeout_ms: timeout("REDIS_CONNECT_TIMEOUT_MS", defaults.connect_timeout_ms),
+            response_timeout_ms: timeout("REDIS_RESPONSE_TIMEOUT_MS", defaults.response_timeout_ms),
+            retries: env
+                .parse("REDIS_RETRIES", |&retries| u32::try_from(retries).is_ok())
                 .unwrap_or(defaults.retries),
-            key_prefix: value("RATE_LIMIT_KEY_PREFIX").unwrap_or(defaults.key_prefix),
-            window_secs: value("RATE_LIMIT_WINDOW_SECS")
-                .and_then(|raw| raw.parse().ok())
-                .filter(|&window| window > 0)
+            key_prefix: env
+                .value("RATE_LIMIT_KEY_PREFIX")
+                .unwrap_or(defaults.key_prefix),
+            window_secs: env
+                .parse("RATE_LIMIT_WINDOW_SECS", |&secs| {
+                    secs > 0 && u128::from(secs) * 1000 <= MAX_LUA_INTEGER
+                })
                 .unwrap_or(defaults.window_secs),
         }
+    }
+
+    #[cfg(test)]
+    fn test_from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Self {
+        Self::from_lookup(&ConfigEnv {
+            lookup: |name: &str| lookup(name).ok_or(env::VarError::NotPresent),
+            errors: Default::default(),
+        })
     }
 }
 
@@ -401,7 +406,7 @@ mod tests {
             ("RATE_LIMIT_WINDOW_SECS", " 45 "),
         ]);
         let config =
-            RateLimitConfig::from_lookup(|name| values.get(name).map(|raw| raw.to_string()));
+            RateLimitConfig::test_from_lookup(|name| values.get(name).map(|raw| raw.to_string()));
         assert_eq!(config.backend, RateLimitBackend::Redis);
         assert_eq!(config.redis_url.as_deref(), Some(values["REDIS_URL"]));
         assert_eq!(config.failure_policy, FailClosed);
@@ -412,7 +417,7 @@ mod tests {
         assert_eq!(config.window_secs, 45);
         assert_eq!(RateLimitConfig::default().window_secs, 60);
         for invalid in ["0", "-1", "not-a-number", ""] {
-            let config = RateLimitConfig::from_lookup(|name| {
+            let config = RateLimitConfig::test_from_lookup(|name| {
                 (name == "RATE_LIMIT_WINDOW_SECS").then(|| invalid.to_string())
             });
             assert_eq!(config.window_secs, 60);
@@ -426,7 +431,7 @@ mod tests {
 
     #[test]
     fn automatic_backend_selection_respects_redis_url_and_memory_override() {
-        let mut config = RateLimitConfig::from_lookup(|_| Some(" ".to_string()));
+        let mut config = RateLimitConfig::test_from_lookup(|_| Some(" ".to_string()));
         assert_eq!(config.backend, RateLimitBackend::Auto);
         assert_eq!(config.failure_policy, FallbackLocal);
         assert_eq!(config.connect_timeout_ms, 1500);

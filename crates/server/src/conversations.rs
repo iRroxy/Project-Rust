@@ -24,7 +24,7 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::convert::Infallible;
+use std::{convert::Infallible, time::Instant};
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use tracing::Instrument as _;
@@ -172,7 +172,7 @@ async fn prepare_chat<'request>(
             .map(|message| count_tokens(&message.content))
             .sum::<i64>();
     let guard = TokenReservationGuard::reserve(
-        state.db.clone(),
+        state,
         ctx,
         estimate_chat_reserve(input_tokens),
         Uuid::new_v4().to_string(),
@@ -240,6 +240,7 @@ pub async fn chat(
     Path(id): Path<Uuid>,
     Json(payload): Json<ConversationChatRequest>,
 ) -> AppResult<Json<Message>> {
+    let started = Instant::now();
     let endpoint = LlmEndpoint::ConversationChat;
     let PreparedChat {
         selection,
@@ -251,6 +252,10 @@ pub async fn chat(
     let prompt = payload.prompt.trim();
     let history_messages = history_to_chat_messages(&history);
 
+    let usage = crate::analytics::Usage::start_at(&state, &ctx, endpoint, selection, started);
+    let metrics = state.start_llm_request(endpoint, selection);
+    let mut input_tokens = 0;
+    let mut output_tokens = 0;
     let reply_result: AppResult<_> = async {
         let system_prompt;
         let (messages, packet) = if payload.use_rag {
@@ -270,47 +275,37 @@ pub async fn chat(
         } else {
             (history_messages, None)
         };
-        let input_tokens = count_chat_input(&messages);
-        let usage = crate::analytics::Usage::start(&state, &ctx, endpoint, selection);
-        let metrics = state.start_llm_request(endpoint, selection);
-        let reply = match state.llm.chat_completion(&messages, selection).await {
-            Ok(reply) => reply,
-            Err(error) => {
-                metrics.finish(LlmOutcome::Error, input_tokens, 0);
-                usage
-                    .record(&state, LlmOutcome::Error, input_tokens, 0)
-                    .await;
-                return Err(error.into());
-            }
-        };
-        let output_tokens = count_tokens(&reply);
-        metrics.finish(LlmOutcome::Ok, input_tokens, output_tokens);
-        usage
-            .record(&state, LlmOutcome::Ok, input_tokens, output_tokens)
-            .await;
+        input_tokens = count_chat_input(&messages);
+        let reply = state.llm.chat_completion(&messages, selection).await?;
+        output_tokens = count_tokens(&reply);
         let (saved, _) = save_assistant_reply(&state, id, &reply, packet.as_ref()).await?;
-        Ok((saved, input_tokens, output_tokens))
+        Ok(saved)
     }
     .await;
-    let (saved, input_tokens, output_tokens) = match reply_result {
-        Ok(reply) => reply,
+    let result = match reply_result {
+        Ok(saved) => guard
+            .commit(
+                input_tokens.saturating_add(output_tokens),
+                json!({ "endpoint": endpoint.as_str(), "conversation_id": id,
+                "input_tokens": input_tokens, "output_tokens": output_tokens }),
+            )
+            .await
+            .map(|_| saved),
         Err(error) => {
             guard
                 .refund_best_effort(json!({ "reason": "chat_failed" }))
                 .await;
-            return Err(error);
+            Err(error)
         }
     };
-    guard
-        .commit(
-            input_tokens + output_tokens,
-            json!({
-                "endpoint": endpoint.as_str(), "conversation_id": id,
-                "input_tokens": input_tokens, "output_tokens": output_tokens,
-            }),
-        )
-        .await?;
-    Ok(Json(saved))
+    let outcome = if result.is_ok() {
+        LlmOutcome::Ok
+    } else {
+        LlmOutcome::Error
+    };
+    metrics.finish(outcome, input_tokens, output_tokens);
+    usage.record(&state, outcome, input_tokens, output_tokens);
+    Ok(Json(result?))
 }
 
 #[derive(Serialize, Deserialize)]
@@ -333,6 +328,7 @@ pub async fn chat_stream(
     Path(id): Path<Uuid>,
     Json(payload): Json<ConversationChatRequest>,
 ) -> AppResult<Response> {
+    let started = Instant::now();
     let endpoint = LlmEndpoint::ConversationChatStream;
     let PreparedChat {
         selection,
@@ -343,7 +339,7 @@ pub async fn chat_stream(
     } = prepare_chat(&state, &ctx, id, &payload, endpoint.as_str()).await?;
     let prompt = payload.prompt.trim();
     let history_messages = history_to_chat_messages(&history);
-    let mut usage = crate::analytics::Usage::start(&state, &ctx, endpoint, selection);
+    let mut usage = crate::analytics::Usage::start_at(&state, &ctx, endpoint, selection, started);
 
     let span = tracing::info_span!(
         "llm.stream",
@@ -370,6 +366,7 @@ pub async fn chat_stream(
     .await;
     let (cache_status, prepared) = match lookup {
         CacheLookupResult::Hit(hit) => {
+            usage.cache_status(CacheStatus::Hit);
             let packet = semantic_cache::cached_citations(&hit)?;
             let (saved, referenced_citations) =
                 match save_assistant_reply(&state, id, &hit.record.response_text, packet.as_ref())
@@ -382,20 +379,25 @@ pub async fn chat_stream(
                                 json!({ "reason": "assistant_message_save_failed" }),
                             )
                             .await;
+                        usage.record(&state, LlmOutcome::Error, 0, 0);
                         return Err(error);
                     }
                 };
             let saved_tokens = semantic_cache::saved_tokens(&hit);
-            guard
+            if let Err(error) = guard
                 .refund(json!({
                     "reason": "semantic_cache_hit", "endpoint": endpoint.as_str(),
                     "conversation_id": id, "saved_tokens": saved_tokens,
                 }))
-                .await?;
+                .await
+            {
+                usage.record(&state, LlmOutcome::Error, 0, 0);
+                return Err(error);
+            }
             state
                 .telemetry
                 .observe_semantic_cache(&span, endpoint, CacheStatus::Hit, saved_tokens);
-            usage.record_hit(&state, &hit).await;
+            usage.record_hit(&state, &hit);
             let done = StreamDone {
                 message_id: saved.id,
                 citations: packet
@@ -452,17 +454,20 @@ pub async fn chat_stream(
     let (citations_packet, stream, input_tokens, mut metrics) = match setup {
         Ok(setup) => setup,
         Err(error) => {
-            usage.record(&state, LlmOutcome::Error, 0, 0).await;
             guard
                 .refund_best_effort(json!({ "reason": "stream_setup_failed" }))
                 .await;
+            usage.record(&state, LlmOutcome::Error, 0, 0);
             return Err(error);
         }
     };
 
     let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(16);
 
+    let tasks = state.background_tasks.clone();
     let stream_task = async move {
+        let mut output_tokens = 0;
+        let mut outcome = LlmOutcome::Error;
         let reply_result: anyhow::Result<_> = async {
             let mut full_response = String::new();
             let streamed = async {
@@ -476,12 +481,8 @@ pub async fn chat_stream(
                 .await
             }
             .await;
-            let output_tokens = count_tokens(&full_response);
-            let outcome = LlmOutcome::from_stream(&streamed);
-            metrics.finish(outcome, input_tokens, output_tokens);
-            usage
-                .record(&state, outcome, input_tokens, output_tokens)
-                .await;
+            output_tokens = count_tokens(&full_response);
+            outcome = LlmOutcome::from_stream(&streamed);
             let completed = streamed?;
             if !completed {
                 if !full_response.is_empty() && !full_response.ends_with('\n') {
@@ -492,11 +493,11 @@ pub async fn chat_stream(
 
             let (saved, referenced_citations) =
                 save_assistant_reply(&state, id, &full_response, citations_packet.as_ref()).await?;
-            Ok((saved, referenced_citations, completed, output_tokens))
+            Ok((saved, referenced_citations, completed))
         }
         .await;
-        let result: anyhow::Result<()> = async {
-            let (saved, referenced_citations, completed, output_tokens) = match reply_result {
+        let result: anyhow::Result<Option<Event>> = async {
+            let (saved, referenced_citations, completed) = match reply_result {
                 Ok(reply) => reply,
                 Err(error) => {
                     guard
@@ -505,15 +506,9 @@ pub async fn chat_stream(
                     return Err(error);
                 }
             };
-            if !completed && output_tokens == 0 {
-                guard
-                    .refund(json!({ "reason": "client_disconnected_before_output" }))
-                    .await?;
-                return Ok(());
-            }
             guard
-                .commit(
-                    input_tokens + output_tokens,
+                .settle_stream(
+                    &Ok(completed), input_tokens, output_tokens,
                     json!({
                         "endpoint": endpoint.as_str(), "conversation_id": id, "interrupted": !completed,
                         "input_tokens": input_tokens, "output_tokens": output_tokens,
@@ -521,7 +516,7 @@ pub async fn chat_stream(
                 )
                 .await?;
             if !completed {
-                return Ok(());
+                return Ok(None);
             }
             semantic_cache::store_best_effort(
                 &state, prepared, &saved.content, citations_packet.as_ref(), input_tokens, output_tokens,
@@ -535,17 +530,27 @@ pub async fn chat_stream(
                 cache_hit: false,
                 saved_tokens: 0,
             })?;
-            let _ = tx.send(Ok(done)).await;
-            Ok(())
+            Ok(Some(done))
         }
         .await;
 
-        if let Err(error) = result {
-            tracing::error!(conversation_id = %id, error = ?error, "Streaming conversation failed");
-            send_reply_error(&tx).await;
+        if result.is_err() {
+            outcome = LlmOutcome::Error;
+        }
+        metrics.finish(outcome, input_tokens, output_tokens);
+        usage.record(&state, outcome, input_tokens, output_tokens);
+        match result {
+            Ok(Some(done)) => {
+                let _ = tx.send(Ok(done)).await;
+            }
+            Ok(None) => {}
+            Err(error) => {
+                tracing::error!(conversation_id = %id, error = ?error, "Streaming conversation failed");
+                send_reply_error(&tx).await;
+            }
         }
     };
-    tokio::spawn(stream_task.instrument(span));
+    tasks.spawn(stream_task.instrument(span));
 
     let sse = Sse::new(ReceiverStream::new(rx)).keep_alive(KeepAlive::default());
     Ok((semantic_cache::cache_headers(cache_status, None), sse).into_response())
@@ -588,6 +593,7 @@ mod tests {
             billing: crate::state::BillingConfig::default(),
             telemetry: crate::telemetry::TelemetryConfig::default(),
             database_url: String::new(),
+            config_errors: Vec::new(),
         };
         build_app(AppState::new(config, pool))
     }
@@ -727,6 +733,7 @@ mod tests {
             billing: crate::state::BillingConfig::default(),
             telemetry: crate::telemetry::TelemetryConfig::default(),
             database_url: String::new(),
+            config_errors: Vec::new(),
         };
         let app = build_app(AppState::new(config, pool.clone()));
 
@@ -977,7 +984,7 @@ mod tests {
             streaming_app(pool.clone(), FIRST_CHUNK, LAST_CHUNKS, Some(gate.clone())).await;
 
         tokio::time::timeout(Duration::from_secs(10), async {
-            let response = app.oneshot(stream_request(conv.id)).await.unwrap();
+            let response = app.clone().oneshot(stream_request(conv.id)).await.unwrap();
             let events = BodyDataStream::new(response.into_body()).eventsource();
             tokio::pin!(events);
             assert_eq!(events.next().await.unwrap().unwrap().event, "delta");
@@ -994,6 +1001,22 @@ mod tests {
         })
         .await
         .expect("failed persistence must terminate without a done event");
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/analytics/overview")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let usage: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(usage["total_requests"], 1);
+        assert_eq!(usage["successful_requests"], 0);
+        assert_eq!(usage["error_requests"], 1);
     }
 
     #[sqlx::test(migrations = "../../migrations")]
@@ -1213,6 +1236,7 @@ mod tests {
             billing: crate::state::BillingConfig::default(),
             telemetry: crate::telemetry::TelemetryConfig::default(),
             database_url: String::new(),
+            config_errors: Vec::new(),
         };
         ai_db::message::save_message(&pool, conv.id, "user", &" x".repeat(600), None)
             .await

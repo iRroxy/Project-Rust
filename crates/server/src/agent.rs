@@ -390,7 +390,7 @@ pub async fn agent_chat_stream(
     let endpoint = LlmEndpoint::AgentChatStream;
     let usage = crate::analytics::Usage::start(&state, &ctx, endpoint, selection);
     let guard = TokenReservationGuard::reserve(
-        state.db.clone(),
+        &state,
         &ctx,
         estimate_agent_reserve(count_agent_messages(&messages)),
         Uuid::new_v4().to_string(),
@@ -413,6 +413,7 @@ pub async fn agent_chat_stream(
     );
     let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(32);
 
+    let tasks = state.background_tasks.clone();
     let stream_task = async move {
         let model_sel = owned_model_selection.as_selection();
         if let Some(memory) = &memory {
@@ -455,9 +456,7 @@ pub async fn agent_chat_stream(
 
         let Some(loop_result) = loop_result else {
             metrics.finish(LlmOutcome::Interrupted, input_tokens, 0);
-            usage
-                .record(&state, LlmOutcome::Interrupted, input_tokens, 0)
-                .await;
+            usage.record(&state, LlmOutcome::Interrupted, input_tokens, 0);
             tracing::info!("Agent SSE client disconnected");
             guard
                 .refund_best_effort(json!({ "reason": "client_disconnected" }))
@@ -489,18 +488,14 @@ pub async fn agent_chat_stream(
                     && tx.send(Ok(delta_event)).await.is_err()
                 {
                     metrics.finish(LlmOutcome::Interrupted, input_tokens, output_tokens);
-                    usage
-                        .record(&state, LlmOutcome::Interrupted, input_tokens, output_tokens)
-                        .await;
+                    usage.record(&state, LlmOutcome::Interrupted, input_tokens, output_tokens);
                     guard
                         .refund_best_effort(json!({ "reason": "client_disconnected" }))
                         .await;
                     return;
                 }
                 metrics.finish(LlmOutcome::Ok, input_tokens, output_tokens);
-                usage
-                    .record(&state, LlmOutcome::Ok, input_tokens, output_tokens)
-                    .await;
+                usage.record(&state, LlmOutcome::Ok, input_tokens, output_tokens);
                 if let Some(memory) = &memory {
                     tokio::select! {
                         _ = tx.closed() => {},
@@ -528,9 +523,7 @@ pub async fn agent_chat_stream(
             }
             Err(err) => {
                 metrics.finish(LlmOutcome::Error, input_tokens, 0);
-                usage
-                    .record(&state, LlmOutcome::Error, input_tokens, 0)
-                    .await;
+                usage.record(&state, LlmOutcome::Error, input_tokens, 0);
                 let (code, message) = error_code_and_message(&err);
                 tracing::warn!(code, error = %message, "Agent execution loop terminated with error");
                 guard
@@ -548,7 +541,7 @@ pub async fn agent_chat_stream(
             }
         }
     };
-    tokio::spawn(stream_task.instrument(span));
+    tasks.spawn(stream_task.instrument(span));
 
     Ok(Sse::new(ReceiverStream::new(rx)).keep_alive(KeepAlive::default()))
 }
@@ -861,7 +854,7 @@ async fn create_reserved_run(
         revision: 0
     });
     let guard = TokenReservationGuard::reserve(
-        state.db.clone(),
+        state,
         ctx,
         estimate_agent_reserve(count_tokens(goal)),
         Uuid::new_v4().to_string(),
@@ -979,9 +972,7 @@ pub async fn start_agent_run(
         Ok(outcome) => outcome,
         Err(err) => {
             metrics.finish(LlmOutcome::Error, goal_tokens, 0);
-            usage
-                .record(&state, LlmOutcome::Error, goal_tokens, 0)
-                .await;
+            usage.record(&state, LlmOutcome::Error, goal_tokens, 0);
             record_start_failure(&state.db, tenant_id, run_rec.id, goal, &err.to_string()).await;
             guard
                 .refund_best_effort(json!({ "reason": "agent_plan_failed" }))
@@ -992,9 +983,7 @@ pub async fn start_agent_run(
     let (input_tokens, output_tokens) = count_run_tokens(goal_tokens, &outcome);
     let llm_outcome = plan_llm_outcome(&outcome.state);
     metrics.finish(llm_outcome, input_tokens, output_tokens);
-    usage
-        .record(&state, llm_outcome, input_tokens, output_tokens)
-        .await;
+    usage.record(&state, llm_outcome, input_tokens, output_tokens);
 
     if let Err(err) = persist_plan_outcome(&state.db, tenant_id, run_rec.id, &mut outcome).await {
         record_start_failure(
@@ -1063,6 +1052,7 @@ pub async fn start_agent_run_stream(
         agent.step_count = Empty,
     )
     .or_current();
+    let tasks = state.background_tasks.clone();
     let stream_task = async move {
         send_run_event(&tx, "run_started", json!({ "run_id": run_rec.id }));
         let engine = PlanAndExecuteEngine::new(
@@ -1073,28 +1063,39 @@ pub async fn start_agent_run_stream(
         let goal_tokens = count_tokens(&goal);
         let selection = owned_selection.as_selection();
         let mut metrics = state.start_llm_request(endpoint, selection);
-        let result = engine
-            .run_with_progress(&goal, selection, |progress| match progress {
-                PlanProgress::PlanReady(plan) => send_run_event(&tx, "plan", plan),
-                PlanProgress::StepStarted { step_id, parallel } => {
-                    send_run_event(
-                        &tx,
-                        "step_started",
-                        json!({ "step_id": step_id, "parallel": parallel }),
-                    );
-                }
-                PlanProgress::StepCompleted(record) => {
-                    send_run_event(&tx, "step_completed", record)
-                }
-            })
-            .await;
+        let execution = engine.run_with_progress(&goal, selection, |progress| match progress {
+            PlanProgress::PlanReady(plan) => send_run_event(&tx, "plan", plan),
+            PlanProgress::StepStarted { step_id, parallel } => {
+                send_run_event(
+                    &tx,
+                    "step_started",
+                    json!({ "step_id": step_id, "parallel": parallel }),
+                );
+            }
+            PlanProgress::StepCompleted(record) => send_run_event(&tx, "step_completed", record),
+        });
+        let result = tokio::select! {
+            biased;
+            result = execution => result,
+            _ = tx.closed() => {
+                guard.refund_best_effort(json!({ "reason": "client_disconnected" })).await;
+                record_start_failure(
+                    &state.db,
+                    tenant_id,
+                    run_rec.id,
+                    &goal,
+                    "Client disconnected before the run completed",
+                ).await;
+                metrics.finish(LlmOutcome::Interrupted, goal_tokens, 0);
+                usage.record(&state, LlmOutcome::Interrupted, goal_tokens, 0);
+                return;
+            }
+        };
         let mut outcome = match result {
             Ok(outcome) => outcome,
             Err(err) => {
                 metrics.finish(LlmOutcome::Error, goal_tokens, 0);
-                usage
-                    .record(&state, LlmOutcome::Error, goal_tokens, 0)
-                    .await;
+                usage.record(&state, LlmOutcome::Error, goal_tokens, 0);
                 record_start_failure(&state.db, tenant_id, run_rec.id, &goal, &err.to_string())
                     .await;
                 guard
@@ -1121,9 +1122,7 @@ pub async fn start_agent_run_stream(
                 Ok(pending) => pending,
                 Err(err) => {
                     metrics.finish(LlmOutcome::Error, input_tokens, output_tokens);
-                    usage
-                        .record(&state, LlmOutcome::Error, input_tokens, output_tokens)
-                        .await;
+                    usage.record(&state, LlmOutcome::Error, input_tokens, output_tokens);
                     tracing::error!(error = %err, "Failed to persist agent run outcome");
                     record_start_failure(
                         &state.db,
@@ -1161,8 +1160,7 @@ pub async fn start_agent_run_stream(
         {
             metrics.finish(LlmOutcome::Error, input_tokens, output_tokens);
             usage
-                .record(&state, LlmOutcome::Error, input_tokens, output_tokens)
-                .await;
+                .record(&state, LlmOutcome::Error, input_tokens, output_tokens);
             tracing::error!(run_id = %run_rec.id, %error, "Could not settle agent run tokens");
             send_run_event(
                 &tx,
@@ -1186,9 +1184,7 @@ pub async fn start_agent_run_stream(
 
         if let Some(approval) = pending_rec {
             metrics.finish(llm_outcome, input_tokens, output_tokens);
-            usage
-                .record(&state, llm_outcome, input_tokens, output_tokens)
-                .await;
+            usage.record(&state, llm_outcome, input_tokens, output_tokens);
             send_run_event(
                 &tx,
                 "approval_required",
@@ -1211,9 +1207,7 @@ pub async fn start_agent_run_stream(
             send_run_event(&tx, "delta", answer);
         }
         metrics.finish(llm_outcome, input_tokens, output_tokens);
-        usage
-            .record(&state, llm_outcome, input_tokens, output_tokens)
-            .await;
+        usage.record(&state, llm_outcome, input_tokens, output_tokens);
 
         let reason = match &outcome.state {
             AgentState::Failed { reason, .. } | AgentState::Cancelled { reason, .. } => {
@@ -1232,7 +1226,7 @@ pub async fn start_agent_run_stream(
             },
         );
     };
-    tokio::spawn(stream_task.instrument(span));
+    tasks.spawn(stream_task.instrument(span));
 
     Ok(Sse::new(UnboundedReceiverStream::new(rx)).keep_alive(KeepAlive::default()))
 }
@@ -1258,7 +1252,10 @@ pub async fn approve_agent_run(
     ctx.require_admin_or_owner()?;
     // The HTTP request can disappear after the tool has been authorized. Keep
     // the decision and its checkpoint running independently of that request.
-    tokio::spawn(finish_approved_run(state, ctx, id, payload).instrument(Span::current()))
+    state
+        .background_tasks
+        .clone()
+        .spawn(finish_approved_run(state, ctx, id, payload).instrument(Span::current()))
         .await
         .map_err(|err| AppError::Internal(err.into()))?
 }
@@ -1341,7 +1338,7 @@ async fn finish_approved_run(
         )
         .await?;
         transaction.commit().await?;
-        TokenReservationGuard::from_reservation(state.db.clone(), reservation)
+        TokenReservationGuard::from_reservation(&state, reservation)
     };
 
     let engine = PlanAndExecuteEngine::new(
@@ -1379,16 +1376,12 @@ async fn finish_approved_run(
             let (input, output) = count_resume_tokens(agent_state.goal(), outcome, &executed_steps);
             let llm_outcome = plan_llm_outcome(&outcome.state);
             metrics.finish(llm_outcome, input, output);
-            analytics_usage
-                .record(&state, llm_outcome, input, output)
-                .await;
+            analytics_usage.record(&state, llm_outcome, input, output);
             input + output
         }
         Err(_) => {
             metrics.finish(LlmOutcome::Error, input_tokens, 0);
-            analytics_usage
-                .record(&state, LlmOutcome::Error, input_tokens, 0)
-                .await;
+            analytics_usage.record(&state, LlmOutcome::Error, input_tokens, 0);
             0
         }
     };
@@ -1690,6 +1683,7 @@ pub(crate) mod tests {
             billing: crate::state::BillingConfig::default(),
             telemetry: crate::telemetry::TelemetryConfig::default(),
             database_url: "postgres://test:test@localhost:5432/test".to_string(),
+            config_errors: Vec::new(),
         }
     }
 

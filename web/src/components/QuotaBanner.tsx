@@ -53,7 +53,7 @@ export function QuotaBanner() {
             <p className="leading-relaxed">当前余额不足以运行此请求。充值或升级到账后可重试。</p>
           </div>
           <Button type="button" size="sm" variant="outline" className="order-last sm:order-none"
-            aria-haspopup="dialog" onClick={openBillingDrawer}>
+            aria-haspopup="dialog" onClick={() => openBillingDrawer()}>
             立即充值 / 升级套餐
           </Button>
         </>

@@ -25,6 +25,7 @@ import type {
 const WINDOW_OPTIONS = [7, 14, 30, 90] as const;
 
 interface AnalyticsData {
+  loadedWindowDays: number;
   overview: AnalyticsOverview;
   daily: DailyUsageBucket[];
   models: ModelUsageBreakdown[];
@@ -66,7 +67,7 @@ function AnalyticsDashboard() {
           api.getAnalyticsTools(windowDays, 20, controller.signal),
         ]);
         if (cancelled) return;
-        setData({ overview, daily, models, tools });
+        setData({ loadedWindowDays: windowDays, overview, daily, models, tools });
         setLastUpdated(
           new Date().toLocaleTimeString("zh-CN", {
             hour12: false,
@@ -176,6 +177,7 @@ function AnalyticsDashboard() {
           </div>
         ) : data ? (
           <>
+            <p className="text-sm text-muted-foreground">最近 {data.loadedWindowDays} 天真实数据</p>
             <AnalyticsKpiGrid overview={data.overview} />
             <DailyTrendChart buckets={data.daily} />
             <ModelBreakdownCard models={data.models} />

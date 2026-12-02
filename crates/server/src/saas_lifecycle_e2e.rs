@@ -45,12 +45,12 @@ const GROUNDED_REPLY: &str = "Acme semantic caching isolates tenants via kb_epoc
 
 #[derive(Default)]
 struct CountingLifecycleModel {
-    stream_calls: AtomicUsize,
+    inference_calls: AtomicUsize,
 }
 
 impl CountingLifecycleModel {
     fn calls(&self) -> usize {
-        self.stream_calls.load(Ordering::Acquire)
+        self.inference_calls.load(Ordering::Acquire)
     }
 }
 
@@ -64,6 +64,7 @@ impl ModelProvider for CountingLifecycleModel {
         _messages: &'a [ChatMessage<'a>],
         _selection: ModelSelection<'a>,
     ) -> BoxFuture<'a, anyhow::Result<String>> {
+        self.inference_calls.fetch_add(1, Ordering::AcqRel);
         Box::pin(async { Ok(GROUNDED_REPLY.to_string()) })
     }
 
@@ -72,7 +73,7 @@ impl ModelProvider for CountingLifecycleModel {
         _messages: &'a [ChatMessage<'a>],
         _selection: ModelSelection<'a>,
     ) -> BoxFuture<'a, anyhow::Result<TokenStream>> {
-        self.stream_calls.fetch_add(1, Ordering::AcqRel);
+        self.inference_calls.fetch_add(1, Ordering::AcqRel);
         Box::pin(async {
             Ok(Box::pin(tokio_stream::once(Ok(GROUNDED_REPLY.to_string()))) as TokenStream)
         })
@@ -84,6 +85,7 @@ impl ModelProvider for CountingLifecycleModel {
         _schema: &'a Value,
         _selection: ModelSelection<'a>,
     ) -> BoxFuture<'a, anyhow::Result<Value>> {
+        self.inference_calls.fetch_add(1, Ordering::AcqRel);
         Box::pin(async {
             Ok(json!({
                 "result": {
@@ -103,6 +105,7 @@ impl ModelProvider for CountingLifecycleModel {
         _tool_choice: Option<&'a ToolChoice>,
         _selection: ModelSelection<'a>,
     ) -> BoxFuture<'a, anyhow::Result<ToolChatResponse>> {
+        self.inference_calls.fetch_add(1, Ordering::AcqRel);
         Box::pin(async {
             Ok(ToolChatResponse {
                 content: Some(GROUNDED_REPLY.to_string()),
@@ -157,6 +160,7 @@ fn e2e_production_config() -> AppConfig {
             ..TelemetryConfig::default()
         },
         database_url: "postgres://ai_saas:ai_saas_dev@127.0.0.1:5432/ai_saas".to_string(),
+        config_errors: Vec::new(),
     }
 }
 
@@ -613,20 +617,33 @@ async fn full_saas_tenant_commercial_lifecycle_end_to_end(pool: PgPool) {
     .await;
     let conv_a3_id = conv_a3["id"].as_str().unwrap();
     let blocked_question = "Explain billing ledger reconciliation guarantees in detail.";
-    let resp_402 = send_request(
-        &app,
-        Method::POST,
+    let ledger_state = || {
+        sqlx::query_as::<_, (i64, i64)>(
+            "SELECT count(*), COALESCE(sum(delta), 0)::bigint FROM token_ledger WHERE tenant_id = $1",
+        )
+        .bind(tenant_a_id)
+        .fetch_one(&pool)
+    };
+    let before_block = ledger_state().await.unwrap();
+    for path in [
+        "/api/analyze",
+        "/api/chat",
+        "/api/chat/rag/stream",
         &format!("/api/conversations/{conv_a3_id}/chat/stream"),
-        Credential::ApiKey(&api_key_a),
-        Some(json!({
-            "prompt": blocked_question,
-            "use_rag": true
-        })),
-        &[],
-    )
-    .await;
-    assert_eq!(resp_402.status(), StatusCode::PAYMENT_REQUIRED);
+    ] {
+        let response = send_request(
+            &app,
+            Method::POST,
+            path,
+            Credential::ApiKey(&api_key_a),
+            Some(json!({ "prompt": blocked_question, "use_rag": true })),
+            &[],
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::PAYMENT_REQUIRED, "{path}");
+    }
     assert_eq!(model.calls(), 2, "402 block must not reach upstream LLM");
+    assert_eq!(ledger_state().await.unwrap(), before_block);
 
     // Stage 8: Billing intent + HMAC Webhook Pro upgrade + idempotent replay.
     let intent_resp = send_request(
@@ -814,7 +831,54 @@ async fn full_saas_tenant_commercial_lifecycle_end_to_end(pool: PgPool) {
     assert!(entry_types.contains(&"grant"));
     assert!(entry_types.contains(&"purchase"));
     assert!(entry_types.contains(&"adjustment"));
-    assert!(entry_types.contains(&"commit") || entry_types.contains(&"refund"));
+    let items = ledger["items"].as_array().unwrap();
+    let entries = |entry_type: &str| -> Vec<_> {
+        items
+            .iter()
+            .filter(|item| item["entry_type"] == entry_type)
+            .collect()
+    };
+    let reserves = entries("reserve");
+    let refunds = entries("refund");
+    let commits = entries("commit");
+    assert_eq!((reserves.len(), commits.len(), refunds.len()), (4, 3, 4));
+    for reserve in reserves {
+        let reference = reserve["reference_id"].as_str().unwrap();
+        let deltas: Vec<_> = items
+            .iter()
+            .filter(|item| item["reference_id"] == reference)
+            .collect();
+        let net: i64 = deltas
+            .iter()
+            .map(|item| item["delta"].as_i64().unwrap())
+            .sum();
+        match deltas.as_slice() {
+            [_, _] => {
+                let refund = refunds
+                    .iter()
+                    .find(|item| item["reference_id"] == reference)
+                    .unwrap();
+                assert_eq!(refund["metadata"]["reason"], "semantic_cache_hit");
+                assert_eq!(net, 0);
+            }
+            [_, _, _] => {
+                let commit = commits
+                    .iter()
+                    .find(|item| item["reference_id"] == reference)
+                    .unwrap();
+                assert!(refunds.iter().any(|item| item["reference_id"] == reference));
+                let actual = commit["metadata"]["actual_tokens"].as_i64().unwrap();
+                assert!(actual > 0);
+                assert_eq!(net, -actual);
+            }
+            _ => panic!("unexpected ledger entries for {reference}: {deltas:?}"),
+        }
+    }
+    let ledger_balance: i64 = items
+        .iter()
+        .map(|item| item["delta"].as_i64().unwrap())
+        .sum();
+    assert_eq!(final_summary["token_balance"], ledger_balance);
 
     // Tenant analytics isolation & cache metrics.
     let analytics_a = read_json(

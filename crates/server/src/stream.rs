@@ -1,4 +1,6 @@
+use crate::state::AppState;
 use ai_core::TokenStream;
+use axum::extract::State;
 use axum::response::{
     Sse,
     sse::{Event, KeepAlive},
@@ -58,10 +60,12 @@ pub async fn send_reply_error(tx: &EventSender) {
     let _ = tx.send(Ok(event)).await;
 }
 
-pub async fn demo() -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+pub async fn demo(
+    State(state): State<AppState>,
+) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
     let (tx, rx) = mpsc::channel::<Result<Event, Infallible>>(4);
 
-    tokio::spawn(async move {
+    state.background_tasks.spawn(async move {
         let words = ["Rust", "streams", "tokens", "with", "SSE"];
 
         for word in words.into_iter().cycle().take(25) {

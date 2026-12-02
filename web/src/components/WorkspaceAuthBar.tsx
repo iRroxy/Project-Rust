@@ -19,7 +19,7 @@ export function WorkspaceAuthBar() {
           <span className="max-w-40 truncate px-1 text-xs font-medium" title={tenant.name}>
             {tenant.name}
           </span>
-          <Button type="button" variant="outline" size="sm" aria-haspopup="dialog" onClick={openBillingDrawer}>
+          <Button type="button" variant="outline" size="sm" aria-haspopup="dialog" onClick={() => openBillingDrawer()}>
             <Wallet aria-hidden="true" className="size-3.5" />
             <span className="sr-only">账单与配额</span>
             <span className="uppercase">{tenant.plan_tier}</span>

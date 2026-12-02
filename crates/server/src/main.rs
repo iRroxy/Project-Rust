@@ -23,7 +23,7 @@ mod telemetry;
 use crate::{
     analytics::Usage,
     auth::TenantContext,
-    billing::count_tokens,
+    billing::{TokenReservationGuard, count_tokens},
     error::{AppError, AppResult},
     state::{AppConfig, AppState, ModelsInfo},
     telemetry::{LlmEndpoint, LlmOutcome},
@@ -37,7 +37,11 @@ use axum::{
     routing::{delete, get, post},
 };
 use serde::{Deserialize, Serialize};
-use std::{net::SocketAddr, time::Duration};
+use serde_json::json;
+use std::{
+    net::SocketAddr,
+    time::{Duration, Instant},
+};
 use tower_http::{cors::CorsLayer, timeout::TimeoutLayer};
 
 #[derive(Serialize)]
@@ -74,16 +78,47 @@ struct AnalyzeRequest {
 /// POST /api/analyze - Generates a validated structured TechReport
 async fn analyze(
     State(state): State<AppState>,
+    ctx: TenantContext,
     Json(payload): Json<AnalyzeRequest>,
 ) -> AppResult<Json<TechReport>> {
+    let started = Instant::now();
     let prompt = payload.prompt.trim();
     if prompt.is_empty() {
         return Err(AppError::BadRequest("prompt cannot be empty".to_string()));
     }
 
     let selection = state.resolve_model_selection(payload.tier, payload.model.as_deref())?;
+    let endpoint = LlmEndpoint::Analyze;
+    let usage = Usage::start_at(&state, &ctx, endpoint, selection, started);
+    let input_tokens = count_tokens(prompt);
+    let guard = TokenReservationGuard::reserve_chat(&state, &ctx, endpoint, input_tokens).await?;
+    let metrics = state.start_llm_request(endpoint, selection);
     let report: TechReport =
-        ai_core::provider::generate_structured(&*state.llm, prompt, selection).await?;
+        match ai_core::provider::generate_structured(&*state.llm, prompt, selection).await {
+            Ok(report) => report,
+            Err(error) => {
+                guard
+                    .refund_best_effort(json!({ "reason": "upstream_failed" }))
+                    .await;
+                metrics.finish(LlmOutcome::Error, input_tokens, 0);
+                usage.record(&state, LlmOutcome::Error, input_tokens, 0);
+                return Err(error.into());
+            }
+        };
+    let output_tokens = count_tokens(
+        &serde_json::to_string(&report).map_err(|error| AppError::Internal(error.into()))?,
+    );
+    let settlement = guard.commit(input_tokens.saturating_add(output_tokens), json!({
+        "endpoint": endpoint.as_str(), "input_tokens": input_tokens, "output_tokens": output_tokens,
+    })).await;
+    let outcome = if settlement.is_ok() {
+        LlmOutcome::Ok
+    } else {
+        LlmOutcome::Error
+    };
+    metrics.finish(outcome, input_tokens, output_tokens);
+    usage.record(&state, outcome, input_tokens, output_tokens);
+    settlement?;
     Ok(Json(report))
 }
 
@@ -129,14 +164,17 @@ async fn chat(
     ctx: TenantContext,
     Json(payload): Json<ChatRequest>,
 ) -> AppResult<Json<ChatResponse>> {
+    let started = Instant::now();
     let prompt = payload.prompt.trim();
     if prompt.is_empty() {
         return Err(AppError::BadRequest("prompt cannot be empty".to_string()));
     }
 
     let selection = state.resolve_model_selection(payload.tier, payload.model.as_deref())?;
-    let usage = Usage::start(&state, &ctx, LlmEndpoint::Chat, selection);
+    let usage = Usage::start_at(&state, &ctx, LlmEndpoint::Chat, selection, started);
     let input_tokens = count_tokens(prompt);
+    let guard =
+        TokenReservationGuard::reserve_chat(&state, &ctx, LlmEndpoint::Chat, input_tokens).await?;
     let metrics = state.start_llm_request(LlmEndpoint::Chat, selection);
     let result = state
         .llm
@@ -151,17 +189,25 @@ async fn chat(
     let reply = match result {
         Ok(reply) => {
             let output_tokens = count_tokens(&reply);
-            metrics.finish(LlmOutcome::Ok, input_tokens, output_tokens);
-            usage
-                .record(&state, LlmOutcome::Ok, input_tokens, output_tokens)
-                .await;
+            let settlement = guard.commit(input_tokens.saturating_add(output_tokens), json!({
+                "endpoint": LlmEndpoint::Chat.as_str(), "input_tokens": input_tokens, "output_tokens": output_tokens,
+            })).await;
+            let outcome = if settlement.is_ok() {
+                LlmOutcome::Ok
+            } else {
+                LlmOutcome::Error
+            };
+            metrics.finish(outcome, input_tokens, output_tokens);
+            usage.record(&state, outcome, input_tokens, output_tokens);
+            settlement?;
             reply
         }
         Err(error) => {
-            metrics.finish(LlmOutcome::Error, input_tokens, 0);
-            usage
-                .record(&state, LlmOutcome::Error, input_tokens, 0)
+            guard
+                .refund_best_effort(json!({ "reason": "upstream_failed" }))
                 .await;
+            metrics.finish(LlmOutcome::Error, input_tokens, 0);
+            usage.record(&state, LlmOutcome::Error, input_tokens, 0);
             return Err(error.into());
         }
     };
@@ -171,11 +217,10 @@ async fn chat(
 #[tokio::main]
 async fn main() {
     dotenvy::dotenv().ok();
-    let telemetry_config = telemetry::TelemetryConfig::from_env();
-    let _telemetry_guard =
-        telemetry::init_tracing(&telemetry_config).expect("Failed to initialize tracing");
-
     let config = AppConfig::from_env();
+    let _telemetry_guard =
+        telemetry::init_tracing(&config.telemetry).expect("Failed to initialize tracing");
+
     if let Err(err) = config.validate_for_startup() {
         tracing::error!(error = %err, "Startup configuration validation failed (fail-closed)");
         eprintln!("Startup configuration validation failed:\n{err}");
@@ -208,7 +253,7 @@ async fn main() {
             tracing::warn!(rate_limiter = ?health, "Rate limiter startup probe failed");
         }
     });
-    let app = build_app(state);
+    let app = build_app(state.clone());
 
     let addr = SocketAddr::from((host, port));
     tracing::info!("server listening on http://{}", addr);
@@ -217,9 +262,16 @@ async fn main() {
         .await
         .expect("Failed to bind TCP listener");
 
-    security::serve_with_drain_timeout(listener, app, shutdown_signal(), drain_timeout)
-        .await
-        .expect("Server error");
+    security::serve_with_drain_timeout(
+        listener,
+        app,
+        shutdown_signal(),
+        drain_timeout,
+        state.background_tasks,
+        Some(state.usage_recorder),
+    )
+    .await
+    .expect("Server error");
 }
 
 pub fn build_app(state: AppState) -> Router {
@@ -228,7 +280,8 @@ pub fn build_app(state: AppState) -> Router {
         .cors_allow_origins
         .iter()
         .map(|origin| {
-            origin
+            crate::state::canonical_cors_origin(origin, state.config.is_production())
+                .unwrap_or_else(|error| panic!("Invalid CORS origin: {error}"))
                 .parse::<HeaderValue>()
                 .unwrap_or_else(|_| panic!("Invalid CORS origin header value: {origin}"))
         })
@@ -460,6 +513,7 @@ mod tests {
             billing: crate::state::BillingConfig::default(),
             telemetry: crate::telemetry::TelemetryConfig::default(),
             database_url: "postgres://test:test@localhost:5432/test".to_string(),
+            config_errors: Vec::new(),
         }
     }
 
@@ -565,9 +619,9 @@ mod tests {
         assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST);
     }
 
-    #[tokio::test]
-    async fn test_chat_mock_response() {
-        let app = test_app();
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn test_chat_mock_response(db: ai_db::PgPool) {
+        let app = build_app(AppState::new(test_config(None), db));
         let req = Request::builder()
             .method(Method::POST)
             .uri("/api/chat")
@@ -579,9 +633,9 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::OK);
     }
 
-    #[tokio::test]
-    async fn test_analyze_endpoint_validation() {
-        let app = test_app();
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn test_analyze_endpoint_validation(db: ai_db::PgPool) {
+        let app = build_app(AppState::new(test_config(None), db));
         let req = Request::builder()
             .method(Method::POST)
             .uri("/api/analyze")
@@ -592,9 +646,8 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
     }
 
-    #[tokio::test]
-    async fn test_chat_dynamic_model_routing_and_validation() {
-        let db = ai_db::connect_lazy("postgres://test:test@localhost:5432/test").unwrap();
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn test_chat_dynamic_model_routing_and_validation(db: ai_db::PgPool) {
         let app = build_app(AppState::new(test_config(Some("deepseek-reasoner")), db));
 
         for (body, expected_model) in [

@@ -199,6 +199,7 @@ fn audit_config() -> AppConfig {
         billing: crate::state::BillingConfig::default(),
         telemetry: crate::telemetry::TelemetryConfig::default(),
         database_url: String::new(),
+        config_errors: Vec::new(),
     }
 }
 

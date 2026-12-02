@@ -1,8 +1,14 @@
-use std::time::{Duration, Instant};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{Duration, Instant},
+};
 
 use ai_core::ModelSelection;
 use ai_db::{
-    AnalyticsOverview, AnalyticsRepoError, DEFAULT_ANALYTICS_BREAKDOWN_LIMIT,
+    AnalyticsOverview, AnalyticsRepoError, AnalyticsRepository, DEFAULT_ANALYTICS_BREAKDOWN_LIMIT,
     DEFAULT_ANALYTICS_WINDOW_DAYS, DailyUsageBucket, ModelUsageBreakdown, NewUsageEvent,
     SemanticCacheHit, ToolUsageBreakdown, estimate_cost_micros,
 };
@@ -11,6 +17,7 @@ use axum::{
     extract::{Query, State},
 };
 use serde::Deserialize;
+use tokio::sync::{mpsc, oneshot};
 
 use crate::{
     auth::TenantContext,
@@ -62,6 +69,7 @@ pub(crate) async fn overview(
     ctx: TenantContext,
     Query(query): Query<WindowQuery>,
 ) -> AppResult<Json<AnalyticsOverview>> {
+    state.usage_recorder.flush().await;
     Ok(Json(
         state
             .analytics
@@ -75,6 +83,7 @@ pub(crate) async fn daily(
     ctx: TenantContext,
     Query(query): Query<WindowQuery>,
 ) -> AppResult<Json<Vec<DailyUsageBucket>>> {
+    state.usage_recorder.flush().await;
     Ok(Json(
         state
             .analytics
@@ -88,6 +97,7 @@ pub(crate) async fn models(
     ctx: TenantContext,
     Query(query): Query<BreakdownQuery>,
 ) -> AppResult<Json<Vec<ModelUsageBreakdown>>> {
+    state.usage_recorder.flush().await;
     Ok(Json(
         state
             .analytics
@@ -101,6 +111,7 @@ pub(crate) async fn tools(
     ctx: TenantContext,
     Query(query): Query<BreakdownQuery>,
 ) -> AppResult<Json<Vec<ToolUsageBreakdown>>> {
+    state.usage_recorder.flush().await;
     Ok(Json(
         state
             .analytics
@@ -111,18 +122,66 @@ pub(crate) async fn tools(
 
 const USAGE_WRITE_TIMEOUT: Duration = Duration::from_secs(1);
 
-pub(crate) async fn record_usage_best_effort(state: &AppState, event: NewUsageEvent) {
-    match tokio::time::timeout(
-        USAGE_WRITE_TIMEOUT,
-        state.analytics.record_usage_event(&event),
-    )
-    .await
-    {
-        Ok(Ok(_)) => {}
-        Ok(Err(error)) => {
-            tracing::warn!(%error, endpoint = %event.endpoint, "Usage event write failed")
+enum UsageCommand {
+    Event(NewUsageEvent),
+    Flush(oneshot::Sender<()>),
+}
+
+#[derive(Clone)]
+pub(crate) struct UsageRecorder {
+    sender: mpsc::Sender<UsageCommand>,
+    dropped: Arc<AtomicU64>,
+}
+
+impl UsageRecorder {
+    pub(crate) fn new(repo: AnalyticsRepository) -> Self {
+        let (sender, mut receiver) = mpsc::channel(256);
+        let dropped = Arc::new(AtomicU64::new(0));
+        let writer_dropped = dropped.clone();
+        tokio::spawn(async move {
+            while let Some(command) = receiver.recv().await {
+                match command {
+                    UsageCommand::Event(event) => {
+                        match tokio::time::timeout(
+                            USAGE_WRITE_TIMEOUT,
+                            repo.record_usage_event(&event),
+                        )
+                        .await
+                        {
+                            Ok(Ok(_)) => continue,
+                            Ok(Err(error)) => {
+                                tracing::warn!(%error, endpoint = %event.endpoint, "Usage event write failed")
+                            }
+                            Err(_) => {
+                                tracing::warn!(endpoint = %event.endpoint, "Usage event write timed out")
+                            }
+                        }
+                        writer_dropped.fetch_add(1, Ordering::Relaxed);
+                    }
+                    UsageCommand::Flush(done) => {
+                        let _ = done.send(());
+                    }
+                }
+            }
+        });
+        Self { sender, dropped }
+    }
+
+    fn record(&self, event: NewUsageEvent) {
+        if self.sender.try_send(UsageCommand::Event(event)).is_err() {
+            self.dropped.fetch_add(1, Ordering::Relaxed);
         }
-        Err(_) => tracing::warn!(endpoint = %event.endpoint, "Usage event write timed out"),
+    }
+
+    pub(crate) fn dropped_events(&self) -> u64 {
+        self.dropped.load(Ordering::Relaxed)
+    }
+
+    pub(crate) async fn flush(&self) {
+        let (done, written) = oneshot::channel();
+        if self.sender.send(UsageCommand::Flush(done)).await.is_ok() {
+            let _ = written.await;
+        }
     }
 }
 
@@ -138,12 +197,22 @@ impl Usage {
         endpoint: LlmEndpoint,
         selection: ModelSelection<'_>,
     ) -> Self {
+        Self::start_at(state, ctx, endpoint, selection, Instant::now())
+    }
+
+    pub(crate) fn start_at(
+        state: &AppState,
+        ctx: &TenantContext,
+        endpoint: LlmEndpoint,
+        selection: ModelSelection<'_>,
+        started: Instant,
+    ) -> Self {
         let model = state
             .llm
             .resolve_model(selection)
             .expect("validated model selection");
         Self {
-            started: Instant::now(),
+            started,
             event: NewUsageEvent {
                 tenant_id: ctx.tenant_id,
                 user_id: ctx.user_id,
@@ -166,16 +235,16 @@ impl Usage {
         self.event.cache_status = status.as_str().to_owned();
     }
 
-    pub(crate) async fn record_hit(mut self, state: &AppState, hit: &SemanticCacheHit) {
+    pub(crate) fn record_hit(mut self, state: &AppState, hit: &SemanticCacheHit) {
         self.cache_status(CacheStatus::Hit);
         let input = i64::from(hit.record.saved_prompt_tokens);
         let output = i64::from(hit.record.saved_completion_tokens);
         self.event.saved_tokens = event_tokens(input + output);
         self.event.saved_cost_micros = estimate_cost_micros(&self.event.tier, input, output);
-        self.record(state, LlmOutcome::Ok, 0, 0).await;
+        self.record(state, LlmOutcome::Ok, 0, 0);
     }
 
-    pub(crate) async fn record(
+    pub(crate) fn record(
         mut self,
         state: &AppState,
         outcome: LlmOutcome,
@@ -192,7 +261,7 @@ impl Usage {
             i64::from(self.event.input_tokens),
             i64::from(self.event.output_tokens),
         );
-        record_usage_best_effort(state, self.event).await;
+        state.usage_recorder.record(self.event);
     }
 }
 
@@ -438,8 +507,10 @@ mod tests {
 
         let (status, daily) = get_json(&app, "/api/analytics/daily?days=30", Some(&key_a)).await;
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(daily.as_array().unwrap().len(), 1);
-        assert_eq!(daily[0]["requests"], 3);
+        let daily = daily.as_array().unwrap();
+        assert_eq!(daily.len(), 30);
+        assert_eq!(daily.last().unwrap()["requests"], 3);
+        assert!(daily[..29].iter().all(|bucket| bucket["requests"] == 0));
 
         let (status, models) =
             get_json(&app, "/api/analytics/models?days=30&limit=10", Some(&key_a)).await;
@@ -460,8 +531,12 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(b_overview["total_requests"], 0);
         assert_eq!(b_overview["saved_tokens"], 0);
+        let (status, b_daily) = get_json(&app, "/api/analytics/daily?days=30", Some(&key_b)).await;
+        assert_eq!(status, StatusCode::OK);
+        let b_daily = b_daily.as_array().unwrap();
+        assert_eq!(b_daily.len(), 30);
+        assert!(b_daily.iter().all(|bucket| bucket["requests"] == 0));
         for path in [
-            "/api/analytics/daily?days=30",
             "/api/analytics/models?days=30&limit=10",
             "/api/analytics/tools?days=30&limit=10",
         ] {

@@ -144,6 +144,7 @@ pub struct UnchangedChunkMetadata {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IncrementalSyncSummary {
     pub document_id: String,
+    pub kb_epoch: i64,
     /// Number of duplicate hashes collapsed inside the new-chunk upsert batch.
     pub deduplicated_count: usize,
     /// Number of newly embedded chunks inserted or updated.
@@ -816,7 +817,27 @@ impl ChunkRepository {
         tenant_id: Uuid,
         document_id: &str,
     ) -> Result<u64, ChunkRepoError> {
-        Self::clean_stale_chunks(pool, tenant_id, document_id, &[] as &[&str]).await
+        Self::delete_document_chunks(pool, tenant_id, document_id)
+            .await
+            .map(|(deleted, _)| deleted)
+    }
+
+    pub async fn delete_document_chunks(
+        pool: &PgPool,
+        tenant_id: Uuid,
+        document_id: &str,
+    ) -> Result<(u64, Option<i64>), ChunkRepoError> {
+        let doc_id = require_non_empty("document_id", document_id)?;
+        let mut tx = pool.begin().await?;
+        lock_document(&mut tx, tenant_id, doc_id).await?;
+        let deleted = delete_stale_chunks(&mut *tx, tenant_id, doc_id, &[]).await?;
+        let epoch = if deleted > 0 {
+            Some(advance_kb_epoch(&mut tx, tenant_id).await?)
+        } else {
+            None
+        };
+        tx.commit().await?;
+        Ok((deleted, epoch))
     }
 
     /// Fetch only the stored Blake3 `content_hash` values for a document (avoids transferring
@@ -1003,10 +1024,12 @@ impl ChunkRepository {
             return Err(ChunkRepoError::StaleSyncPlan);
         }
 
+        let kb_epoch = advance_kb_epoch(&mut tx, tenant_id).await?;
         tx.commit().await?;
 
         Ok(IncrementalSyncSummary {
             document_id: doc_id.to_string(),
+            kb_epoch,
             deduplicated_count,
             upserted_rows,
             metadata_refreshed_rows,
@@ -1014,6 +1037,19 @@ impl ChunkRepository {
             chunks,
         })
     }
+}
+
+async fn advance_kb_epoch(
+    conn: &mut sqlx::PgConnection,
+    tenant_id: Uuid,
+) -> Result<i64, ChunkRepoError> {
+    let (epoch,) = sqlx::query_as::<_, (i64,)>(
+        "UPDATE tenants SET kb_epoch = kb_epoch + 1 WHERE id = $1 RETURNING kb_epoch",
+    )
+    .bind(tenant_id)
+    .fetch_one(conn)
+    .await?;
+    Ok(epoch)
 }
 
 #[cfg(test)]
@@ -1685,6 +1721,60 @@ mod tests {
             .len(),
             1
         );
+    }
+
+    #[sqlx::test(migrations = "../../migrations")]
+    async fn epoch_update_failure_rolls_back_document_ingest_and_delete(pool: PgPool) {
+        let tenant = crate::DEFAULT_TENANT_ID;
+        let document = "atomic-document";
+        let chunks = [sample_chunk(document, 0, "original", "original payload")];
+        let initial = ChunkRepository::sync_document_chunks(
+            &pool,
+            tenant,
+            document,
+            "test-model",
+            &chunks,
+            &[],
+            &["original"],
+        )
+        .await
+        .unwrap();
+        assert_eq!(initial.kb_epoch, 2);
+        sqlx::query(
+            "ALTER TABLE tenants ADD CONSTRAINT reject_future_epochs CHECK (kb_epoch <= 2)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let new_chunks = [sample_chunk(
+            document,
+            0,
+            "replacement",
+            "replacement payload",
+        )];
+        let ingest = ChunkRepository::sync_document_chunks(
+            &pool,
+            tenant,
+            document,
+            "test-model",
+            &new_chunks,
+            &[],
+            &["replacement"],
+        )
+        .await;
+        assert!(matches!(ingest, Err(ChunkRepoError::Database(_))));
+        let deletion = ChunkRepository::delete_document_chunks(&pool, tenant, document).await;
+        assert!(matches!(deletion, Err(ChunkRepoError::Database(_))));
+        let hashes = ChunkRepository::list_chunk_hashes_by_document(
+            &pool,
+            tenant,
+            document,
+            Some("test-model"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(hashes, ["original"]);
     }
 
     #[sqlx::test(migrations = "../../migrations")]

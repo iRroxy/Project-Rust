@@ -554,7 +554,8 @@ pub async fn ingest_document(
         "Completed incremental document ingestion pipeline"
     );
 
-    let kb_epoch = invalidate_semantic_cache(&state, ctx.tenant_id).await?;
+    let kb_epoch = summary.kb_epoch;
+    purge_stale_epochs(&state, ctx.tenant_id, kb_epoch).await;
     Ok(Json(IngestDocumentResponse {
         kb_epoch: Some(kb_epoch),
         document_id,
@@ -590,20 +591,17 @@ pub async fn delete_document(
         ));
     }
 
-    let deleted =
-        ChunkRepository::delete_chunks_by_document(&state.db, ctx.tenant_id, doc_id).await?;
-    if deleted == 0 {
+    let (_, epoch) =
+        ChunkRepository::delete_document_chunks(&state.db, ctx.tenant_id, doc_id).await?;
+    let Some(epoch) = epoch else {
         return Err(AppError::NotFound(format!("document '{doc_id}' not found")));
-    }
-    invalidate_semantic_cache(&state, ctx.tenant_id).await?;
+    };
+    purge_stale_epochs(&state, ctx.tenant_id, epoch).await;
 
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn invalidate_semantic_cache(state: &AppState, tenant_id: uuid::Uuid) -> AppResult<i64> {
-    let epoch = ai_db::TenantRepository::new(state.db.clone())
-        .bump_kb_epoch(tenant_id)
-        .await?;
+async fn purge_stale_epochs(state: &AppState, tenant_id: uuid::Uuid, epoch: i64) {
     if let Err(error) = state
         .semantic_cache
         .purge_stale_epochs(tenant_id, epoch)
@@ -611,7 +609,6 @@ async fn invalidate_semantic_cache(state: &AppState, tenant_id: uuid::Uuid) -> A
     {
         tracing::warn!(%tenant_id, %error, kb_epoch = epoch, "Semantic cache cleanup failed");
     }
-    Ok(epoch)
 }
 
 #[cfg(test)]
@@ -658,6 +655,7 @@ mod tests {
             billing: crate::state::BillingConfig::default(),
             telemetry: crate::telemetry::TelemetryConfig::default(),
             database_url: "postgres://test:test@localhost:5432/test".to_string(),
+            config_errors: Vec::new(),
         }
     }
 

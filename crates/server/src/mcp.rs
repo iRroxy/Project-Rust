@@ -218,7 +218,7 @@ mod tests {
             port: 0,
             run_migrations: false,
             shutdown_drain_timeout_secs: crate::state::DEFAULT_SHUTDOWN_DRAIN_TIMEOUT_SECS,
-            cors_allow_origins: vec!["http://localhost:3000".to_string()],
+            cors_allow_origins: vec!["https://app.example.com".to_string()],
             llm_api_base: "https://api.deepseek.com/v1".to_string(),
             llm_api_key: String::new(),
             llm_model: "deepseek-chat".to_string(),
@@ -236,6 +236,7 @@ mod tests {
             billing: crate::state::BillingConfig::default(),
             telemetry: crate::telemetry::TelemetryConfig::default(),
             database_url: "postgres://test:test@localhost:5432/test".to_string(),
+            config_errors: Vec::new(),
         }
     }
 

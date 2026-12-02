@@ -62,10 +62,15 @@ struct HttpFixture {
 
 impl HttpFixture {
     async fn start(app: Router) -> Self {
+        Self::start_with_headers(app, Default::default()).await
+    }
+
+    async fn start_with_headers(app: Router, headers: reqwest::header::HeaderMap) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let client = Client::builder()
             .no_proxy()
+            .default_headers(headers)
             .timeout(Duration::from_secs(20))
             .build()
             .unwrap();
@@ -139,8 +144,37 @@ fn pending_ids(stream: &str) -> (Uuid, Uuid) {
 }
 
 async fn concurrent_hitl(pool: PgPool, concurrency: usize, report: bool) {
+    let signup = TenantRepository::create_tenant_with_owner(
+        &pool,
+        "hitl-load",
+        "HITL load test",
+        "hitl@example.test",
+        "unused-password-hash",
+        1_000_000,
+    )
+    .await
+    .unwrap();
+    sqlx::query("UPDATE tenants SET rpm_limit = $1 WHERE id = $2")
+        .bind(i32::try_from(concurrency * 4).unwrap())
+        .bind(signup.tenant.id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let (key, prefix, hash) = crate::auth::generate_api_key();
+    TenantRepository::create_api_key(
+        &pool,
+        signup.tenant.id,
+        signup.user.id,
+        "HITL load test",
+        &prefix,
+        &hash,
+    )
+    .await
+    .unwrap();
+    let mut headers = reqwest::header::HeaderMap::new();
+    headers.insert("x-api-key", key.parse().unwrap());
     let (app, _, tool_calls) = fixture(pool.clone(), concurrency, None);
-    let http = HttpFixture::start(app).await;
+    let http = HttpFixture::start_with_headers(app, headers).await;
     let workload_started = Instant::now();
     let pauses = join_all((0..concurrency).map(|index| {
         let http = &http;

@@ -204,7 +204,7 @@ export function DailyTrendChart({ buckets }: { buckets: DailyUsageBucket[] }) {
                     : metric === "tokens"
                       ? bucket.saved_tokens
                       : 0;
-                const totalHeightPct = Math.max(6, Math.round((primaryValue / maxPrimary) * 100));
+                const totalHeightPct = primaryValue > 0 ? Math.max(6, Math.round((primaryValue / maxPrimary) * 100)) : 0;
                 const secondaryHeightPct =
                   primaryValue > 0 ? Math.round((secondaryValue / primaryValue) * 100) : 0;
                 const isSelected = selectedBucket?.day === bucket.day;

@@ -24,7 +24,7 @@ interface AuthContextValue extends Session {
   logout: () => void;
   refreshSession: () => Promise<void>;
   billingOpen: boolean;
-  openBillingDrawer: () => void;
+  openBillingDrawer: (packageId?: string) => void;
   closeBillingDrawer: () => void;
   quotaAlert: QuotaAlertState | null;
   dismissQuotaAlert: () => void;
@@ -46,20 +46,20 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [session, setSession] = useState<Session>({ ...emptySession, status: "loading", authRevision: 0 });
   const [redirectFrom, setRedirectFrom] = useState<string | null>(null);
   const [restoreFailed, setRestoreFailed] = useState(false);
-  const [billingDrawerSession, setBillingDrawerSession] = useState<number | null>(null);
+  const [billingDrawer, setBillingDrawer] = useState<{ authRevision: number; packageId?: string } | null>(null);
   const [billingRevision, setBillingRevision] = useState(0);
   const [billingAlert, setBillingAlert] = useState<{ alert: QuotaAlertState; token: string | null } | null>(null);
   const sessionRequest = useRef<AbortController | null>(null);
   const pathname = usePathname();
   const router = useRouter();
-  const billingOpen = billingDrawerSession === session.authRevision;
+  const billingOpen = billingDrawer?.authRevision === session.authRevision;
   const quotaAlert = billingAlert?.token === session.token ? billingAlert.alert : null;
 
   const dismissQuotaAlert = useCallback(() => setBillingAlert(null), []);
-  const closeBillingDrawer = useCallback(() => setBillingDrawerSession(null), []);
+  const closeBillingDrawer = useCallback(() => setBillingDrawer(null), []);
 
-  function openBillingDrawer() {
-    setBillingDrawerSession(session.authRevision);
+  function openBillingDrawer(packageId?: string) {
+    setBillingDrawer({ authRevision: session.authRevision, packageId });
     setBillingRevision((previous) => previous + 1);
   }
 
@@ -223,6 +223,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       <BillingDrawer
         key={session.authRevision}
         open={billingOpen}
+        selectedPackageId={billingOpen ? billingDrawer?.packageId : undefined}
         onClose={closeBillingDrawer}
         token={session.token}
         canManage={session.user?.role === "owner" || session.user?.role === "admin"}

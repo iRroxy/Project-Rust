@@ -48,7 +48,7 @@ function WorkspaceQuota({ tenant, user, refreshSession }: {
       <div className="flex flex-wrap items-center justify-between gap-2">
         <h2 className="text-sm font-semibold">工作区与配额</h2>
         <div className="flex flex-wrap gap-2">
-          <Button type="button" size="sm" aria-haspopup="dialog" onClick={openBillingDrawer}>账单与配额</Button>
+          <Button type="button" size="sm" aria-haspopup="dialog" onClick={() => openBillingDrawer()}>账单与配额</Button>
           <Button type="button" variant="outline" size="sm" disabled={refreshing} onClick={() => void handleRefresh()}>
             {refreshing ? "刷新中…" : "刷新状态"}
           </Button>
