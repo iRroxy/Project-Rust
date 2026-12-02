@@ -226,7 +226,7 @@
     2. 运行全量 `cargo test --workspace` 与 `web` `tsc` / `lint` / `next build`。
   - **验收 Commit**：`git commit -m "chore: verify full workspace quality gates for v0.4.0"`
 
-- [ ] **Day 119：同步更新根目录 `README.md` (`v0.4.0` SaaS 架构图、商业化特性与最新压测基线)**
+- [x] **Day 119：同步更新根目录 `README.md` (`v0.4.0` SaaS 架构图、商业化特性与最新压测基线)**
   - **45 min 实战**：
     1. 同步升级 `Cargo.toml`、`web/package.json` 版本至 `0.4.0`。
     2. 更新 `README.md`（中英文）补充 SaaS 鉴权/计费/可观测性/语义缓存架构与实测指标，并重跑 `ai-eval` 黄金基线验证。

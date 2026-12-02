@@ -2,12 +2,13 @@
 
 <div align="center">
 
-![Version](https://img.shields.io/badge/Version-v0.3.0-brightgreen)
+![Version](https://img.shields.io/badge/Version-v0.4.0-brightgreen)
 ![Rust](https://img.shields.io/badge/Rust-Edition%202024-orange?logo=rust)
 ![Axum](https://img.shields.io/badge/Axum-0.8-blue?logo=rust)
 ![Next.js](https://img.shields.io/badge/Next.js-16%20(App%20Router)-black?logo=next.js)
 ![TailwindCSS](https://img.shields.io/badge/TailwindCSS-v4-38bdf8?logo=tailwindcss)
 ![PostgreSQL](https://img.shields.io/badge/PostgreSQL-17%20(pgvector%20%2B%20GIN)-336791?logo=postgresql)
+![Redis](https://img.shields.io/badge/Redis-7-DC382D?logo=redis)
 ![License](https://img.shields.io/badge/License-MIT-green)
 
 **基于 Rust (`Axum` + `Tokio` + `SQLx` + `Tree-sitter` + `Rayon`) 与 Next.js 16 (`App Router` + `shadcn/ui`) 打造的高并发、低内存 AI 原生全栈 SaaS 底座、工业级混合检索 RAG 引擎与确定性 Agent + MCP 平台。**
@@ -31,6 +32,17 @@ flowchart TD
         Citations["可点击 [^1][^2] 引用角标 & 溯源抽屉"]
         DocStudio["文档 / 代码 AST 解析 & 分块调参台"]
         GenUI["Generative UI 强类型结构化卡片"]
+        AccountUI["/login · /settings/api-keys · /pricing · /analytics"]
+    end
+
+    subgraph SaaS ["v0.4.0 SaaS 多租户网关"]
+        Gateway["Axum 0.8 / CORS / 请求超时"]
+        Auth["租户鉴权 · JWT HS256 / Scoped API Key BLAKE3 · Argon2 密码"]
+        RateLimit["租户限流 · Redis 7 Lua 滑动窗口 · FailClosed 或内存降级"]
+        Reservation["推理 Token 预扣 · 按实际用量结算 / 退款"]
+        Billing["套餐与充值意图 · HMAC-SHA256 Webhook 验签 / 幂等入账"]
+        Cache["租户语义缓存 · pgvector / kb_epoch"]
+        Telemetry["Prometheus GET /metrics · OTel W3C traceparent · 租户用量"]
     end
 
     subgraph Ingest ["纯 Rust 高并发解析与分块引擎 (ai-parser)"]
@@ -40,8 +52,7 @@ flowchart TD
         Blake3["Blake3 内容指纹 & 增量 Diff"]
     end
 
-    subgraph Core ["RAG 核心与网关层 (ai-server + ai-core)"]
-        Gateway["Axum 0.8 路由 / CORS / 超时与限流"]
+    subgraph Core ["RAG 核心 (ai-server + ai-core)"]
         Rewriter["QueryRewriter (查询改写与检索意图路由)"]
         EmbedPipe["BatchEmbeddingPipeline (Semaphore + 退避重试)"]
         Hybrid["HybridSearchService (tokio::join! 双路并发召回)"]
@@ -63,6 +74,7 @@ flowchart TD
         PgFTS[("tsvector + GIN<br/>BM25 / ts_rank_cd 全文检索")]
         PgRel[("conversations / messages<br/>Blake3 原子同步 & GC")]
         PgAgent[("agent_runs / agent_steps / agent_approvals<br/>HITL 检查点 & user_memories")]
+        PgSaaS[("tenants / token_ledger / billing_intents<br/>payment_events / semantic_cache / usage_events")]
     end
 
     subgraph Upstream ["大模型与向量服务商"]
@@ -71,13 +83,26 @@ flowchart TD
     end
 
     DocStudio -->|POST /api/documents/ingest| Gateway
-    Gateway --> Scanner --> Parser --> Chunker --> Blake3
+    AccountUI --> Gateway
+    Gateway -->|受保护路由| Auth --> RateLimit
+    Gateway -->|POST /api/webhooks/billing| Billing
+    RateLimit -->|计费查询与意图| Billing --> PgSaaS
+    Gateway -.-> Telemetry
+    Telemetry -->|后台记录用量| PgSaaS
+    Telemetry -.->|租户用量| AccountUI
+    RateLimit --> Scanner --> Parser --> Chunker --> Blake3
     Blake3 -->|跳过未变更 Chunk / 清理过期向量| PgRel
     Blake3 -->|仅新增/变更 Chunk| EmbedPipe --> Emb
     EmbedPipe -->|UNNEST 原子批量 Upsert| PgVec
 
     ChatUI -->|POST /api/conversations/:id/chat/stream| Gateway
-    Gateway --> Rewriter --> Hybrid
+    RateLimit -->|模型推理请求| Reservation --> PgSaaS
+    Reservation -->|适用的 RAG 请求| Cache
+    Cache <-->|租户范围查找 / 写入| PgSaaS
+    Cache -->|未命中或绕过| Rewriter --> Hybrid
+    Cache -.->|命中时返回缓存回答与引用| ChatUI
+    Cache -.->|命中时全额退款| Reservation
+    Reservation -->|普通对话| Router
     Hybrid -->|Dense 向量路| PgVec
     Hybrid -->|BM25 全文路| PgFTS
     PgVec --> Rerank
@@ -86,10 +111,10 @@ flowchart TD
     Router -.->|1. citations 首包| Citations
     Router -.->|2. delta 毫秒流式| ChatUI
     Router -.->|3. done + referenced_citations| Citations
-    Gateway -->|POST /api/analyze| GenUI
+    Reservation -->|POST /api/analyze| GenUI
 
     AgentUI -->|"/api/agent/runs/stream + approve/reject"| Gateway
-    Gateway --> FSM --> Tools
+    Reservation -->|Agent 推理| FSM --> Tools
     FSM <-->|事务型检查点与长期记忆| PgAgent
     Tools <-->|StdioMcpClient / 知识库检索| MCPServer
     MCPServer <--> Hybrid
@@ -125,7 +150,7 @@ stateDiagram-v2
 
 ---
 
-### 2. 核心里程碑能力（`v0.1.0` → `v0.2.0` → `v0.3.0`）
+### 2. 核心里程碑能力（`v0.1.0` → `v0.2.0` → `v0.3.0` → `v0.4.0`）
 
 #### Month 1 (`v0.1.0`) — 高并发流式对话与全栈底座
 - **极速双向取消 SSE 流控**：基于 `tokio::select!` 监听客户端断连，用户点击「停止生成」或关闭标签页时毫秒级释放上游 LLM 长连接，并将已生成片段附带 `[Interrupted]` 安全落库。
@@ -167,6 +192,16 @@ stateDiagram-v2
    - `ToolRiskLevel::RequiresApproval` 命中敏感工具时原子写入 `agent_runs` / `agent_steps` / `agent_approvals` 检查点，前端展示计划进度条与审批确认卡片，通过 `/approve` 或 `/reject` 精确恢复或终止运行，并在 `approval` 并发冲突下通过 `WHERE status = 'pending'` 保证单次执行不重入。
    - 基于 `user_memories`（`vector(1536)` + HNSW 索引 + `Blake3` 文本哈希去重）实现显式授权的长期记忆结构化提取与同密钥跨会话向量召回。
 
+#### Month 4 (`v0.4.0`) — SaaS 多租户网关、商业化计费、语义缓存与生产可观测性
+
+- **租户鉴权与隔离**。邮箱密码使用 Argon2 校验，登录签发 HS256 JWT。Scoped API Key 明文仅在签发时返回，服务端保存 BLAKE3 摘要与前缀，支持即时吊销。会话、知识库、账本和用量按 `tenant_id` 查询。
+- **Redis 7 原子滑窗**。Lua 脚本使用 Redis 服务端时间执行租户 RPM 配额，超限返回 `429`。Redis 不可用时，`RATE_LIMIT_FAILURE_POLICY=fail_closed` 返回 `503`，`fallback_local` 使用进程内限流。
+- **Token 预扣与计费账本**。推理前预扣额度，余额不足返回 `402`。成功后按实际用量结算，缓存命中全额退款，流式中断按是否已产生输出结算或退款。Owner 或 Admin 可创建充值意图，生产入账和升级由 HMAC-SHA256 签名 Webhook 幂等确认。
+- **租户级语义缓存**。`pgvector` 查找按租户、缓存作用域、模型和 `kb_epoch` 隔离。文档分块变更与 `kb_epoch` 更新在同一个事务中提交，使旧缓存失效。
+- **可观测性与工作台**。`GET /metrics` 暴露 HTTP、RAG、TTFT、Token 和缓存指标，可用 `METRICS_AUTH_TOKEN` 保护。OpenTelemetry 支持 W3C `traceparent` / `tracestate`，并可配置 OTLP 导出。工作台提供 `/login`、`/settings/api-keys`、`/pricing` 和 `/analytics`，用量事件在后台写入 PostgreSQL。
+
+配置与运行行为见 [docs/SAAS.md](docs/SAAS.md)，生产部署见 [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)，并发压测见 [docs/BENCHMARKS.md](docs/BENCHMARKS.md)。
+
 ---
 
 ### 3. Benchmark 与评测实测表现（`--release`）
@@ -184,16 +219,16 @@ stateDiagram-v2
 | **全链路堆内存曲线** | 100 文件索引 + 515 × 1536 维向量 + 32 路并发查询 | 索引后 **22.78 MB** \| 全程峰值 **26.63 MB** |
 | **网关常驻内存（Month 1）** | 生产空载 / 10 路并发 SSE 长连接 | 空载 **~15 MB** \| 10 路并发峰值 **~16.9 MB** |
 
-#### 3.2 `v0.3.0` RAG 黄金评测、MCP 与 HITL 并发压测实测
+#### 3.2 RAG 黄金评测、MCP 与 HITL 并发压测实测
 
-1. **`rag-eval` 离线检索基线**（25 条仓库黄金用例，`crates/` + `README.md` 共 80 文件 / 1,537 Chunks，Top-5，$k=60$）：
+1. **`rag-eval` 离线检索基线**（25 条仓库黄金用例，`crates/` + `README.md` 共 95 文件 / 2,337 Chunks，Top-5，$k=60$）：
 
 | 检索策略 | 用例数 | Recall@5 | Precision@5 | MRR | nDCG@5 | Keyword Cov | p50 (ms) | p99 (ms) |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `vector` | 25 | 0.680 | 0.160 | 0.510 | 0.517 | 0.687 | 1.44 | 1.83 |
-| `keyword` | 25 | 0.900 | 0.216 | 0.785 | 0.794 | 0.827 | 0.11 | 0.22 |
-| `hybrid` | 25 | 0.820 | 0.200 | 0.717 | 0.723 | 0.833 | 1.55 | 2.20 |
-| `hybrid-rerank` | 25 | 0.840 | 0.200 | 0.670 | 0.703 | 0.800 | 1.76 | 2.68 |
+| `vector` | 25 | 0.660 | 0.160 | 0.468 | 0.478 | 0.713 | 2.15 | 2.47 |
+| `keyword` | 25 | 0.820 | 0.200 | 0.767 | 0.764 | 0.847 | 0.11 | 0.23 |
+| `hybrid` | 25 | 0.800 | 0.192 | 0.669 | 0.673 | 0.847 | 2.25 | 2.56 |
+| `hybrid-rerank` | 25 | 0.860 | 0.208 | 0.691 | 0.721 | 0.867 | 2.41 | 3.06 |
 
 2. **纯 Rust MCP 与 128 路并发 HITL 状态机压测（PostgreSQL 17）**：
 
@@ -213,6 +248,28 @@ cargo test -p ai-mcp --test mcp_benchmark --release -- --nocapture
 cargo test -p ai-server --release agent::tests::hitl::hitl_load_baseline -- --ignored --nocapture
 ```
 
+#### 3.3 v0.4.0 SaaS 网关高并发与语义缓存基线（--release，PostgreSQL 17 + Redis 7）
+
+基线在 Windows 回环网络上运行，使用 Docker PostgreSQL 17（`pgvector`）和 Redis 7（Lua 滑窗，`FailClosed`）。RAG 同时覆盖 8 个租户，使用 Mock Embedding 和 `80 ms` 模拟 LLM 上游。环境、负载与采样口径见 [docs/BENCHMARKS.md](docs/BENCHMARKS.md)。
+
+| 场景 | 并发 | 请求数 | QPS | P50 (ms) | P99 (ms) | HTTP 429 | 错误数 |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| JWT `/api/auth/me` | 32 | 1024 | 1124.45 | 26.645 | 36.580 | 0 | 0 |
+| API Key `/api/auth/me`（BLAKE3 摘要 + PostgreSQL 写入 `last_used_at`） | 32 | 1024 | 574.94 | 53.256 | 78.800 | 0 | 0 |
+| Redis Lua Allowed echo burst | 32 | 1024 | 2413.61 | 13.356 | 16.226 | 0 | 0 |
+| Redis Lua Tight echo burst | 64 | 64 | 749.88 | 44.376 | 67.614 | 40 | 0 |
+| Hybrid RAG 冷缓存未命中 | 32 | 128 | 83.13 | 358.596 | 436.543 | 0 | 0 |
+| Semantic Cache 热缓存命中 | 32 | 128 | 133.83 | 224.725 | 272.058 | 0 | 0 |
+
+缓存与账本校验为 `miss_p50_over_hit_p50=1.60`、`warm_hits=128/128`、`cross_tenant_bleed=0`、`reconciled=8/8`。压测进程工作集（WorkingSet）为 `idle 59.48 MiB`、`peak 92.00 MiB`、`post_load 46.50 MiB`。
+
+启动 PostgreSQL 17 和 Redis 7，并按压测文档配置 `DATABASE_URL` 与 `REDIS_URL` 后，在仓库根目录运行。
+
+```powershell
+$env:SQLX_OFFLINE = "true"
+cargo test --release -p ai-server saas_gateway_release_benchmark -- --ignored --nocapture
+```
+
 ---
 
 ### 4. Workspace 目录结构
@@ -226,10 +283,10 @@ Project-Rust/
 │   ├── eval/     # rag-eval 离线黄金集评测 CLI、IR 指标计算（Recall@K / MRR / nDCG@K）与基准测试
 │   ├── mcp/      # 纯 Rust JSON-RPC 2.0 MCP Server (ai-mcp-stdio) 与 StdioMcpClient 适配器
 │   ├── parser/   # Markdown (pulldown-cmark SIMD) + Tree-sitter AST + BPE TokenCounter + Blake3 Diff + Rayon 分块
-│   └── server/   # Axum 0.8 HTTP/SSE 网关（对话流、RAG Citations、Agent 工具与 HITL 审批、长期记忆、/mcp、文档解析与入库）
-├── migrations/   # PostgreSQL 17 迁移脚本（会话/消息、pgvector HNSW、tsvector GIN、embedding_identity、agent_runs/approvals、user_memories）
-├── web/          # Next.js 16 + React 19 + Tailwind CSS v4 + shadcn/ui 前端工作台（RAG 溯源抽屉 + Agent Plan/HITL 审批 + AST 调试台）
-└── docs/         # 部署文档（docs/DEPLOYMENT.md）与 MCP 接入指南（docs/MCP.md）
+│   └── server/   # Axum HTTP/SSE SaaS 网关（租户鉴权、限流、计费、语义缓存、用量与指标、RAG、Agent、MCP）
+├── migrations/   # PostgreSQL 17 迁移（会话/消息、检索索引、Agent、租户、计费账本与支付事件、语义缓存、用量事件）
+├── web/          # Next.js 工作台（RAG、Agent、AST、/login、/settings/api-keys、/pricing、/analytics）
+└── docs/         # SAAS.md、BENCHMARKS.md、DEPLOYMENT.md、MCP.md
 ```
 
 ---
@@ -253,15 +310,16 @@ cargo run -p ai-server
 # 4. 在新终端启动 Next.js 前端
 cd web
 npm install
-npm run dev
+npm run dev -- --port 3001
 ```
-- 前端工作台：`http://localhost:3000`（AST 解析与分块调参页：`/documents`）
+- 前端工作台：`http://localhost:3001`（AST 解析与分块调参页：`/documents`）
 - 后端 API：`http://127.0.0.1:3000`
 
 #### 方式 B：Docker Compose 全栈一键部署
 
 ```powershell
-cp .env.production.example .env
+Copy-Item .env.production.example .env
+# 按部署指南填写 .env 中的生产密钥、模型服务配置与 HTTPS CORS 白名单
 docker compose up -d --build
 ```
 访问 `http://localhost:8080` 即可体验完整流式对话、知识库 RAG 溯源与 Agent Plan/HITL 工作流！
@@ -272,7 +330,7 @@ docker compose up -d --build
 
 | 方法 | 路径 | 功能说明 |
 | :--- | :--- | :--- |
-| **GET** | `/api/health` | 服务健康检查与当前引擎版本 |
+| **GET** | `/api/health` | 服务健康检查与限流器状态 |
 | **GET** | `/api/models` | 查询可用模型与路由档位（`fast` / `reasoning`） |
 | **POST** | `/api/conversations` | 创建新会话 |
 | **GET** | `/api/conversations` | 会话列表查询 |
@@ -294,7 +352,19 @@ docker compose up -d --build
 | **POST** | `/api/documents/ingest` | **全链路增量入库（解析 → 分块 → Blake3 Diff → 限流批量嵌入 → 原子 Upsert & 过期 GC）** |
 | **POST** | `/api/search/vector` | `pgvector` HNSW 语义余弦检索 |
 | **POST** | `/api/search/hybrid` | 双路并发召回（`pgvector` + `tsvector` GIN）与纯 Rust RRF 融合重排 |
+| **POST** | `/api/auth/register` | 创建工作区并签发 JWT |
+| **POST** | `/api/auth/login` | 邮箱密码登录并签发 JWT |
+| **GET** | `/api/auth/me` | 获取当前租户、身份与凭证类型 |
+| **GET / POST** | `/api/auth/members` | 列出或新增工作区成员 |
+| **GET / POST** | `/api/auth/api-keys` | 列出或签发租户的 Scoped API Key |
+| **DELETE** | `/api/auth/api-keys/{id}` | 吊销指定 API Key |
+| **GET** | `/api/billing/summary` | 获取 Token 余额、账本汇总、对账状态与套餐目录 |
+| **GET** | `/api/billing/ledger` | 分页查询 Token 账本流水 |
+| **GET / POST** | `/api/billing/intents` | 查询或创建充值及升级意图 |
 | **POST** | `/api/webhooks/billing` | 校验支付通知的 HMAC 签名，并幂等地完成入账与套餐升级 |
+| **GET** | `/api/analytics/overview` | 租户用量概览、预估成本、延迟与缓存命中率 |
+| **GET** | `/api/analytics/daily`、`/api/analytics/models`、`/api/analytics/tools` | UTC 每日用量、模型分布与工具调用明细 |
+| **GET** | `/metrics` | Prometheus 文本指标，可用 `METRICS_AUTH_TOKEN` 启用 Bearer 鉴权 |
 
 `/api/agent/chat/stream` 可接收可选的 `memory` 对象。客户端生成并私下保存随机 UUID v4，在 `memory.key` 中复用它，即可跨对话召回该密钥下的相关记忆。只有同时传入 `memory.remember: true` 时，服务端才会在成功回答后尝试从本次用户消息提取偏好、项目约束或历史决策。相同文本按 Blake3 指纹去重。省略 `memory` 即关闭读写。
 
@@ -311,9 +381,15 @@ JSON 请求需要 `event_id`、`tenant_id` 和 `event_type`，事件类型支持
 <a name="english-documentation"></a>
 ## English Documentation
 
-**Project Rust (`v0.3.0`)** is a production-grade, ultra-low-memory **AI Native Full-Stack SaaS, High-Performance Hybrid RAG Engine & Deterministic Agent/MCP Platform** built with **Rust (`Axum 0.8` + `Tokio` + `SQLx` + `Tree-sitter` + `Rayon`)**, **PostgreSQL 17 (`pgvector` HNSW + `tsvector` GIN)**, and **Next.js 16 (`App Router` + `Tailwind CSS v4` + `shadcn/ui`)**.
+**Project Rust (`v0.4.0`)** is a production-grade, ultra-low-memory **AI Native Full-Stack SaaS, High-Performance Hybrid RAG Engine & Deterministic Agent/MCP Platform** built with **Rust (`Axum 0.8` + `Tokio` + `SQLx` + `Tree-sitter` + `Rayon`)**, **PostgreSQL 17 (`pgvector` HNSW + `tsvector` GIN)**, and **Next.js 16 (`App Router` + `Tailwind CSS v4` + `shadcn/ui`)**.
 
-### Key Capabilities
+### Key SaaS Capabilities
+
+- **Tenant authentication and access control.** HS256 JWTs and scoped API keys identify the tenant. Passwords use Argon2, and API keys are stored as BLAKE3 digests with a display prefix. The workbench exposes `/login` and `/settings/api-keys`.
+- **Tenant rate limits and billing.** Redis 7 applies a Lua sliding window with configurable fail-closed or in-memory fallback behavior. Inference reserves tokens against the tenant balance and settles through the ledger. The `/pricing` page selects a package for a billing intent. In production, an idempotent HMAC-SHA256 webhook confirms credits and plan upgrades.
+- **Semantic cache and observability.** PostgreSQL `pgvector` cache lookups are scoped by tenant, cache scope, model and knowledge-base epoch. Hits refund the reservation. `GET /metrics` exposes Prometheus metrics, OpenTelemetry carries W3C trace context, and `/analytics` shows tenant usage.
+
+### RAG, Agent and MCP
 
 - **Zero-Copy Document & Multi-Language AST Ingestion (`ai-parser`)**:
   - SIMD-accelerated Markdown parsing (`pulldown-cmark`) preserving nested heading breadcrumbs and intact fenced code blocks.
@@ -335,15 +411,19 @@ JSON 请求需要 `event_id`、`tenant_id` 和 `event_type`，事件类型支持
   - DAG `PlanAndExecuteEngine` with Kahn topological validation, `ReflectionDecision` recovery, `ParallelStepRunner` (`JoinSet` + `Semaphore` waves for independent read-only steps), and PostgreSQL-backed HITL checkpoints (`agent_runs`, `agent_steps`, `agent_approvals`) surfaced in the Next.js Agent Plan & Approval UI.
   - Explicit opt-in long-term memory extraction & pgvector recall (`user_memories`) deduplicated by Blake3 content hashes.
 
-### Release Benchmark Summary (`v0.3.0`, `--release`)
+### Release Benchmark Highlights (`v0.4.0`, `--release`)
 
 | Benchmark / Evaluation Suite | Measured Result |
 | :--- | :--- |
+| **Tenant authentication, 32 concurrent requests** | JWT **1124.45 QPS**, P50 **26.645 ms**, P99 **36.580 ms** \| API key **574.94 QPS**, P50 **53.256 ms**, P99 **78.800 ms** |
+| **Redis Lua sliding window** | Allowed echo burst **2413.61 QPS** \| Tight burst **749.88 QPS**, **40 HTTP 429** out of 64 requests, zero errors |
+| **Hybrid RAG and semantic cache, 80 ms mock upstream** | Cold miss **83.13 QPS**, P50 **358.596 ms** \| Warm hit **133.83 QPS**, P50 **224.725 ms** \| **128/128** warm hits and **0** cross-tenant responses |
+| **Benchmark process working set** | Idle **59.48 MiB** \| Peak **92.00 MiB** \| Post-load **46.50 MiB** |
 | **Parallel AST + Markdown Chunking (100 files, 515 chunks)** | **73.55 ms** (**7,002 chunks/s**) |
 | **Pure-Rust RRF Fusion (50 + 50 → Top-10, 1,000 runs)** | **p50 = 150.7 µs** \| p99 = 234.8 µs |
 | **32x Concurrent Dual-Channel Recall + RRF / RAG SSE TTFT** | Hybrid+RRF **p50 = 1.23 ms** \| E2E TTFT **p50 = 17.45 ms** (**1,080.4 QPS**) |
-| **`rag-eval` 25-Case Golden Baseline (80 files / 1,537 chunks, Top-5)** | `hybrid` Recall@5 = **0.820**, MRR = **0.717** \| `hybrid-rerank` Recall@5 = **0.840**, p50 = **1.76 ms** \| `keyword` Recall@5 = **0.900** |
+| **`rag-eval` 25-Case Golden Baseline (95 files / 2,337 chunks, Top-5)** | `hybrid` Recall@5 = **0.800**, MRR = **0.669** \| `hybrid-rerank` Recall@5 = **0.860**, MRR = **0.691** \| `keyword` Recall@5 = **0.820** |
 | **Pure-Rust MCP (`ai-mcp-stdio` / 8-worker in-process)** | Stdio **6,373.0 req/s**, p50 = **0.151 ms**, RSS **8.30–8.72 MB** \| In-process **86,892.3 req/s** |
 | **128x Concurrent HITL Pause / Decision Stress (`pgvector:pg17`)** | **1,937.32 ms** total (64 approved, 64 rejected, 128 conflicts) \| Pause p50 = **284.80 ms** \| Peak WS **50.93 MiB** |
 
-For production deployment instructions, see [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) and [docs/MCP.md](docs/MCP.md).
+See the [SaaS operations guide](docs/SAAS.md), [benchmark setup and results](docs/BENCHMARKS.md), [production deployment guide](docs/DEPLOYMENT.md), and [MCP integration guide](docs/MCP.md).

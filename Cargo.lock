@@ -27,7 +27,7 @@ dependencies = [
 
 [[package]]
 name = "ai-agent"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "ai-core",
  "ai-parser",
@@ -45,7 +45,7 @@ dependencies = [
 
 [[package]]
 name = "ai-core"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "ai-parser",
  "anyhow",
@@ -71,7 +71,7 @@ dependencies = [
 
 [[package]]
 name = "ai-db"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "chrono",
  "serde",
@@ -84,7 +84,7 @@ dependencies = [
 
 [[package]]
 name = "ai-eval"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "ai-core",
  "ai-parser",
@@ -99,7 +99,7 @@ dependencies = [
 
 [[package]]
 name = "ai-mcp"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "ai-agent",
  "ai-core",
@@ -115,7 +115,7 @@ dependencies = [
 
 [[package]]
 name = "ai-parser"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "blake3",
  "ignore",
@@ -137,7 +137,7 @@ dependencies = [
 
 [[package]]
 name = "ai-server"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "ai-agent",
  "ai-core",
