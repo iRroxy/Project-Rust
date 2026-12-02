@@ -1,0 +1,17 @@
+{
+  "name": "desktop-nsh",
+  "id": "com.example.desktopnsh",
+  "version": "0.4.0",
+  "build": 1,
+  "theme": "./theme.json",
+  "capabilities": {
+    "application": true,
+    "windows": { "kinds": ["normal"], "max": 1 },
+    "network": {
+      "http": [
+        { "host": "127.0.0.1", "port": 3000, "schemes": ["http"], "methods": ["GET"], "paths": ["/api/health"] },
+        { "host": "127.0.0.1", "port": 3000, "schemes": ["http"], "methods": ["POST"], "paths": ["/api/chat"] }
+      ]
+    }
+  }
+}

@@ -1,0 +1,59 @@
+{
+  "cssVars": {
+    "theme": {
+      "radius": "8px",
+      "radius-panel": "12px",
+      "font-mono": "Consolas"
+    },
+    "light": {
+      "background": "#F2F5F7",
+      "foreground": "#172934",
+      "chrome": "#EAF0F3",
+      "sidebar": "#EAF0F3",
+      "card": "#FFFFFF",
+      "muted": "#EEF3F6",
+      "muted-foreground": "#506573",
+      "border": "#D7E1E7",
+      "input": "#BCCDD6",
+      "primary": "#12665D",
+      "primary-foreground": "#FFFFFF",
+      "primary-hover": "#0E574F",
+      "primary-pressed": "#0B4943",
+      "accent": "#D9ECE8",
+      "accent-foreground": "#14584F",
+      "hover": "#DFE8ED",
+      "pressed": "#D3E1E8",
+      "ring": "#177C70",
+      "positive": "#12634C",
+      "positive-surface": "#E1F2EA",
+      "caution": "#77501C",
+      "caution-surface": "#FCF0D8",
+      "destructive": "#A83444"
+    },
+    "dark": {
+      "background": "#141E25",
+      "foreground": "#EAF2F5",
+      "chrome": "#101A21",
+      "sidebar": "#101A21",
+      "card": "#1B2932",
+      "muted": "#233541",
+      "muted-foreground": "#AAC0CB",
+      "border": "#344956",
+      "input": "#4E6673",
+      "primary": "#81D7C5",
+      "primary-foreground": "#102D29",
+      "primary-hover": "#A3E6D7",
+      "primary-pressed": "#68C6B3",
+      "accent": "#244941",
+      "accent-foreground": "#A5E6D8",
+      "hover": "#263A46",
+      "pressed": "#304955",
+      "ring": "#81D7C5",
+      "positive": "#A3E4C9",
+      "positive-surface": "#223F36",
+      "caution": "#F3CD96",
+      "caution-surface": "#493824",
+      "destructive": "#FF9BA7"
+    }
+  }
+}
