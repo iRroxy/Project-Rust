@@ -232,7 +232,7 @@
     2. 更新 `README.md`（中英文）补充 SaaS 鉴权/计费/可观测性/语义缓存架构与实测指标，并重跑 `ai-eval` 黄金基线验证。
   - **验收 Commit**：`git commit -m "docs: update README and manifests for v0.4.0 SaaS milestone"`
 
-- [ ] **Day 120（第四月收官里程碑）：发布 Git Tag `v0.4.0`（可选后续：异步后台 Agent）**
+- [x] **Day 120（第四月收官里程碑）：发布 Git Tag `v0.4.0`（可选后续：异步后台 Agent）**
   - **45 min 实战**：
     1. 复核全仓库构建、测试与文档链接零坏链，打上正式本地 Git Tag：`git tag -a v0.4.0`。
     2. （收官后评估按需扩展：**异步后台 Agent** — `AgentRunManager`、`202 Accepted`、断线重连 `GET /api/agent/runs/{id}/events` 与 `POST /api/agent/runs/{id}/cancel`）。
