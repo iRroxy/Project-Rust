@@ -549,6 +549,7 @@ pub async fn rag_chat_stream(
     }
 
     let selection = state.resolve_model_selection(payload.tier, payload.model.as_deref())?;
+    let mut usage = crate::analytics::Usage::start(&state, &ctx, endpoint, selection);
     let span = tracing::info_span!(
         "llm.stream",
         llm.route = endpoint.as_str(),
@@ -581,6 +582,7 @@ pub async fn rag_chat_stream(
             state
                 .telemetry
                 .observe_semantic_cache(&span, endpoint, CacheStatus::Hit, saved_tokens);
+            usage.record_hit(&state, &hit).await;
             let done = RagStreamDone {
                 referenced_citations: extract_citation_indices(
                     &hit.record.response_text,
@@ -595,6 +597,7 @@ pub async fn rag_chat_stream(
         CacheLookupResult::Miss(prepared) => (CacheStatus::Miss, prepared),
         CacheLookupResult::Bypass => (CacheStatus::Bypass, None),
     };
+    usage.cache_status(cache_status);
     state
         .telemetry
         .observe_semantic_cache(&span, endpoint, cache_status, 0);
@@ -623,6 +626,9 @@ pub async fn rag_chat_stream(
         Ok(stream) => stream,
         Err(error) => {
             metrics.finish(LlmOutcome::Error, input_tokens, 0);
+            usage
+                .record(&state, LlmOutcome::Error, input_tokens, 0)
+                .await;
             return Err(error.into());
         }
     };
@@ -641,11 +647,11 @@ pub async fn rag_chat_stream(
             }
             .await;
             let output_tokens = count_tokens(&full_response);
-            metrics.finish(
-                LlmOutcome::from_stream(&streamed),
-                input_tokens,
-                output_tokens,
-            );
+            let outcome = LlmOutcome::from_stream(&streamed);
+            metrics.finish(outcome, input_tokens, output_tokens);
+            usage
+                .record(&state, outcome, input_tokens, output_tokens)
+                .await;
             if !streamed? {
                 return Ok(());
             }

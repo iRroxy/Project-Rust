@@ -388,6 +388,7 @@ pub async fn agent_chat_stream(
         .transpose()?;
 
     let endpoint = LlmEndpoint::AgentChatStream;
+    let usage = crate::analytics::Usage::start(&state, &ctx, endpoint, selection);
     let guard = TokenReservationGuard::reserve(
         state.db.clone(),
         &ctx,
@@ -454,6 +455,9 @@ pub async fn agent_chat_stream(
 
         let Some(loop_result) = loop_result else {
             metrics.finish(LlmOutcome::Interrupted, input_tokens, 0);
+            usage
+                .record(&state, LlmOutcome::Interrupted, input_tokens, 0)
+                .await;
             tracing::info!("Agent SSE client disconnected");
             guard
                 .refund_best_effort(json!({ "reason": "client_disconnected" }))
@@ -485,12 +489,18 @@ pub async fn agent_chat_stream(
                     && tx.send(Ok(delta_event)).await.is_err()
                 {
                     metrics.finish(LlmOutcome::Interrupted, input_tokens, output_tokens);
+                    usage
+                        .record(&state, LlmOutcome::Interrupted, input_tokens, output_tokens)
+                        .await;
                     guard
                         .refund_best_effort(json!({ "reason": "client_disconnected" }))
                         .await;
                     return;
                 }
                 metrics.finish(LlmOutcome::Ok, input_tokens, output_tokens);
+                usage
+                    .record(&state, LlmOutcome::Ok, input_tokens, output_tokens)
+                    .await;
                 if let Some(memory) = &memory {
                     tokio::select! {
                         _ = tx.closed() => {},
@@ -518,6 +528,9 @@ pub async fn agent_chat_stream(
             }
             Err(err) => {
                 metrics.finish(LlmOutcome::Error, input_tokens, 0);
+                usage
+                    .record(&state, LlmOutcome::Error, input_tokens, 0)
+                    .await;
                 let (code, message) = error_code_and_message(&err);
                 tracing::warn!(code, error = %message, "Agent execution loop terminated with error");
                 guard
@@ -941,6 +954,7 @@ pub async fn start_agent_run(
     let tenant_id = ctx.tenant_id;
 
     let endpoint = LlmEndpoint::AgentRun;
+    let usage = crate::analytics::Usage::start(&state, &ctx, endpoint, selection);
     let (run_rec, guard) = create_reserved_run(&state, &ctx, goal, endpoint.as_str()).await?;
 
     let engine = PlanAndExecuteEngine::new(
@@ -965,6 +979,9 @@ pub async fn start_agent_run(
         Ok(outcome) => outcome,
         Err(err) => {
             metrics.finish(LlmOutcome::Error, goal_tokens, 0);
+            usage
+                .record(&state, LlmOutcome::Error, goal_tokens, 0)
+                .await;
             record_start_failure(&state.db, tenant_id, run_rec.id, goal, &err.to_string()).await;
             guard
                 .refund_best_effort(json!({ "reason": "agent_plan_failed" }))
@@ -973,11 +990,11 @@ pub async fn start_agent_run(
         }
     };
     let (input_tokens, output_tokens) = count_run_tokens(goal_tokens, &outcome);
-    metrics.finish(
-        plan_llm_outcome(&outcome.state),
-        input_tokens,
-        output_tokens,
-    );
+    let llm_outcome = plan_llm_outcome(&outcome.state);
+    metrics.finish(llm_outcome, input_tokens, output_tokens);
+    usage
+        .record(&state, llm_outcome, input_tokens, output_tokens)
+        .await;
 
     if let Err(err) = persist_plan_outcome(&state.db, tenant_id, run_rec.id, &mut outcome).await {
         record_start_failure(
@@ -1035,6 +1052,7 @@ pub async fn start_agent_run_stream(
     let tenant_id = ctx.tenant_id;
 
     let endpoint = LlmEndpoint::AgentRunStream;
+    let usage = crate::analytics::Usage::start(&state, &ctx, endpoint, selection);
     let (run_rec, guard) = create_reserved_run(&state, &ctx, &goal, endpoint.as_str()).await?;
 
     let (tx, rx) = mpsc::unbounded_channel();
@@ -1074,6 +1092,9 @@ pub async fn start_agent_run_stream(
             Ok(outcome) => outcome,
             Err(err) => {
                 metrics.finish(LlmOutcome::Error, goal_tokens, 0);
+                usage
+                    .record(&state, LlmOutcome::Error, goal_tokens, 0)
+                    .await;
                 record_start_failure(&state.db, tenant_id, run_rec.id, &goal, &err.to_string())
                     .await;
                 guard
@@ -1100,6 +1121,9 @@ pub async fn start_agent_run_stream(
                 Ok(pending) => pending,
                 Err(err) => {
                     metrics.finish(LlmOutcome::Error, input_tokens, output_tokens);
+                    usage
+                        .record(&state, LlmOutcome::Error, input_tokens, output_tokens)
+                        .await;
                     tracing::error!(error = %err, "Failed to persist agent run outcome");
                     record_start_failure(
                         &state.db,
@@ -1136,6 +1160,9 @@ pub async fn start_agent_run_stream(
             .await
         {
             metrics.finish(LlmOutcome::Error, input_tokens, output_tokens);
+            usage
+                .record(&state, LlmOutcome::Error, input_tokens, output_tokens)
+                .await;
             tracing::error!(run_id = %run_rec.id, %error, "Could not settle agent run tokens");
             send_run_event(
                 &tx,
@@ -1159,6 +1186,9 @@ pub async fn start_agent_run_stream(
 
         if let Some(approval) = pending_rec {
             metrics.finish(llm_outcome, input_tokens, output_tokens);
+            usage
+                .record(&state, llm_outcome, input_tokens, output_tokens)
+                .await;
             send_run_event(
                 &tx,
                 "approval_required",
@@ -1181,6 +1211,9 @@ pub async fn start_agent_run_stream(
             send_run_event(&tx, "delta", answer);
         }
         metrics.finish(llm_outcome, input_tokens, output_tokens);
+        usage
+            .record(&state, llm_outcome, input_tokens, output_tokens)
+            .await;
 
         let reason = match &outcome.state {
             AgentState::Failed { reason, .. } | AgentState::Cancelled { reason, .. } => {
@@ -1317,6 +1350,7 @@ async fn finish_approved_run(
         PlanExecutionConfig::default(),
     );
     let mut executed_steps = Vec::new();
+    let analytics_usage = crate::analytics::Usage::start(&state, &ctx, endpoint, selection);
     let metrics = state.start_llm_request(endpoint, selection);
     let span = tracing::info_span!(
         "agent.execute",
@@ -1343,11 +1377,18 @@ async fn finish_approved_run(
     let usage = match &resumed {
         Ok(outcome) => {
             let (input, output) = count_resume_tokens(agent_state.goal(), outcome, &executed_steps);
-            metrics.finish(plan_llm_outcome(&outcome.state), input, output);
+            let llm_outcome = plan_llm_outcome(&outcome.state);
+            metrics.finish(llm_outcome, input, output);
+            analytics_usage
+                .record(&state, llm_outcome, input, output)
+                .await;
             input + output
         }
         Err(_) => {
             metrics.finish(LlmOutcome::Error, input_tokens, 0);
+            analytics_usage
+                .record(&state, LlmOutcome::Error, input_tokens, 0)
+                .await;
             0
         }
     };

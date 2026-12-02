@@ -172,7 +172,7 @@ pub enum LlmOutcome {
 }
 
 impl LlmOutcome {
-    const fn as_str(self) -> &'static str {
+    pub(crate) const fn as_str(self) -> &'static str {
         match self {
             Self::Ok => "ok",
             Self::Error => "error",

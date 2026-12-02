@@ -1,5 +1,6 @@
 mod agent;
 mod agent_memory;
+mod analytics;
 mod auth;
 pub mod billing;
 mod conversations;
@@ -17,6 +18,8 @@ mod stream;
 mod telemetry;
 
 use crate::{
+    analytics::Usage,
+    auth::TenantContext,
     billing::count_tokens,
     error::{AppError, AppResult},
     state::{AppConfig, AppState, ModelsInfo},
@@ -120,6 +123,7 @@ struct ChatResponse {
 
 async fn chat(
     State(state): State<AppState>,
+    ctx: TenantContext,
     Json(payload): Json<ChatRequest>,
 ) -> AppResult<Json<ChatResponse>> {
     let prompt = payload.prompt.trim();
@@ -128,6 +132,7 @@ async fn chat(
     }
 
     let selection = state.resolve_model_selection(payload.tier, payload.model.as_deref())?;
+    let usage = Usage::start(&state, &ctx, LlmEndpoint::Chat, selection);
     let input_tokens = count_tokens(prompt);
     let metrics = state.start_llm_request(LlmEndpoint::Chat, selection);
     let result = state
@@ -142,11 +147,18 @@ async fn chat(
         .await;
     let reply = match result {
         Ok(reply) => {
-            metrics.finish(LlmOutcome::Ok, input_tokens, count_tokens(&reply));
+            let output_tokens = count_tokens(&reply);
+            metrics.finish(LlmOutcome::Ok, input_tokens, output_tokens);
+            usage
+                .record(&state, LlmOutcome::Ok, input_tokens, output_tokens)
+                .await;
             reply
         }
         Err(error) => {
             metrics.finish(LlmOutcome::Error, input_tokens, 0);
+            usage
+                .record(&state, LlmOutcome::Error, input_tokens, 0)
+                .await;
             return Err(error.into());
         }
     };
@@ -287,6 +299,10 @@ pub fn build_app(state: AppState) -> Router {
         ));
 
     let tenant_standard_routes = Router::new()
+        .route("/api/analytics/overview", get(analytics::overview))
+        .route("/api/analytics/daily", get(analytics::daily))
+        .route("/api/analytics/models", get(analytics::models))
+        .route("/api/analytics/tools", get(analytics::tools))
         .route("/api/billing/summary", get(billing::get_billing_summary))
         .route("/api/billing/ledger", get(billing::get_billing_ledger))
         .route(

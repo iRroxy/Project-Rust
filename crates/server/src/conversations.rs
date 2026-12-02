@@ -271,16 +271,23 @@ pub async fn chat(
             (history_messages, None)
         };
         let input_tokens = count_chat_input(&messages);
+        let usage = crate::analytics::Usage::start(&state, &ctx, endpoint, selection);
         let metrics = state.start_llm_request(endpoint, selection);
         let reply = match state.llm.chat_completion(&messages, selection).await {
             Ok(reply) => reply,
             Err(error) => {
                 metrics.finish(LlmOutcome::Error, input_tokens, 0);
+                usage
+                    .record(&state, LlmOutcome::Error, input_tokens, 0)
+                    .await;
                 return Err(error.into());
             }
         };
         let output_tokens = count_tokens(&reply);
         metrics.finish(LlmOutcome::Ok, input_tokens, output_tokens);
+        usage
+            .record(&state, LlmOutcome::Ok, input_tokens, output_tokens)
+            .await;
         let (saved, _) = save_assistant_reply(&state, id, &reply, packet.as_ref()).await?;
         Ok((saved, input_tokens, output_tokens))
     }
@@ -336,6 +343,7 @@ pub async fn chat_stream(
     } = prepare_chat(&state, &ctx, id, &payload, endpoint.as_str()).await?;
     let prompt = payload.prompt.trim();
     let history_messages = history_to_chat_messages(&history);
+    let mut usage = crate::analytics::Usage::start(&state, &ctx, endpoint, selection);
 
     let span = tracing::info_span!(
         "llm.stream",
@@ -387,6 +395,7 @@ pub async fn chat_stream(
             state
                 .telemetry
                 .observe_semantic_cache(&span, endpoint, CacheStatus::Hit, saved_tokens);
+            usage.record_hit(&state, &hit).await;
             let done = StreamDone {
                 message_id: saved.id,
                 citations: packet
@@ -401,6 +410,7 @@ pub async fn chat_stream(
         CacheLookupResult::Miss(prepared) => (CacheStatus::Miss, prepared),
         CacheLookupResult::Bypass => (CacheStatus::Bypass, None),
     };
+    usage.cache_status(cache_status);
     state
         .telemetry
         .observe_semantic_cache(&span, endpoint, cache_status, 0);
@@ -442,6 +452,7 @@ pub async fn chat_stream(
     let (citations_packet, stream, input_tokens, mut metrics) = match setup {
         Ok(setup) => setup,
         Err(error) => {
+            usage.record(&state, LlmOutcome::Error, 0, 0).await;
             guard
                 .refund_best_effort(json!({ "reason": "stream_setup_failed" }))
                 .await;
@@ -466,11 +477,11 @@ pub async fn chat_stream(
             }
             .await;
             let output_tokens = count_tokens(&full_response);
-            metrics.finish(
-                LlmOutcome::from_stream(&streamed),
-                input_tokens,
-                output_tokens,
-            );
+            let outcome = LlmOutcome::from_stream(&streamed);
+            metrics.finish(outcome, input_tokens, output_tokens);
+            usage
+                .record(&state, outcome, input_tokens, output_tokens)
+                .await;
             let completed = streamed?;
             if !completed {
                 if !full_response.is_empty() && !full_response.ends_with('\n') {

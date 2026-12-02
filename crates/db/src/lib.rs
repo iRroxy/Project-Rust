@@ -1,4 +1,5 @@
 pub mod agent_runs;
+pub mod analytics;
 pub mod chunks;
 pub mod conversations;
 pub mod message;
@@ -10,6 +11,12 @@ pub mod user_memories;
 pub use agent_runs::{
     AgentApprovalRecord, AgentRunDetail, AgentRunRecord, AgentRunRepoError, AgentRunRepository,
     AgentStepRecord, NewAgentApproval, NewAgentRun, NewAgentStep,
+};
+pub use analytics::{
+    AnalyticsOverview, AnalyticsRepoError, AnalyticsRepository, DEFAULT_ANALYTICS_BREAKDOWN_LIMIT,
+    DEFAULT_ANALYTICS_WINDOW_DAYS, DailyUsageBucket, MAX_ANALYTICS_BREAKDOWN_LIMIT,
+    MAX_ANALYTICS_WINDOW_DAYS, ModelUsageBreakdown, NewUsageEvent, ToolUsageBreakdown,
+    UsageEventRecord, estimate_cost_micros, micros_to_usd,
 };
 pub use chunks::{
     BatchUpsertSummary, ChunkRepoError, ChunkRepository, DEFAULT_UPSERT_BATCH_SIZE,
@@ -65,6 +72,22 @@ mod tests {
             .fetch_one(pool)
             .await
             .unwrap()
+    }
+
+    #[test]
+    fn embedded_migrations_include_usage_events_and_analytics_indexes() {
+        let migration = MIGRATOR
+            .iter()
+            .find(|migration| migration.version == 20261202100000)
+            .unwrap();
+        for statement in [
+            "CREATE TABLE usage_events",
+            "ON usage_events (tenant_id, created_at DESC)",
+            "ON usage_events (tenant_id, model, created_at DESC)",
+            "ON agent_steps (run_id, tool_name, created_at DESC) WHERE tool_name IS NOT NULL",
+        ] {
+            assert!(migration.sql.contains(statement));
+        }
     }
 
     #[test]

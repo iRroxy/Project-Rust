@@ -154,7 +154,7 @@
     2. 在 `/api/documents/ingest` 成功后自动递增租户 `kb_epoch` 使旧缓存自然失效。
   - **验收 Commit**：`git commit -m "feat(server): integrate semantic cache fast-path with automatic KB invalidation"`
 
-- [ ] **Day 109：多维度用量统计与成本分析聚合 API (`/api/analytics`)**
+- [x] **Day 109：多维度用量统计与成本分析聚合 API (`/api/analytics`)**
   - **10 min 速览**：利用 SQL 时间桶（`date_trunc`）与索引聚合输出低延迟用量趋势。
   - **30 min 实战**：
     1. 实现 `GET /api/analytics/overview`（总请求数、Token 消耗、缓存命中率、P95 延迟与估算节省成本）。
