@@ -2058,17 +2058,63 @@ mod tests {
     }
 
     fn assert_nonnegative_running_balance(rows: &[TokenLedgerEntry], expected: i64) {
-        let mut running_balance = 0;
+        let mut total_delta = 0_i64;
+        let mut out_degree: std::collections::HashMap<i64, usize> =
+            std::collections::HashMap::new();
+        let mut in_degree: std::collections::HashMap<i64, usize> = std::collections::HashMap::new();
         for row in rows {
-            running_balance += row.delta;
             assert!(
-                running_balance >= 0,
-                "negative running balance after {} ({})",
+                row.balance_after >= 0,
+                "negative balance_after {} after {} ({})",
+                row.balance_after,
                 row.id,
                 row.entry_type
             );
+            let before = row.balance_after - row.delta;
+            assert!(
+                before >= 0,
+                "negative balance before {} ({}): {}",
+                row.id,
+                row.entry_type,
+                before
+            );
+            total_delta += row.delta;
+            *out_degree.entry(before).or_insert(0) += 1;
+            *in_degree.entry(row.balance_after).or_insert(0) += 1;
         }
-        assert_eq!(running_balance, expected);
+        assert_eq!(total_delta, expected);
+
+        // `created_at` uses PostgreSQL transaction start time (`NOW()`) and `id` is UUIDv4,
+        // so serialize-order verification must inspect the state transition chain `(before -> balance_after)`.
+        let states: std::collections::BTreeSet<i64> =
+            out_degree.keys().chain(in_degree.keys()).copied().collect();
+        if expected == 0 {
+            assert!(out_degree.get(&0).copied().unwrap_or(0) >= 1);
+            for state in states {
+                assert_eq!(
+                    in_degree.get(&state).copied().unwrap_or(0),
+                    out_degree.get(&state).copied().unwrap_or(0),
+                    "unbalanced ledger transition degree at state {state}"
+                );
+            }
+        } else {
+            for state in states {
+                let in_cnt = in_degree.get(&state).copied().unwrap_or(0) as isize;
+                let out_cnt = out_degree.get(&state).copied().unwrap_or(0) as isize;
+                let expected_net = if state == 0 {
+                    -1
+                } else if state == expected {
+                    1
+                } else {
+                    0
+                };
+                assert_eq!(
+                    in_cnt - out_cnt,
+                    expected_net,
+                    "unbalanced ledger transition degree at state {state}"
+                );
+            }
+        }
     }
 
     async fn assert_streaming_balance(pool: &PgPool, app: &Router, token: &str, expected: i64) {

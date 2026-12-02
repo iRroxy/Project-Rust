@@ -135,6 +135,8 @@ pub struct IngestDocumentRequest {
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct IngestDocumentResponse {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kb_epoch: Option<i64>,
     pub document_id: String,
     pub filename: String,
     pub provider: String,
@@ -552,7 +554,9 @@ pub async fn ingest_document(
         "Completed incremental document ingestion pipeline"
     );
 
+    let kb_epoch = invalidate_semantic_cache(&state, ctx.tenant_id).await?;
     Ok(Json(IngestDocumentResponse {
+        kb_epoch: Some(kb_epoch),
         document_id,
         filename,
         provider: state.embeddings.provider_name().to_string(),
@@ -581,15 +585,33 @@ pub async fn delete_document(
     ctx.require_admin_or_owner()?;
     let doc_id = document_id.trim();
     if doc_id.is_empty() {
-        return Err(AppError::BadRequest("document_id cannot be empty".to_string()));
+        return Err(AppError::BadRequest(
+            "document_id cannot be empty".to_string(),
+        ));
     }
 
-    let deleted = ChunkRepository::delete_chunks_by_document(&state.db, ctx.tenant_id, doc_id).await?;
+    let deleted =
+        ChunkRepository::delete_chunks_by_document(&state.db, ctx.tenant_id, doc_id).await?;
     if deleted == 0 {
         return Err(AppError::NotFound(format!("document '{doc_id}' not found")));
     }
+    invalidate_semantic_cache(&state, ctx.tenant_id).await?;
 
     Ok(StatusCode::NO_CONTENT)
+}
+
+async fn invalidate_semantic_cache(state: &AppState, tenant_id: uuid::Uuid) -> AppResult<i64> {
+    let epoch = ai_db::TenantRepository::new(state.db.clone())
+        .bump_kb_epoch(tenant_id)
+        .await?;
+    if let Err(error) = state
+        .semantic_cache
+        .purge_stale_epochs(tenant_id, epoch)
+        .await
+    {
+        tracing::warn!(%tenant_id, %error, kb_epoch = epoch, "Semantic cache cleanup failed");
+    }
+    Ok(epoch)
 }
 
 #[cfg(test)]
@@ -629,6 +651,7 @@ mod tests {
             jwt_ttl_secs: 3600,
             auth_required: false,
             embedding: crate::state::EmbeddingConfig::default(),
+            semantic_cache: crate::state::SemanticCacheConfig::default(),
             reranker: crate::state::RerankerConfig::default(),
             rate_limit: crate::rate_limit::RateLimitConfig::default(),
             billing: crate::state::BillingConfig::default(),

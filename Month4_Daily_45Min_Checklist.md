@@ -147,7 +147,7 @@
     2. 在 `crates/db` 实现 `SemanticCacheRepository` 与缓存读取/写入/过期清理逻辑。
   - **验收 Commit**：`git commit -m "feat(cache): add tenant-scoped pgvector semantic cache schema and repository"`
 
-- [ ] **Day 108：网关接入语义缓存快路径（0 LLM 成本毫秒级命中与知识库变更自动失效）**
+- [x] **Day 108：网关接入语义缓存快路径（0 LLM 成本毫秒级命中与知识库变更自动失效）**
   - **10 min 速览**：处理流式与非流式问答的语义缓存回放（直接按 SSE 帧快速吐出缓存结果 + 引用），并在文档入库时推进 `kb_epoch` 防止脏读。
   - **30 min 实战**：
     1. 在 `/api/chat/rag/stream` 与 `/api/conversations/{id}/chat/stream` 集成可控的语义缓存快路径（返回 `X-Cache: HIT/MISS` 与节省 Token 计数）。

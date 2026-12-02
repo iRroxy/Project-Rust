@@ -9,6 +9,10 @@ use tokio_stream::{Stream, StreamExt, wrappers::ReceiverStream};
 
 type EventSender = mpsc::Sender<Result<Event, Infallible>>;
 
+pub(crate) fn delta_event(text: &str) -> Result<Event, axum::Error> {
+    Event::default().event("delta").json_data(text)
+}
+
 /// Own the upstream so it is dropped before the caller persists a reply.
 pub async fn stream_reply(
     tx: &EventSender,
@@ -40,7 +44,7 @@ pub async fn stream_reply(
             on_first_token();
         }
         text.push_str(&chunk);
-        let event = Event::default().event("delta").json_data(&chunk)?;
+        let event = delta_event(&chunk)?;
         if tx.send(Ok(event)).await.is_err() {
             return Ok(false);
         }

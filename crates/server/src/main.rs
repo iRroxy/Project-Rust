@@ -11,6 +11,7 @@ mod rate_limit;
 mod search;
 #[cfg(test)]
 mod security_audit;
+pub mod semantic_cache;
 mod state;
 mod stream;
 mod telemetry;
@@ -230,6 +231,9 @@ pub fn build_app(state: AppState) -> Router {
             HeaderName::from_static("x-ratelimit-remaining"),
             HeaderName::from_static("x-ratelimit-reset"),
             HeaderName::from_static("x-ratelimit-degraded"),
+            semantic_cache::X_CACHE,
+            semantic_cache::X_CACHE_SAVED_TOKENS,
+            semantic_cache::X_CACHE_SIMILARITY,
         ]);
 
     let public_routes = Router::new()
@@ -395,6 +399,7 @@ mod tests {
             jwt_ttl_secs: 3600,
             auth_required: false,
             embedding: crate::state::EmbeddingConfig::default(),
+            semantic_cache: crate::state::SemanticCacheConfig::default(),
             reranker: crate::state::RerankerConfig::default(),
             rate_limit: crate::rate_limit::RateLimitConfig::default(),
             billing: crate::state::BillingConfig::default(),

@@ -2,6 +2,7 @@ use crate::{
     auth::TenantContext,
     billing::count_tokens,
     error::{AppError, AppResult},
+    semantic_cache::{self, CacheLookupResult, CacheRequest, CacheStatus, is_false, is_zero},
     state::AppState,
     stream::{send_reply_error, stream_reply},
     telemetry::{LlmEndpoint, LlmOutcome},
@@ -17,14 +18,14 @@ use axum::{
     Json,
     extract::State,
     response::{
-        Sse,
+        IntoResponse, Response, Sse,
         sse::{Event, KeepAlive},
     },
 };
 use serde::{Deserialize, Serialize};
 use std::{convert::Infallible, sync::Arc};
 use tokio::sync::mpsc;
-use tokio_stream::{Stream, wrappers::ReceiverStream};
+use tokio_stream::wrappers::ReceiverStream;
 use tracing::{Instrument as _, Span, field::Empty};
 use uuid::Uuid;
 
@@ -166,7 +167,7 @@ pub fn build_pg_hybrid_search_for_tenant(
 }
 
 /// Tuning parameters for RAG hybrid retrieval and context assembly.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RagOptions {
     #[serde(default = "default_rag_top_k")]
     pub top_k: usize,
@@ -504,12 +505,18 @@ pub struct RagStreamRequest {
     pub model: Option<String>,
     #[serde(default)]
     pub rag: RagOptions,
+    #[serde(default)]
+    pub use_cache: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct RagStreamDone {
     pub citations: Vec<CitationMeta>,
     pub referenced_citations: Vec<usize>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub cache_hit: bool,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub saved_tokens: u64,
 }
 
 /// POST /api/chat/rag/stream
@@ -523,9 +530,11 @@ pub async fn rag_chat_stream(
     State(state): State<AppState>,
     ctx: TenantContext,
     Json(payload): Json<RagStreamRequest>,
-) -> AppResult<Sse<impl Stream<Item = Result<Event, Infallible>>>> {
+) -> AppResult<Response> {
+    let endpoint = LlmEndpoint::RagChatStream;
     let prompt = payload.prompt.trim();
     validate_rag_prompt(&state, prompt)?;
+    payload.rag.validate()?;
     if payload.history.len() > MAX_RAG_HISTORY_MESSAGES {
         return Err(AppError::BadRequest(format!(
             "history exceeds maximum of {MAX_RAG_HISTORY_MESSAGES} messages"
@@ -540,6 +549,55 @@ pub async fn rag_chat_stream(
     }
 
     let selection = state.resolve_model_selection(payload.tier, payload.model.as_deref())?;
+    let span = tracing::info_span!(
+        "llm.stream",
+        llm.route = endpoint.as_str(),
+        rag.chunk_count = Empty,
+        cache.status = Empty,
+        cache.saved_tokens = Empty,
+    )
+    .or_current();
+    let lookup = semantic_cache::try_lookup(
+        &state,
+        CacheRequest {
+            tenant_id: ctx.tenant_id,
+            endpoint,
+            selection,
+            prompt,
+            rag: Some(&payload.rag),
+            use_cache: payload.use_cache,
+            has_prior_history: !payload.history.is_empty(),
+        },
+    )
+    .instrument(span.clone())
+    .await;
+    let (cache_status, prepared) = match lookup {
+        CacheLookupResult::Hit(hit) => {
+            let packet = semantic_cache::cached_citations(&hit)?;
+            let citations = packet
+                .as_ref()
+                .map_or_else(Vec::new, |p| p.citations.clone());
+            let saved_tokens = semantic_cache::saved_tokens(&hit);
+            state
+                .telemetry
+                .observe_semantic_cache(&span, endpoint, CacheStatus::Hit, saved_tokens);
+            let done = RagStreamDone {
+                referenced_citations: extract_citation_indices(
+                    &hit.record.response_text,
+                    citations.len(),
+                ),
+                citations,
+                cache_hit: true,
+                saved_tokens,
+            };
+            return semantic_cache::stream_cached_reply(&hit, packet.as_ref(), done);
+        }
+        CacheLookupResult::Miss(prepared) => (CacheStatus::Miss, prepared),
+        CacheLookupResult::Bypass => (CacheStatus::Bypass, None),
+    };
+    state
+        .telemetry
+        .observe_semantic_cache(&span, endpoint, cache_status, 0);
     let prior_history: Vec<ChatMessage<'_>> = payload
         .history
         .iter()
@@ -551,16 +609,11 @@ pub async fn rag_chat_stream(
 
     let (system_prompt, history, packet) =
         retrieve_and_assemble_context(&state, ctx.tenant_id, prompt, &prior_history, &payload.rag)
+            .instrument(span.clone())
             .await?;
     let llm_messages = rag_chat_messages(&system_prompt, history, prompt);
     let input_tokens = count_chat_input(&llm_messages);
-    let mut metrics = state.start_llm_request(LlmEndpoint::RagChatStream, selection);
-    let span = tracing::info_span!(
-        "llm.stream",
-        llm.route = LlmEndpoint::RagChatStream.as_str(),
-        rag.chunk_count = packet.citations.len(),
-    )
-    .or_current();
+    let mut metrics = state.start_llm_request(endpoint, selection);
     let stream = match state
         .llm
         .chat_stream(&llm_messages, selection)
@@ -587,20 +640,32 @@ pub async fn rag_chat_stream(
                 .await
             }
             .await;
+            let output_tokens = count_tokens(&full_response);
             metrics.finish(
                 LlmOutcome::from_stream(&streamed),
                 input_tokens,
-                count_tokens(&full_response),
+                output_tokens,
             );
             if !streamed? {
                 return Ok(());
             }
 
+            semantic_cache::store_best_effort(
+                &state,
+                prepared,
+                &full_response,
+                Some(&packet),
+                input_tokens,
+                output_tokens,
+            )
+            .await;
             let citations = packet.citations;
             let referenced_citations = extract_citation_indices(&full_response, citations.len());
             let done = Event::default().event("done").json_data(RagStreamDone {
                 citations,
                 referenced_citations,
+                cache_hit: false,
+                saved_tokens: 0,
             })?;
             let _ = tx.send(Ok(done)).await;
             Ok(())
@@ -614,7 +679,8 @@ pub async fn rag_chat_stream(
     };
     tokio::spawn(stream_task.instrument(span));
 
-    Ok(Sse::new(ReceiverStream::new(rx)).keep_alive(KeepAlive::default()))
+    let sse = Sse::new(ReceiverStream::new(rx)).keep_alive(KeepAlive::default());
+    Ok((semantic_cache::cache_headers(cache_status, None), sse).into_response())
 }
 
 #[cfg(test)]
@@ -707,6 +773,7 @@ pub(crate) mod tests {
             jwt_ttl_secs: 3600,
             auth_required: false,
             embedding: EmbeddingConfig::default(),
+            semantic_cache: crate::state::SemanticCacheConfig::default(),
             reranker: crate::state::RerankerConfig::default(),
             rate_limit: crate::rate_limit::RateLimitConfig::default(),
             billing: crate::state::BillingConfig::default(),

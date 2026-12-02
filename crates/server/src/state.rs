@@ -276,6 +276,43 @@ impl fmt::Debug for TelemetryConfig {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct SemanticCacheConfig {
+    pub enabled: bool,
+    pub similarity_threshold: f32,
+    pub ttl_secs: i64,
+}
+
+impl Default for SemanticCacheConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            similarity_threshold: ai_db::DEFAULT_SEMANTIC_CACHE_SIMILARITY,
+            ttl_secs: ai_db::DEFAULT_SEMANTIC_CACHE_TTL_SECS,
+        }
+    }
+}
+
+impl SemanticCacheConfig {
+    pub fn from_env() -> Self {
+        let defaults = Self::default();
+        Self {
+            enabled: env_non_empty("SEMANTIC_CACHE_ENABLED")
+                .map(|raw| !matches!(raw.to_ascii_lowercase().as_str(), "0" | "false" | "no"))
+                .unwrap_or(defaults.enabled),
+            similarity_threshold: env_non_empty("SEMANTIC_CACHE_SIMILARITY")
+                .and_then(|raw| raw.parse::<f32>().ok())
+                .filter(|value| value.is_finite())
+                .unwrap_or(defaults.similarity_threshold)
+                .clamp(ai_db::MIN_SEMANTIC_CACHE_SIMILARITY, 1.0),
+            ttl_secs: env_non_empty("SEMANTIC_CACHE_TTL_SECS")
+                .and_then(|raw| raw.parse::<i64>().ok())
+                .unwrap_or(defaults.ttl_secs)
+                .clamp(1, ai_db::MAX_SEMANTIC_CACHE_TTL_SECS),
+        }
+    }
+}
+
 pub struct AppConfig {
     pub app_env: String,
     pub host: IpAddr,
@@ -293,6 +330,7 @@ pub struct AppConfig {
     pub jwt_ttl_secs: u64,
     pub auth_required: bool,
     pub embedding: EmbeddingConfig,
+    pub semantic_cache: SemanticCacheConfig,
     pub reranker: RerankerConfig,
     pub rate_limit: RateLimitConfig,
     pub billing: BillingConfig,
@@ -328,6 +366,7 @@ impl fmt::Debug for AppConfig {
             .field("jwt_ttl_secs", &self.jwt_ttl_secs)
             .field("auth_required", &self.auth_required)
             .field("embedding", &self.embedding)
+            .field("semantic_cache", &self.semantic_cache)
             .field("reranker", &self.reranker)
             .field("rate_limit", &self.rate_limit)
             .field("billing", &self.billing)
@@ -405,6 +444,7 @@ impl AppConfig {
             jwt_ttl_secs,
             auth_required,
             embedding,
+            semantic_cache: SemanticCacheConfig::from_env(),
             reranker,
             rate_limit: RateLimitConfig::from_env(),
             billing: BillingConfig::from_env(),
@@ -472,6 +512,7 @@ pub struct AppState {
     pub agent_tools: ai_agent::ToolRegistry,
     pub mcp_server: Arc<ai_mcp::McpServer>,
     pub db: PgPool,
+    pub semantic_cache: ai_db::SemanticCacheRepository,
     models: Arc<ModelsInfo>,
     custom_hybrid_search: bool,
     custom_agent_tools: bool,
@@ -689,6 +730,7 @@ impl AppState {
             context_assembler,
             agent_tools,
             mcp_server,
+            semantic_cache: ai_db::SemanticCacheRepository::new(db.clone()),
             db,
             models: Arc::new(models),
             custom_hybrid_search: false,
@@ -737,6 +779,7 @@ impl AppState {
             context_assembler,
             agent_tools,
             mcp_server,
+            semantic_cache: ai_db::SemanticCacheRepository::new(db.clone()),
             db,
             models: Arc::new(models_info),
             custom_hybrid_search: false,
@@ -840,7 +883,12 @@ impl AppState {
         endpoint: LlmEndpoint,
         selection: ModelSelection<'_>,
     ) -> LlmRequest {
-        let tier = match selection {
+        self.telemetry
+            .start_llm(endpoint, self.model_tier(selection))
+    }
+
+    pub(crate) fn model_tier(&self, selection: ModelSelection<'_>) -> ModelTier {
+        match selection {
             ModelSelection::Tier(tier) => tier,
             ModelSelection::Model(model)
                 if self.models.tiers.reasoning.as_deref() == Some(model) =>
@@ -848,8 +896,7 @@ impl AppState {
                 ModelTier::Reasoning
             }
             _ => self.models.default_tier,
-        };
-        self.telemetry.start_llm(endpoint, tier)
+        }
     }
 
     pub fn resolve_model_selection<'a>(
@@ -926,6 +973,7 @@ mod tests {
                 redis_url: Some("redis://user:redis-secret@localhost:6379".to_string()),
                 ..RateLimitConfig::default()
             },
+            semantic_cache: SemanticCacheConfig::default(),
             billing: BillingConfig {
                 webhook_secret: Some("billing-webhook-private-signing-key".to_string()),
                 ..BillingConfig::default()
@@ -1035,6 +1083,7 @@ mod tests {
                 jwt_ttl_secs: 3600,
                 auth_required: false,
                 embedding: EmbeddingConfig::default(),
+                semantic_cache: crate::state::SemanticCacheConfig::default(),
                 reranker: RerankerConfig::default(),
                 rate_limit: crate::rate_limit::RateLimitConfig::default(),
                 billing: crate::state::BillingConfig::default(),
@@ -1105,6 +1154,7 @@ mod tests {
                 jwt_ttl_secs: 3600,
                 auth_required: false,
                 embedding: EmbeddingConfig::default(),
+                semantic_cache: crate::state::SemanticCacheConfig::default(),
                 reranker: RerankerConfig::default(),
                 rate_limit: crate::rate_limit::RateLimitConfig::default(),
                 billing: crate::state::BillingConfig::default(),

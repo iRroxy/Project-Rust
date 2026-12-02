@@ -6,6 +6,7 @@ use crate::{
         RagOptions, StreamCitations, count_chat_input, extract_citation_indices, rag_chat_messages,
         retrieve_and_assemble_context, validate_rag_prompt,
     },
+    semantic_cache::{self, CacheLookupResult, CacheRequest, CacheStatus, is_false, is_zero},
     state::AppState,
     stream::{send_reply_error, stream_reply},
     telemetry::{LlmEndpoint, LlmOutcome},
@@ -17,7 +18,7 @@ use axum::{
     extract::{Path, Query, State},
     http::StatusCode,
     response::{
-        Sse,
+        IntoResponse, Response, Sse,
         sse::{Event, KeepAlive},
     },
 };
@@ -25,7 +26,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::convert::Infallible;
 use tokio::sync::mpsc;
-use tokio_stream::{Stream, wrappers::ReceiverStream};
+use tokio_stream::wrappers::ReceiverStream;
 use tracing::Instrument as _;
 use uuid::Uuid;
 
@@ -113,6 +114,8 @@ pub struct ConversationChatRequest {
     /// Optional tuning options for RAG retrieval and context assembly.
     #[serde(default)]
     pub rag: Option<RagOptions>,
+    #[serde(default)]
+    pub use_cache: Option<bool>,
 }
 
 fn history_to_chat_messages(history: &[ChatHistoryMessage]) -> Vec<ChatMessage<'_>> {
@@ -128,6 +131,7 @@ fn history_to_chat_messages(history: &[ChatHistoryMessage]) -> Vec<ChatMessage<'
 struct PreparedChat<'request> {
     selection: ModelSelection<'request>,
     history: Vec<ChatHistoryMessage>,
+    has_prior_history: bool,
     rag_options: RagOptions,
     guard: TokenReservationGuard,
 }
@@ -161,6 +165,7 @@ async fn prepare_chat<'request>(
     }
     let mut history =
         ai_db::message::get_recent_chat_history(&state.db, id, DEFAULT_LIMIT - 1).await?;
+    let has_prior_history = !history.is_empty();
     let input_tokens = count_tokens(prompt)
         + history
             .iter()
@@ -194,6 +199,7 @@ async fn prepare_chat<'request>(
     Ok(PreparedChat {
         selection,
         history,
+        has_prior_history,
         rag_options,
         guard,
     })
@@ -240,6 +246,7 @@ pub async fn chat(
         history,
         rag_options,
         guard,
+        ..
     } = prepare_chat(&state, &ctx, id, &payload, endpoint.as_str()).await?;
     let prompt = payload.prompt.trim();
     let history_messages = history_to_chat_messages(&history);
@@ -306,6 +313,10 @@ struct StreamDone {
     citations: Vec<CitationMeta>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     referenced_citations: Vec<usize>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    cache_hit: bool,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    saved_tokens: u64,
 }
 
 /// POST /api/conversations/{id}/chat/stream
@@ -314,11 +325,12 @@ pub async fn chat_stream(
     ctx: TenantContext,
     Path(id): Path<Uuid>,
     Json(payload): Json<ConversationChatRequest>,
-) -> AppResult<Sse<impl Stream<Item = Result<Event, Infallible>>>> {
+) -> AppResult<Response> {
     let endpoint = LlmEndpoint::ConversationChatStream;
     let PreparedChat {
         selection,
         history,
+        has_prior_history,
         rag_options,
         guard,
     } = prepare_chat(&state, &ctx, id, &payload, endpoint.as_str()).await?;
@@ -330,8 +342,68 @@ pub async fn chat_stream(
         llm.route = endpoint.as_str(),
         rag.enabled = payload.use_rag,
         rag.chunk_count = tracing::field::Empty,
+        cache.status = tracing::field::Empty,
+        cache.saved_tokens = tracing::field::Empty,
     )
     .or_current();
+    let lookup = semantic_cache::try_lookup(
+        &state,
+        CacheRequest {
+            tenant_id: ctx.tenant_id,
+            endpoint,
+            selection,
+            prompt,
+            rag: payload.use_rag.then_some(&rag_options),
+            use_cache: payload.use_cache,
+            has_prior_history,
+        },
+    )
+    .instrument(span.clone())
+    .await;
+    let (cache_status, prepared) = match lookup {
+        CacheLookupResult::Hit(hit) => {
+            let packet = semantic_cache::cached_citations(&hit)?;
+            let (saved, referenced_citations) =
+                match save_assistant_reply(&state, id, &hit.record.response_text, packet.as_ref())
+                    .await
+                {
+                    Ok(reply) => reply,
+                    Err(error) => {
+                        guard
+                            .refund_best_effort(
+                                json!({ "reason": "assistant_message_save_failed" }),
+                            )
+                            .await;
+                        return Err(error);
+                    }
+                };
+            let saved_tokens = semantic_cache::saved_tokens(&hit);
+            guard
+                .refund(json!({
+                    "reason": "semantic_cache_hit", "endpoint": endpoint.as_str(),
+                    "conversation_id": id, "saved_tokens": saved_tokens,
+                }))
+                .await?;
+            state
+                .telemetry
+                .observe_semantic_cache(&span, endpoint, CacheStatus::Hit, saved_tokens);
+            let done = StreamDone {
+                message_id: saved.id,
+                citations: packet
+                    .as_ref()
+                    .map_or_else(Vec::new, |p| p.citations.clone()),
+                referenced_citations,
+                cache_hit: true,
+                saved_tokens,
+            };
+            return semantic_cache::stream_cached_reply(&hit, packet.as_ref(), done);
+        }
+        CacheLookupResult::Miss(prepared) => (CacheStatus::Miss, prepared),
+        CacheLookupResult::Bypass => (CacheStatus::Bypass, None),
+    };
+    state
+        .telemetry
+        .observe_semantic_cache(&span, endpoint, cache_status, 0);
     let setup: AppResult<_> = async {
         let system_prompt;
         let (messages, packet) = if payload.use_rag {
@@ -440,11 +512,17 @@ pub async fn chat_stream(
             if !completed {
                 return Ok(());
             }
+            semantic_cache::store_best_effort(
+                &state, prepared, &saved.content, citations_packet.as_ref(), input_tokens, output_tokens,
+            )
+            .await;
             let citations = citations_packet.map_or_else(Vec::new, |packet| packet.citations);
             let done = Event::default().event("done").json_data(StreamDone {
                 message_id: saved.id,
                 citations,
                 referenced_citations,
+                cache_hit: false,
+                saved_tokens: 0,
             })?;
             let _ = tx.send(Ok(done)).await;
             Ok(())
@@ -458,7 +536,8 @@ pub async fn chat_stream(
     };
     tokio::spawn(stream_task.instrument(span));
 
-    Ok(Sse::new(ReceiverStream::new(rx)).keep_alive(KeepAlive::default()))
+    let sse = Sse::new(ReceiverStream::new(rx)).keep_alive(KeepAlive::default());
+    Ok((semantic_cache::cache_headers(cache_status, None), sse).into_response())
 }
 
 #[cfg(test)]
@@ -491,6 +570,7 @@ mod tests {
             jwt_ttl_secs: 3600,
             auth_required: false,
             embedding: crate::state::EmbeddingConfig::default(),
+            semantic_cache: crate::state::SemanticCacheConfig::default(),
             reranker: crate::state::RerankerConfig::default(),
             rate_limit: crate::rate_limit::RateLimitConfig::default(),
             billing: crate::state::BillingConfig::default(),
@@ -628,6 +708,7 @@ mod tests {
             jwt_ttl_secs: 3600,
             auth_required: false,
             embedding: crate::state::EmbeddingConfig::default(),
+            semantic_cache: crate::state::SemanticCacheConfig::default(),
             reranker: crate::state::RerankerConfig::default(),
             rate_limit: crate::rate_limit::RateLimitConfig::default(),
             billing: crate::state::BillingConfig::default(),
@@ -1112,6 +1193,7 @@ mod tests {
             jwt_ttl_secs: 3600,
             auth_required: false,
             embedding: crate::state::EmbeddingConfig::default(),
+            semantic_cache: crate::state::SemanticCacheConfig::default(),
             reranker: crate::state::RerankerConfig::default(),
             rate_limit: crate::rate_limit::RateLimitConfig::default(),
             billing: crate::state::BillingConfig::default(),

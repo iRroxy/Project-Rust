@@ -1642,6 +1642,7 @@ pub(crate) mod tests {
             jwt_ttl_secs: 3600,
             auth_required: false,
             embedding: crate::state::EmbeddingConfig::default(),
+            semantic_cache: crate::state::SemanticCacheConfig::default(),
             reranker: crate::state::RerankerConfig::default(),
             rate_limit: crate::rate_limit::RateLimitConfig::default(),
             billing: crate::state::BillingConfig::default(),

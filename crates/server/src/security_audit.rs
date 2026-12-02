@@ -192,6 +192,7 @@ fn audit_config() -> AppConfig {
         jwt_ttl_secs: 3600,
         auth_required: true,
         embedding: EmbeddingConfig::default(),
+        semantic_cache: crate::state::SemanticCacheConfig::default(),
         reranker: RerankerConfig::default(),
         rate_limit: crate::rate_limit::RateLimitConfig::default(),
         billing: crate::state::BillingConfig::default(),
@@ -704,7 +705,8 @@ async fn search_and_rag_never_retrieve_another_tenants_corpus(pool: PgPool) {
                 Method::POST,
                 "/api/chat/rag/stream",
                 Some(credential),
-                Some(json!({"prompt": format!("Tell me about {DOC_QUERY}")})),
+                // Exercise retrieval and capture a fresh upstream prompt for each credential.
+                Some(json!({"prompt": format!("Tell me about {DOC_QUERY}"), "use_cache": false})),
                 StatusCode::OK,
             )
             .await,

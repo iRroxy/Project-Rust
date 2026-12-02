@@ -203,6 +203,8 @@ struct Samples {
     llm_ttft: BTreeMap<(&'static str, &'static str), Histogram<10>>,
     llm_requests: BTreeMap<(&'static str, &'static str, &'static str), u64>,
     tokens: BTreeMap<(&'static str, &'static str), u64>,
+    cache_requests: BTreeMap<(&'static str, &'static str), u64>,
+    cache_saved_tokens: BTreeMap<&'static str, u64>,
 }
 
 #[derive(Clone)]
@@ -335,6 +337,28 @@ impl TelemetryRegistry {
         }
     }
 
+    pub(crate) fn observe_semantic_cache(
+        &self,
+        span: &tracing::Span,
+        endpoint: LlmEndpoint,
+        status: crate::semantic_cache::CacheStatus,
+        saved_tokens: u64,
+    ) {
+        span.record("cache.status", status.as_str());
+        span.record("cache.saved_tokens", saved_tokens);
+        let mut samples = self.samples();
+        *samples
+            .cache_requests
+            .entry((endpoint.as_str(), status.as_str()))
+            .or_default() += 1;
+        if matches!(status, crate::semantic_cache::CacheStatus::Hit) {
+            *samples
+                .cache_saved_tokens
+                .entry(endpoint.as_str())
+                .or_default() += saved_tokens;
+        }
+    }
+
     pub fn render_prometheus(&self) -> String {
         let samples = self.samples().clone();
         let mut out = String::new();
@@ -443,6 +467,32 @@ impl TelemetryRegistry {
                 &[("endpoint", endpoint), ("direction", direction)],
                 value,
             );
+        }
+        let name = "ai_semantic_cache_requests_total";
+        family(
+            &mut out,
+            name,
+            "counter",
+            "Semantic cache requests by endpoint and status.",
+        );
+        for ((endpoint, status), value) in &samples.cache_requests {
+            sample(
+                &mut out,
+                name,
+                &[("endpoint", endpoint), ("status", status)],
+                value,
+            );
+        }
+
+        let name = "ai_semantic_cache_saved_tokens_total";
+        family(
+            &mut out,
+            name,
+            "counter",
+            "Estimated LLM tokens saved by semantic cache hits.",
+        );
+        for (endpoint, value) in &samples.cache_saved_tokens {
+            sample(&mut out, name, &[("endpoint", endpoint)], value);
         }
         out
     }
@@ -820,16 +870,18 @@ mod tests {
         let registry = TelemetryRegistry::default();
         let empty = registry.render_prometheus();
         for (name, kind) in [
-            ("http_requests_total", "counter"),
-            ("http_request_duration_seconds", "histogram"),
-            ("http_requests_in_flight", "gauge"),
-            ("rag_stage_duration_seconds", "histogram"),
-            ("llm_ttft_seconds", "histogram"),
-            ("llm_requests_total", "counter"),
-            ("tokens_consumed_total", "counter"),
+            ("ai_saas_http_requests_total", "counter"),
+            ("ai_saas_http_request_duration_seconds", "histogram"),
+            ("ai_saas_http_requests_in_flight", "gauge"),
+            ("ai_saas_rag_stage_duration_seconds", "histogram"),
+            ("ai_saas_llm_ttft_seconds", "histogram"),
+            ("ai_saas_llm_requests_total", "counter"),
+            ("ai_saas_tokens_consumed_total", "counter"),
+            ("ai_semantic_cache_requests_total", "counter"),
+            ("ai_semantic_cache_saved_tokens_total", "counter"),
         ] {
-            assert!(empty.contains(&format!("# HELP ai_saas_{name} ")));
-            assert!(empty.contains(&format!("# TYPE ai_saas_{name} {kind}\n")));
+            assert!(empty.contains(&format!("# HELP {name} ")));
+            assert!(empty.contains(&format!("# TYPE {name} {kind}\n")));
         }
         assert_eq!(
             empty
@@ -1086,6 +1138,9 @@ mod tests {
         upstream.abort();
 
         let rendered = body_text(get_metrics(&app, None).await).await;
+        assert!(rendered.contains(
+            "ai_semantic_cache_requests_total{endpoint=\"rag_chat_stream\",status=\"miss\"} 1\n"
+        ));
         for stage in ["vector", "keyword", "rrf", "rerank", "total"] {
             assert!(rendered.contains(&format!(
                 "ai_saas_rag_stage_duration_seconds_count{{stage=\"{stage}\"}} 1\n"
