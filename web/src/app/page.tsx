@@ -19,6 +19,7 @@ import {
   Wrench,
   GitBranch,
   KeyRound,
+  BarChart3,
 } from "lucide-react";
 import { Button, buttonVariants } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
@@ -726,6 +727,16 @@ function Workspace() {
         </ScrollArea>
 
         <nav aria-label="工作台导航" className="space-y-1 border-t p-2">
+          <Link
+            href="/analytics"
+            className={cn(
+              buttonVariants({ size: "sm", variant: "ghost" }),
+              "w-full justify-start gap-2 text-xs text-muted-foreground hover:text-foreground"
+            )}
+          >
+            <BarChart3 className="h-3.5 w-3.5 text-primary" />
+            <span>用量与缓存分析</span>
+          </Link>
           <Link
             href="/documents"
             className={cn(

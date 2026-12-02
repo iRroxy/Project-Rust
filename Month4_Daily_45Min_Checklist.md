@@ -161,7 +161,7 @@
     2. 实现按日/按模型/按工具拆分的明细查询端点，全部严格绑定 `TenantContext`。
   - **验收 Commit**：`git commit -m "feat(analytics): add tenant usage, cache hit-rate, and cost analytics endpoints"`
 
-- [ ] **Day 110：Next.js `/analytics` 可观测性与缓存命中率分析看板**
+- [x] **Day 110：Next.js `/analytics` 可观测性与缓存命中率分析看板**
   - **10 min 速览**：设计简洁高对比度的 SaaS 用量仪表盘（请求趋势、Token 余额消耗、语义缓存命中节省卡片）。
   - **30 min 实战**：
     1. 新建 `web/src/app/analytics/page.tsx` 与图表/指标卡片组件并接入 `/api/analytics/overview`。

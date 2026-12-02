@@ -22,6 +22,9 @@ export function WorkspaceAuthBar() {
             <span className="uppercase">{tenant.plan_tier}</span>
             <span className="font-mono tabular-nums">{tenant.token_balance.toLocaleString("zh-CN")} tokens</span>
           </Button>
+          <Link href="/analytics" className={buttonVariants({ size: "sm", variant: "ghost" })}>
+            用量分析
+          </Link>
           <Link href="/settings/api-keys" className={buttonVariants({ size: "sm", variant: "ghost" })}>
             API Keys
           </Link>

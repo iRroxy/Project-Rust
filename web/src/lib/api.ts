@@ -6,6 +6,7 @@ import type {
   AgentStreamDonePayload,
   AgentToolCallEvent,
   AgentToolResultEvent,
+  AnalyticsOverview,
   ApiErrorResponse,
   ApiKeyRecord,
   AuthResponse,
@@ -20,11 +21,13 @@ import type {
   CreateApiKeyResponse,
   CreateBillingIntentRequest,
   CreateBillingIntentResponse,
+  DailyUsageBucket,
   LoginRequest,
   MeResponse,
   Message,
   ModelsInfo,
   ModelTier,
+  ModelUsageBreakdown,
   ParseBatchResponse,
   ParseDocumentResponse,
   QuotaAlertState,
@@ -35,6 +38,7 @@ import type {
   StreamDonePayload,
   TechReport,
   TokenLedgerPage,
+  ToolUsageBreakdown,
 } from "@/types/api";
 import { clearAccessToken, getAccessToken } from "@/lib/auth-storage";
 
@@ -234,6 +238,30 @@ export const api = {
 
   getBillingSummary: (signal?: AbortSignal) =>
     request<BillingSummaryResponse>("/api/billing/summary", { signal, cache: "no-store" }),
+
+  getAnalyticsOverview: (days = 30, signal?: AbortSignal) =>
+    request<AnalyticsOverview>(`/api/analytics/overview?days=${encodeURIComponent(days)}`, {
+      signal,
+      cache: "no-store",
+    }),
+
+  getAnalyticsDaily: (days = 30, signal?: AbortSignal) =>
+    request<DailyUsageBucket[]>(`/api/analytics/daily?days=${encodeURIComponent(days)}`, {
+      signal,
+      cache: "no-store",
+    }),
+
+  getAnalyticsModels: (days = 30, limit = 20, signal?: AbortSignal) =>
+    request<ModelUsageBreakdown[]>(
+      `/api/analytics/models?days=${encodeURIComponent(days)}&limit=${encodeURIComponent(limit)}`,
+      { signal, cache: "no-store" },
+    ),
+
+  getAnalyticsTools: (days = 30, limit = 20, signal?: AbortSignal) =>
+    request<ToolUsageBreakdown[]>(
+      `/api/analytics/tools?days=${encodeURIComponent(days)}&limit=${encodeURIComponent(limit)}`,
+      { signal, cache: "no-store" },
+    ),
 
   getBillingLedger: ({ limit = 10, offset = 0, entry_type }: BillingLedgerParams = {}, signal?: AbortSignal) => {
     const query = new URLSearchParams({ limit: String(limit), offset: String(offset) });

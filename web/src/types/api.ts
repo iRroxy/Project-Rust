@@ -534,3 +534,75 @@ export type AgentRunEvent =
   | { type: "approval_required"; data: AgentApproval }
   | { type: "delta"; data: string }
   | { type: "done"; data: { run_id: string; status: AgentRunStatus; reason?: string } };
+
+export interface AnalyticsOverview {
+  window_days: number;
+  total_requests: number;
+  successful_requests: number;
+  error_requests: number;
+  total_input_tokens: number;
+  total_output_tokens: number;
+  total_tokens: number;
+  cache_eligible_requests: number;
+  cache_hits: number;
+  cache_misses: number;
+  cache_bypasses: number;
+  cache_hit_rate: number;
+  saved_tokens: number;
+  p50_latency_ms: number;
+  p95_latency_ms: number;
+  avg_latency_ms: number;
+  estimated_cost_micros: number;
+  estimated_saved_cost_micros: number;
+  estimated_cost_usd: number;
+  estimated_saved_cost_usd: number;
+  current_token_balance: number;
+  plan_tier: string;
+}
+
+export interface DailyUsageBucket {
+  day: string;
+  requests: number;
+  input_tokens: number;
+  output_tokens: number;
+  total_tokens: number;
+  cache_hits: number;
+  cache_misses: number;
+  saved_tokens: number;
+  p95_latency_ms: number;
+  estimated_cost_micros: number;
+  estimated_saved_cost_micros: number;
+  estimated_cost_usd: number;
+  estimated_saved_cost_usd: number;
+}
+
+export interface ModelUsageBreakdown {
+  model: string;
+  tier: string;
+  total_requests: number;
+  input_tokens: number;
+  output_tokens: number;
+  total_tokens: number;
+  cache_hits: number;
+  cache_misses: number;
+  cache_hit_rate: number;
+  saved_tokens: number;
+  p50_latency_ms: number;
+  p95_latency_ms: number;
+  estimated_cost_micros: number;
+  estimated_saved_cost_micros: number;
+  estimated_cost_usd: number;
+  estimated_saved_cost_usd: number;
+}
+
+export interface ToolUsageBreakdown {
+  tool_name: string;
+  total_calls: number;
+  completed_calls: number;
+  failed_calls: number;
+  rejected_calls: number;
+  awaiting_approval_calls: number;
+  success_rate: number;
+  avg_duration_ms: number;
+  p95_duration_ms: number;
+}
