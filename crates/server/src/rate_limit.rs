@@ -19,7 +19,7 @@ use std::{
     sync::{Arc, LazyLock},
     time::Duration,
 };
-use tokio::sync::RwLock;
+use tokio::sync::{OnceCell, RwLock};
 use uuid::Uuid;
 
 // Redis Lua represents numbers as doubles, with exact integer arithmetic in this range.
@@ -166,10 +166,12 @@ impl RateLimitConfig {
     }
 }
 
+type RedisConnectAttempt = OnceCell<Result<ConnectionManager, RateLimitError>>;
+
 pub struct RedisRateLimiter {
     client: Result<redis::Client, RateLimitError>,
     manager_config: ConnectionManagerConfig,
-    manager: RwLock<Option<ConnectionManager>>,
+    manager: RwLock<Arc<RedisConnectAttempt>>,
     key_prefix: String,
 }
 
@@ -189,22 +191,29 @@ impl RedisRateLimiter {
                 .set_connection_timeout(Duration::from_millis(config.connect_timeout_ms))
                 .set_response_timeout(Duration::from_millis(config.response_timeout_ms))
                 .set_number_of_retries(config.retries),
-            manager: RwLock::new(None),
+            manager: RwLock::new(Arc::new(OnceCell::new())),
             key_prefix: config.key_prefix.clone(),
         }
     }
 
     async fn connection(&self) -> Result<ConnectionManager, RateLimitError> {
-        if let Some(manager) = self.manager.read().await.clone() {
-            return Ok(manager);
-        }
         let client = self.client.as_ref().map_err(Clone::clone)?;
-        let connected =
-            ConnectionManager::new_with_config(client.clone(), self.manager_config.clone())
-                .await
-                .map_err(|err| redis_error("connect", err))?;
-        let mut manager = self.manager.write().await;
-        Ok(manager.get_or_insert(connected).clone())
+        let attempt = self.manager.read().await.clone();
+        let result = attempt
+            .get_or_init(|| async {
+                ConnectionManager::new_with_config(client.clone(), self.manager_config.clone())
+                    .await
+                    .map_err(|err| redis_error("connect", err))
+            })
+            .await;
+        if result.is_err() {
+            // Current waiters share the failed attempt. Later requests can reconnect.
+            let mut manager = self.manager.write().await;
+            if Arc::ptr_eq(&manager, &attempt) {
+                *manager = Arc::new(OnceCell::new());
+            }
+        }
+        result.clone()
     }
 
     #[allow(dead_code)]
@@ -479,6 +488,42 @@ mod tests {
                 Err(RateLimitError::InvalidInput(_))
             ));
         }
+    }
+
+    #[tokio::test]
+    async fn concurrent_redis_startup_shares_failed_attempt_and_can_retry() {
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let limiter = RedisRateLimiter::new(&RateLimitConfig {
+            redis_url: Some(format!("redis://{}", listener.local_addr().unwrap())),
+            connect_timeout_ms: 250,
+            response_timeout_ms: 250,
+            retries: 0,
+            ..RateLimitConfig::default()
+        });
+        let reject_connection = || async {
+            let (socket, _) = tokio::time::timeout(Duration::from_secs(1), listener.accept())
+                .await
+                .expect("expected a connection attempt")
+                .unwrap();
+            drop(socket);
+        };
+        let (first, second, third, ()) = tokio::join!(
+            limiter.warm_connect(),
+            limiter.warm_connect(),
+            limiter.warm_connect(),
+            reject_connection()
+        );
+        assert!(first.is_err() && second.is_err() && third.is_err());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), listener.accept())
+                .await
+                .is_err(),
+            "the concurrent callers opened redundant TCP connections"
+        );
+        let (retry, ()) = tokio::join!(limiter.warm_connect(), reject_connection());
+        assert!(retry.is_err());
     }
 
     #[tokio::test]

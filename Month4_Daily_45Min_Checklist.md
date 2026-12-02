@@ -214,7 +214,7 @@
     2. 结合真实 PostgreSQL 17（及可选 Redis）跑通全量测试。
   - **验收 Commit**：`git commit -m "test(e2e): add full SaaS tenant lifecycle integration test"`
 
-- [ ] **Day 117：全链路高并发压测（网关鉴权 + 限流 + RAG/语义缓存）与性能基线记录**
+- [x] **Day 117：全链路高并发压测（网关鉴权 + 限流 + RAG/语义缓存）与性能基线记录**
   - **45 min 实战**：
     1. 编写 `--release` 并发压测测试，记录多租户 JWT/API Key 鉴权开销、滑动窗口限流 QPS 及语义缓存 P50/P99 耗时与常驻内存基线。
     2. 检查无明显锁争用与内存泄漏风险。

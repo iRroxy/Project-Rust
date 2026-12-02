@@ -11,6 +11,8 @@ mod rag;
 mod rate_limit;
 #[cfg(test)]
 mod saas_lifecycle_e2e;
+#[cfg(test)]
+mod saas_perf_bench;
 mod search;
 mod security;
 #[cfg(test)]
