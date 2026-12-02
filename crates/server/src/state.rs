@@ -318,6 +318,7 @@ pub struct AppConfig {
     pub host: IpAddr,
     pub port: u16,
     pub run_migrations: bool,
+    pub shutdown_drain_timeout_secs: u64,
     pub cors_allow_origins: Vec<String>,
     pub llm_api_base: String,
     pub llm_api_key: String,
@@ -345,6 +346,10 @@ impl fmt::Debug for AppConfig {
             .field("host", &self.host)
             .field("port", &self.port)
             .field("run_migrations", &self.run_migrations)
+            .field(
+                "shutdown_drain_timeout_secs",
+                &self.shutdown_drain_timeout_secs,
+            )
             .field("cors_allow_origins", &self.cors_allow_origins)
             .field("llm_api_base", &self.llm_api_base)
             .field("llm_api_key", &"[REDACTED]")
@@ -377,7 +382,76 @@ impl fmt::Debug for AppConfig {
 }
 
 const DEFAULT_JWT_TTL_SECS: u64 = 86_400;
+pub const DEFAULT_SHUTDOWN_DRAIN_TIMEOUT_SECS: u64 = 15;
 const DEV_FALLBACK_JWT_SECRET: &str = "dev-only-jwt-secret-change-in-production-32bytes";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StartupConfigError {
+    pub violations: Vec<String>,
+}
+
+impl fmt::Display for StartupConfigError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        writeln!(
+            f,
+            "invalid server configuration ({} violation(s)):",
+            self.violations.len()
+        )?;
+        for (idx, violation) in self.violations.iter().enumerate() {
+            writeln!(f, "  {}. {violation}", idx + 1)?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for StartupConfigError {}
+
+fn validate_production_cors_origin(origin: &str) -> Result<(), String> {
+    if origin.contains('*') {
+        return Err(format!(
+            "wildcard origin '{origin}' is forbidden in production"
+        ));
+    }
+    let uri: axum::http::Uri = origin
+        .parse()
+        .map_err(|err| format!("invalid origin '{origin}': {err}"))?;
+    if !matches!(uri.scheme_str(), Some("http" | "https")) {
+        return Err(format!(
+            "origin '{origin}' must use http:// or https:// scheme in production"
+        ));
+    }
+    if uri.query().is_some() || (!uri.path().is_empty() && uri.path() != "/") {
+        return Err(format!(
+            "origin '{origin}' must not include a path or query string"
+        ));
+    }
+    let Some(authority) = uri.authority() else {
+        return Err(format!("origin '{origin}' is missing a host authority"));
+    };
+    if authority.as_str().contains('@') {
+        return Err(format!("origin '{origin}' must not contain userinfo"));
+    }
+    let host = authority
+        .host()
+        .trim_start_matches('[')
+        .trim_end_matches(']');
+    if host.is_empty() {
+        return Err(format!("origin '{origin}' is missing a hostname"));
+    }
+    if host.eq_ignore_ascii_case("localhost") || host.to_ascii_lowercase().ends_with(".localhost") {
+        return Err(format!(
+            "loopback origin '{origin}' is forbidden in production"
+        ));
+    }
+    if let Ok(ip) = host.parse::<IpAddr>()
+        && (ip.is_loopback() || ip.is_unspecified())
+    {
+        return Err(format!(
+            "loopback/unspecified IP origin '{origin}' is forbidden in production"
+        ));
+    }
+    Ok(())
+}
 
 impl AppConfig {
     pub fn from_env() -> Self {
@@ -405,6 +479,9 @@ impl AppConfig {
         let run_migrations = env_non_empty("RUN_MIGRATIONS")
             .map(|v| !matches!(v.to_ascii_lowercase().as_str(), "0" | "false" | "no"))
             .unwrap_or(true);
+        let shutdown_drain_timeout_secs = env_non_empty("SHUTDOWN_DRAIN_TIMEOUT_SECS")
+            .and_then(|raw| raw.parse::<u64>().ok())
+            .unwrap_or(DEFAULT_SHUTDOWN_DRAIN_TIMEOUT_SECS);
         let cors_allow_origins = parse_cors_origins(env_non_empty("CORS_ALLOW_ORIGINS"));
         let llm_api_base = env_non_empty("LLM_API_BASE")
             .unwrap_or_else(|| "https://api.openai.com/v1".to_string());
@@ -432,6 +509,7 @@ impl AppConfig {
             host,
             port,
             run_migrations,
+            shutdown_drain_timeout_secs,
             cors_allow_origins,
             llm_api_base,
             llm_api_key,
@@ -480,6 +558,121 @@ impl AppConfig {
                 "BILLING_WEBHOOK_SECRET is not configured".to_string(),
             )),
             None => Ok(DEV_FALLBACK_BILLING_WEBHOOK_SECRET),
+        }
+    }
+
+    /// Enforce startup invariants across environments, failing closed under `APP_ENV=production`.
+    pub fn validate_for_startup(&self) -> Result<(), StartupConfigError> {
+        let mut violations = Vec::new();
+
+        if self.database_url.trim().is_empty() {
+            violations.push("DATABASE_URL must be set and non-empty".to_string());
+        }
+        if self.shutdown_drain_timeout_secs == 0 {
+            violations.push("SHUTDOWN_DRAIN_TIMEOUT_SECS must be greater than 0".to_string());
+        }
+        if self.jwt_ttl_secs == 0 {
+            violations.push("JWT_TTL_SECS must be greater than 0".to_string());
+        }
+        for origin in &self.cors_allow_origins {
+            if origin.parse::<axum::http::HeaderValue>().is_err() {
+                violations.push(format!(
+                    "CORS_ALLOW_ORIGINS contains invalid HTTP header value: '{origin}'"
+                ));
+            }
+        }
+        if let Some(endpoint) = self
+            .telemetry
+            .otlp_endpoint
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            && let Err(err) = crate::telemetry::validate_otlp_endpoint(endpoint)
+        {
+            violations.push(format!(
+                "OTEL_EXPORTER_OTLP_ENDPOINT is invalid ('{endpoint}'): {err}"
+            ));
+        }
+
+        if self.is_production() {
+            if !self.auth_required {
+                violations.push("AUTH_REQUIRED must be true when APP_ENV=production".to_string());
+            }
+
+            match self.jwt_secret.as_deref() {
+                None => {
+                    violations.push("JWT_SECRET must be set when APP_ENV=production".to_string())
+                }
+                Some(secret) if secret.len() < 32 => violations.push(
+                    "JWT_SECRET must be at least 32 bytes when APP_ENV=production".to_string(),
+                ),
+                Some(secret) if secret == DEV_FALLBACK_JWT_SECRET => violations.push(
+                    "JWT_SECRET must not use the development fallback secret in production"
+                        .to_string(),
+                ),
+                Some(_) => {}
+            }
+
+            match self.billing.webhook_secret.as_deref() {
+                None => violations.push(
+                    "BILLING_WEBHOOK_SECRET must be set when APP_ENV=production".to_string(),
+                ),
+                Some(secret) if secret.len() < 32 => violations.push(
+                    "BILLING_WEBHOOK_SECRET must be at least 32 bytes when APP_ENV=production"
+                        .to_string(),
+                ),
+                Some(secret) if secret == DEV_FALLBACK_BILLING_WEBHOOK_SECRET => violations.push(
+                    "BILLING_WEBHOOK_SECRET must not use the development fallback secret in production"
+                        .to_string(),
+                ),
+                Some(_) => {}
+            }
+
+            if self.cors_allow_origins.is_empty() {
+                violations.push(
+                    "CORS_ALLOW_ORIGINS must specify explicit allowed origins in production"
+                        .to_string(),
+                );
+            } else {
+                for origin in &self.cors_allow_origins {
+                    if let Err(reason) = validate_production_cors_origin(origin) {
+                        violations.push(format!("CORS_ALLOW_ORIGINS violation: {reason}"));
+                    }
+                }
+            }
+
+            if self.llm_api_key.trim().is_empty() {
+                violations.push(
+                    "LLM_API_KEY must be configured when APP_ENV=production (mock fallback is forbidden)"
+                        .to_string(),
+                );
+            }
+
+            if self
+                .mcp_auth_token
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .is_none()
+            {
+                violations
+                    .push("MCP_AUTH_TOKEN must be configured when APP_ENV=production".to_string());
+            }
+
+            if let Some(token) = self.telemetry.metrics_auth_token.as_deref()
+                && token.len() < 16
+            {
+                violations.push(
+                    "METRICS_AUTH_TOKEN must be at least 16 characters when configured in production"
+                        .to_string(),
+                );
+            }
+        }
+
+        if violations.is_empty() {
+            Ok(())
+        } else {
+            Err(StartupConfigError { violations })
         }
     }
 }
@@ -953,6 +1146,7 @@ mod tests {
             host: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
             port: 3000,
             run_migrations: true,
+            shutdown_drain_timeout_secs: DEFAULT_SHUTDOWN_DRAIN_TIMEOUT_SECS,
             cors_allow_origins: vec!["https://app.example.com".to_string()],
             llm_api_base: "https://api.deepseek.com/v1".to_string(),
             llm_api_key: "sk-super-secret".to_string(),
@@ -1074,6 +1268,7 @@ mod tests {
                 host: IpAddr::V4(Ipv4Addr::LOCALHOST),
                 port: 0,
                 run_migrations: false,
+                shutdown_drain_timeout_secs: DEFAULT_SHUTDOWN_DRAIN_TIMEOUT_SECS,
                 cors_allow_origins: vec!["http://localhost:3000".to_string()],
                 llm_api_base: "https://api.deepseek.com/v1".to_string(),
                 llm_api_key: "sk-fast-secret".to_string(),
@@ -1145,6 +1340,7 @@ mod tests {
                 host: IpAddr::V4(Ipv4Addr::LOCALHOST),
                 port: 0,
                 run_migrations: false,
+                shutdown_drain_timeout_secs: DEFAULT_SHUTDOWN_DRAIN_TIMEOUT_SECS,
                 cors_allow_origins: vec!["http://localhost:3000".to_string()],
                 llm_api_base: format!("http://{addr}/"),
                 llm_api_key: "sk-shared-key".to_string(),
@@ -1180,5 +1376,140 @@ mod tests {
             .unwrap();
         task.abort();
         assert_eq!(reply, "Bearer sk-shared-key|deepseek-reasoner");
+    }
+
+    fn valid_prod_config() -> AppConfig {
+        AppConfig {
+            app_env: "production".to_string(),
+            host: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            port: 3000,
+            run_migrations: true,
+            shutdown_drain_timeout_secs: DEFAULT_SHUTDOWN_DRAIN_TIMEOUT_SECS,
+            cors_allow_origins: vec!["https://app.example.com".to_string()],
+            llm_api_base: "https://api.deepseek.com/v1".to_string(),
+            llm_api_key: "sk-prod-key".to_string(),
+            llm_model: "deepseek-chat".to_string(),
+            llm_reasoning_model: None,
+            llm_reasoning_api_base: None,
+            llm_reasoning_api_key: None,
+            mcp_auth_token: Some("prod-mcp-auth-token-value".to_string()),
+            jwt_secret: Some("prod-jwt-secret-key-at-least-32-bytes-long".to_string()),
+            jwt_ttl_secs: 3600,
+            auth_required: true,
+            embedding: EmbeddingConfig::default(),
+            semantic_cache: SemanticCacheConfig::default(),
+            reranker: RerankerConfig::default(),
+            rate_limit: RateLimitConfig::default(),
+            billing: BillingConfig {
+                webhook_secret: Some("prod-billing-webhook-secret-at-least-32-bytes".to_string()),
+                ..BillingConfig::default()
+            },
+            telemetry: TelemetryConfig::default(),
+            database_url: "postgres://ai_saas:secret@postgres:5432/ai_saas".to_string(),
+        }
+    }
+
+    #[test]
+    fn startup_validation_allows_dev_defaults_and_valid_production() {
+        let dev_cfg = AppConfig {
+            app_env: "development".to_string(),
+            auth_required: false,
+            jwt_secret: None,
+            billing: BillingConfig::default(),
+            cors_allow_origins: vec!["http://localhost:3000".to_string()],
+            llm_api_key: String::new(),
+            mcp_auth_token: None,
+            ..valid_prod_config()
+        };
+        assert!(dev_cfg.validate_for_startup().is_ok());
+
+        let prod_cfg = valid_prod_config();
+        assert!(prod_cfg.validate_for_startup().is_ok());
+    }
+
+    #[test]
+    fn startup_validation_fails_closed_on_production_redlines() {
+        let assert_fails = |mutate: fn(&mut AppConfig), expected_substr: &str| {
+            let mut cfg = valid_prod_config();
+            mutate(&mut cfg);
+            let err = cfg
+                .validate_for_startup()
+                .expect_err("expected startup guard failure");
+            let rendered = err.to_string();
+            assert!(
+                rendered.contains(expected_substr),
+                "expected '{expected_substr}' in:\n{rendered}"
+            );
+        };
+
+        assert_fails(|c| c.auth_required = false, "AUTH_REQUIRED");
+        assert_fails(|c| c.jwt_secret = None, "JWT_SECRET must be set");
+        assert_fails(
+            |c| c.jwt_secret = Some("too-short".to_string()),
+            "JWT_SECRET must be at least 32 bytes",
+        );
+        assert_fails(
+            |c| c.jwt_secret = Some(DEV_FALLBACK_JWT_SECRET.to_string()),
+            "development fallback secret",
+        );
+        assert_fails(
+            |c| c.billing.webhook_secret = None,
+            "BILLING_WEBHOOK_SECRET must be set",
+        );
+        assert_fails(
+            |c| c.billing.webhook_secret = Some("short-webhook".to_string()),
+            "BILLING_WEBHOOK_SECRET must be at least 32 bytes",
+        );
+        assert_fails(
+            |c| c.billing.webhook_secret = Some(DEV_FALLBACK_BILLING_WEBHOOK_SECRET.to_string()),
+            "development fallback secret",
+        );
+        assert_fails(
+            |c| c.cors_allow_origins.clear(),
+            "CORS_ALLOW_ORIGINS must specify",
+        );
+        assert_fails(
+            |c| c.cors_allow_origins = vec!["*".to_string()],
+            "wildcard origin",
+        );
+        assert_fails(
+            |c| c.cors_allow_origins = vec!["https://*.example.com".to_string()],
+            "wildcard origin",
+        );
+        assert_fails(
+            |c| c.cors_allow_origins = vec!["http://localhost:3000".to_string()],
+            "loopback origin",
+        );
+        assert_fails(
+            |c| c.cors_allow_origins = vec!["http://127.0.0.1:3000".to_string()],
+            "loopback/unspecified IP origin",
+        );
+        assert_fails(
+            |c| c.cors_allow_origins = vec!["http://[::1]:3000".to_string()],
+            "loopback/unspecified IP origin",
+        );
+        assert_fails(
+            |c| c.cors_allow_origins = vec!["https://app.example.com/subpath".to_string()],
+            "must not include a path",
+        );
+        assert_fails(|c| c.llm_api_key.clear(), "LLM_API_KEY");
+        assert_fails(|c| c.mcp_auth_token = None, "MCP_AUTH_TOKEN");
+        assert_fails(
+            |c| c.mcp_auth_token = Some("   ".to_string()),
+            "MCP_AUTH_TOKEN",
+        );
+        assert_fails(
+            |c| c.telemetry.metrics_auth_token = Some("short".to_string()),
+            "METRICS_AUTH_TOKEN",
+        );
+        assert_fails(
+            |c| c.shutdown_drain_timeout_secs = 0,
+            "SHUTDOWN_DRAIN_TIMEOUT_SECS",
+        );
+        assert_fails(|c| c.database_url.clear(), "DATABASE_URL");
+        assert_fails(
+            |c| c.telemetry.otlp_endpoint = Some("not-a-valid-uri".to_string()),
+            "OTEL_EXPORTER_OTLP_ENDPOINT",
+        );
     }
 }

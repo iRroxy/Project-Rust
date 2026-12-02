@@ -180,7 +180,7 @@
 
 **本周目标**：补齐生产级安全头、配置校验与 Docker Compose 全栈编排，完成商业化全链路压测并发布 `v0.4.0`。
 
-- [ ] **Day 112：生产网关安全加固（Fail-Closed 配置启动校验、安全响应头与优雅停机排空）**
+- [x] **Day 112：生产网关安全加固（Fail-Closed 配置启动校验、安全响应头与优雅停机排空）**
   - **10 min 速览**：梳理生产环境启动红线（禁止空 `JWT_SECRET` / 宽松 CORS / 缺失 Webhook 密钥）与连接排空超时。
   - **30 min 实战**：
     1. 启动前运行 `AppConfig::validate_for_startup()`，在 `APP_ENV=production` 下严格 Fail-Closed。

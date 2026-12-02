@@ -10,6 +10,7 @@ mod mcp;
 mod rag;
 mod rate_limit;
 mod search;
+mod security;
 #[cfg(test)]
 mod security_audit;
 pub mod semantic_cache;
@@ -173,9 +174,16 @@ async fn main() {
         telemetry::init_tracing(&telemetry_config).expect("Failed to initialize tracing");
 
     let config = AppConfig::from_env();
+    if let Err(err) = config.validate_for_startup() {
+        tracing::error!(error = %err, "Startup configuration validation failed (fail-closed)");
+        eprintln!("Startup configuration validation failed:\n{err}");
+        std::process::exit(1);
+    }
+
     let host = config.host;
     let port = config.port;
     let run_migrations = config.run_migrations;
+    let drain_timeout = Duration::from_secs(config.shutdown_drain_timeout_secs);
     let db = ai_db::connect(&config.database_url)
         .await
         .expect("Failed to connect to PostgreSQL");
@@ -207,8 +215,7 @@ async fn main() {
         .await
         .expect("Failed to bind TCP listener");
 
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
+    security::serve_with_drain_timeout(listener, app, shutdown_signal(), drain_timeout)
         .await
         .expect("Server error");
 }
@@ -234,11 +241,13 @@ pub fn build_app(state: AppState) -> Router {
             HeaderName::from_static("x-api-key"),
             HeaderName::from_static("idempotency-key"),
             HeaderName::from_static("x-billing-signature"),
+            security::X_REQUEST_ID,
             HeaderName::from_static("traceparent"),
             HeaderName::from_static("tracestate"),
         ])
         .expose_headers([
             header::RETRY_AFTER,
+            security::X_REQUEST_ID,
             HeaderName::from_static("x-ratelimit-limit"),
             HeaderName::from_static("x-ratelimit-remaining"),
             HeaderName::from_static("x-ratelimit-reset"),
@@ -372,6 +381,8 @@ pub fn build_app(state: AppState) -> Router {
 
     let http_metrics =
         middleware::from_fn_with_state(state.clone(), telemetry::http_metrics_middleware);
+    let security_headers =
+        middleware::from_fn_with_state(state.clone(), security::security_headers_middleware);
     Router::new()
         .merge(public_routes)
         .merge(mcp_routes)
@@ -379,12 +390,37 @@ pub fn build_app(state: AppState) -> Router {
         .fallback(telemetry::fallback_not_found)
         .layer(cors)
         .layer(http_metrics)
+        .layer(security_headers)
         .with_state(state)
 }
 
 async fn shutdown_signal() {
-    let _ = tokio::signal::ctrl_c().await;
-    tracing::info!("shutdown signal received, draining connections");
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut sigterm) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            sigterm.recv().await;
+        } else {
+            std::future::pending::<()>().await;
+        }
+    };
+
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => {
+            tracing::info!("ctrl-c shutdown signal received, draining connections");
+        }
+        _ = terminate => {
+            tracing::info!("SIGTERM shutdown signal received, draining connections");
+        }
+    }
 }
 
 #[cfg(test)]
@@ -400,6 +436,7 @@ mod tests {
             host: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
             port: 0,
             run_migrations: false,
+            shutdown_drain_timeout_secs: crate::state::DEFAULT_SHUTDOWN_DRAIN_TIMEOUT_SECS,
             cors_allow_origins: vec![
                 "http://localhost:3000".to_string(),
                 "http://127.0.0.1:3000".to_string(),

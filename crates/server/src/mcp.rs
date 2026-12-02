@@ -217,6 +217,7 @@ mod tests {
             host: IpAddr::V4(Ipv4Addr::LOCALHOST),
             port: 0,
             run_migrations: false,
+            shutdown_drain_timeout_secs: crate::state::DEFAULT_SHUTDOWN_DRAIN_TIMEOUT_SECS,
             cors_allow_origins: vec!["http://localhost:3000".to_string()],
             llm_api_base: "https://api.deepseek.com/v1".to_string(),
             llm_api_key: String::new(),

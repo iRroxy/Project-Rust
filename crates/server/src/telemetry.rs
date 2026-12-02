@@ -55,6 +55,10 @@ impl Drop for TelemetryGuard {
     }
 }
 
+pub(crate) fn validate_otlp_endpoint(endpoint: &str) -> anyhow::Result<()> {
+    otlp_traces_endpoint(endpoint).map(|_| ())
+}
+
 /// Resolve the OTLP HTTP base URL to the traces endpoint, preserving any query.
 fn otlp_traces_endpoint(endpoint: &str) -> anyhow::Result<Uri> {
     let uri: Uri = endpoint.parse().context("invalid OTLP endpoint URI")?;
@@ -622,12 +626,18 @@ pub async fn http_metrics_middleware(
     };
     let _in_flight = state.telemetry.enter_http();
     let started = Instant::now();
+    let request_id = req
+        .extensions()
+        .get::<crate::security::RequestId>()
+        .map(crate::security::RequestId::as_str)
+        .unwrap_or("");
     let span = tracing::info_span!(
         "http.request",
         otel.name = %format_args!("{method} {route}"),
         otel.kind = "server",
         http.request.method = method,
         http.route = route,
+        request_id = request_id,
         http.response.status_code = tracing::field::Empty,
     );
     if state.config.telemetry.otlp_endpoint.is_some() && !span.is_disabled() {

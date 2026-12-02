@@ -180,6 +180,7 @@ fn audit_config() -> AppConfig {
         host: IpAddr::V4(Ipv4Addr::LOCALHOST),
         port: 0,
         run_migrations: false,
+        shutdown_drain_timeout_secs: crate::state::DEFAULT_SHUTDOWN_DRAIN_TIMEOUT_SECS,
         cors_allow_origins: Vec::new(),
         llm_api_base: "http://127.0.0.1:1".to_string(),
         llm_api_key: String::new(),
