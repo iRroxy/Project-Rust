@@ -1,8 +1,8 @@
 import { batch, cleanup, signal } from "nsh";
 import {
-  BackendError, createBillingIntent, createConversation, fetchBillingLedger, fetchBillingSummary, fetchMe,
+  BackendError, createBillingIntent, createConversation, fetchBillingIntent, fetchBillingLedger, fetchBillingSummary, fetchMe,
   ingestDocument, listConversations, listMessages, login, register, sendConversationChat, startAgentRun,
-  type AuthSession, type BillingIntent, type BillingPackageId, type ConversationRecord, type Identity,
+  type AuthSession, type BillingIntent, type BillingLedger, type BillingPackageId, type ConversationRecord, type Identity,
   type IngestPayload, type MessageRecord,
 } from "./backend";
 import type { Account, Conversation, Document, Message } from "./workspace";
@@ -27,7 +27,22 @@ function messageRow(item: MessageRecord): Message {
   return {
     id: item.id, role: item.role === "user" ? "user" : "assistant", text: item.content,
     source: item.role === "assistant" ? "backend" : undefined, citations, createdAt: Date.parse(item.created_at),
+    clientMessageId: item.client_message_id,
   };
+}
+
+function ledgerRows(page: BillingLedger) {
+  return {
+    ledgerPage: { total: page.total, offset: page.offset, limit: page.limit, hasMore: page.has_more },
+    ledger: page.items.map((item) => ({
+      id: item.id, type: item.entry_type, label: item.reference_id ?? item.entry_type,
+      delta: item.delta, balance: item.balance_after, time: item.created_at,
+    })),
+  };
+}
+
+function errorMessage(failure: unknown) {
+  return failure instanceof Error ? failure.message : "请求失败";
 }
 
 export function createSaasWorkspace(reachable: (online: boolean) => void) {
@@ -44,9 +59,11 @@ export function createSaasWorkspace(reachable: (online: boolean) => void) {
   const chatError = signal<string | null>(null);
   const documentError = signal<string | null>(null);
   const billingError = signal<string | null>(null);
+  const ledgerFilter = signal("all");
   const intent = signal<BillingIntent | null>(null);
 
   const agentMessages = new Map<string, Message[]>();
+  const ragSubmissions = new Map<string, string>();
   const intentKeys = new Map<BillingPackageId, string>();
   let generation = 0;
   let sequence = 0;
@@ -70,25 +87,40 @@ export function createSaasWorkspace(reachable: (online: boolean) => void) {
         if (failure.kind === "network" || failure.kind === "timeout") reachable(false);
         if (failure.kind === "http") reachable(true);
       }
-      error.set(failure instanceof Error ? failure.message : "请求失败");
+      error.set(errorMessage(failure));
     } finally {
       if (current()) batch(() => { busy.set(false); pendingConversation.set(null); });
     }
   }
 
-  async function readBilling(auth: AuthSession): Promise<Account> {
-    const [summary, ledger] = await Promise.all([fetchBillingSummary(auth), fetchBillingLedger(auth)]);
-    return {
-      tier: summary.plan_tier.toUpperCase(),
-      balance: summary.token_balance,
-      rpm: summary.rpm_limit,
-      reconciled: summary.reconciled,
-      ledgerTotal: ledger.total,
-      ledger: ledger.items.map((item) => ({
-        id: item.id, type: item.entry_type, label: item.reference_id ?? item.entry_type,
-        delta: item.delta, balance: item.balance_after, time: item.created_at,
-      })),
-    };
+  async function refreshBilling(auth: AuthSession, current: () => boolean, includeIntent = true) {
+    const refreshes = [
+      fetchBillingSummary(auth).then((summary) => {
+        const previous = account();
+        if (current() && previous) account.set({
+          ...previous,
+          tier: summary.plan_tier.toUpperCase(),
+          balance: summary.token_balance,
+          rpm: summary.rpm_limit,
+          reconciled: summary.reconciled,
+        });
+      }),
+      fetchBillingLedger(auth, ledgerFilter(), 0).then((ledger) => {
+        const previous = account();
+        if (current() && previous) account.set({ ...previous, ...ledgerRows(ledger) });
+      }),
+    ];
+    const pending = intent();
+    if (includeIntent && pending?.status === "pending") {
+      refreshes.push(fetchBillingIntent(auth, pending.id).then((latest) => {
+        if (current()) intent.set(latest);
+      }));
+    }
+    const results = await Promise.allSettled(refreshes);
+    if (!current()) return;
+    const failed = results.find((result) => result.status === "rejected");
+    if (failed) throw failed.reason;
+    billingError.set(null);
   }
 
   async function readMessages(auth: AuthSession, id: string) {
@@ -97,21 +129,30 @@ export function createSaasWorkspace(reachable: (online: boolean) => void) {
       .sort((left, right) => (left.createdAt ?? 0) - (right.createdAt ?? 0));
   }
 
-  async function sync(auth: AuthSession, current: () => boolean, me: Identity) {
-    const [records, billing] = await Promise.all([listConversations(auth), readBilling(auth)]);
+  async function syncConversations(auth: AuthSession, current: () => boolean) {
+    const records = await listConversations(auth);
     if (!current()) return;
-    const items = records.map(conversationRow);
+    const existing = new Map(conversations().map((item) => [item.id, item.messages]));
+    const items = records.map((record) => ({ ...conversationRow(record), messages: existing.get(record.id) ?? [] }));
     const active = items.find((item) => item.id === selected()) ?? items[0];
-    if (active) active.messages = await readMessages(auth, active.id);
-    if (!current()) return;
     batch(() => {
-      reachable(true);
-      identity.set(me);
-      account.set(billing);
       conversations.set(items);
       selected.set(active?.id ?? "");
-      session.set(auth);
     });
+    if (active) {
+      const messages = await readMessages(auth, active.id);
+      if (current()) updateMessages(active.id, () => messages);
+    }
+  }
+
+  async function sync(auth: AuthSession, current: () => boolean) {
+    batch(() => { chatError.set(null); billingError.set(null); });
+    const [chat, billing] = await Promise.allSettled([syncConversations(auth, current), refreshBilling(auth, current)]);
+    if (!current()) return;
+    if (chat.status === "rejected") chatError.set(errorMessage(chat.reason));
+    if (billing.status === "rejected") billingError.set(errorMessage(billing.reason));
+    if (chat.status === "rejected") throw chat.reason;
+    if (billing.status === "rejected") throw billing.reason;
   }
 
   function connect(connection: Connection) {
@@ -138,13 +179,14 @@ export function createSaasWorkspace(reachable: (online: boolean) => void) {
         });
         session.set(auth);
       });
-      await sync(auth, current, me);
+      await sync(auth, current);
     });
   }
 
   function signOut() {
     generation++;
     agentMessages.clear();
+    ragSubmissions.clear();
     intentKeys.clear();
     batch(() => {
       session.set(null);
@@ -154,6 +196,7 @@ export function createSaasWorkspace(reachable: (online: boolean) => void) {
       conversations.set([]);
       selected.set("");
       drafts.set({});
+      ledgerFilter.set("all");
       intent.set(null);
       pendingConversation.set(null);
       busy.set(false);
@@ -195,11 +238,24 @@ export function createSaasWorkspace(reachable: (online: boolean) => void) {
     drafts.update((items) => ({ ...items, [selected()]: value }));
   }
 
-  async function refreshBilling(auth: AuthSession, current: () => boolean) {
-    const result = await readBilling(auth);
-    if (current()) {
-      account.set(result);
-      billingError.set(null);
+  function loadLedgerPage(filter: string, offset: number) {
+    return authenticated(billingError, async (auth, current) => {
+      const result = await fetchBillingLedger(auth, filter, offset);
+      const currentAccount = account();
+      if (current() && currentAccount) batch(() => {
+        account.set({ ...currentAccount, ...ledgerRows(result) });
+        ledgerFilter.set(filter);
+      });
+    });
+  }
+
+  async function readMessagesAfterFailure(auth: AuthSession, id: string, current: () => boolean) {
+    try {
+      const history = await readMessages(auth, id);
+      if (current()) return history;
+    } catch {
+      // Retain the draft and submission ID when the history is also unavailable.
+      return;
     }
   }
 
@@ -209,12 +265,40 @@ export function createSaasWorkspace(reachable: (online: boolean) => void) {
     if (!id || !prompt) return;
     return authenticated(chatError, async (auth, current) => {
       const started = Date.now();
-      const question: Message = { id: `saas-turn-${++sequence}`, role: "user", text: prompt, createdAt: started };
+      // Retain a failed submission even if a different prompt is sent in between.
+      const submission = JSON.stringify([id, prompt]);
+      const messageId = mode === "Agent" ? `saas-turn-${++sequence}`
+        : ragSubmissions.get(submission) ?? crypto.randomUUID();
+      const question: Message = {
+        id: messageId, role: "user", text: prompt, createdAt: started,
+        clientMessageId: mode === "RAG" ? messageId : undefined,
+      };
+      let recoveredHistory: Message[] | undefined;
       pendingConversation.set(id);
       try {
         let answer: Message;
         if (mode === "RAG") {
-          answer = messageRow(await sendConversationChat(auth, id, prompt, true));
+          ragSubmissions.set(submission, messageId);
+          try {
+            answer = messageRow(await sendConversationChat(auth, id, prompt, messageId));
+          } catch (error) {
+            if (!current() || !(error instanceof BackendError) || (error.kind === "http"
+              && error.status !== 408 && error.status !== 409 && (error.status ?? 0) < 500)) {
+              throw error;
+            }
+            const history = await readMessagesAfterFailure(auth, id, current);
+            const recovered = history?.find((item) => item.role === "assistant" && item.clientMessageId === messageId);
+            if (!recovered) {
+              if (history) updateMessages(id, () => history);
+              if (history?.some((item) => item.role === "user" && item.clientMessageId === messageId)) {
+                throw new BackendError(error.kind, `${error.message} · 提问已保存，可重试生成`, error.status, error.code);
+              }
+              throw error;
+            }
+            recoveredHistory = history;
+            answer = recovered;
+          }
+          if (current()) ragSubmissions.delete(submission);
         } else {
           const { run, pending_approval } = await startAgentRun(auth, prompt);
           if (!current()) return;
@@ -228,13 +312,18 @@ export function createSaasWorkspace(reachable: (online: boolean) => void) {
         batch(() => {
           // Leave edits made during the request in the composer.
           if (drafts()[id]?.trim() === prompt) setDraft("");
-          updateMessages(id, (messages) => [...messages, question, answer]);
+          updateMessages(id, (messages) => {
+            const history = recoveredHistory ?? messages;
+            const alreadySaved = mode === "RAG" && history.some((item) => item.role === "user" && item.clientMessageId === messageId);
+            const withQuestion = alreadySaved ? history : [...history, question];
+            return withQuestion.some((item) => item.id === answer.id) ? withQuestion : [...withQuestion, answer];
+          });
         });
       } finally {
         // Reservations and refunds can affect billing even when a turn fails.
         if (current()) {
           try {
-            await refreshBilling(auth, current);
+            await refreshBilling(auth, current, false);
           } catch (error) {
             if (current()) billingError.set(error instanceof Error ? error.message : "账本刷新失败");
           }
@@ -251,7 +340,9 @@ export function createSaasWorkspace(reachable: (online: boolean) => void) {
     setDraft, connect, signOut, selectConversation, newConversation, send,
     sync: () => authenticated(connectionError, async (auth, current) => {
       const me = await fetchMe(auth);
-      if (current()) await sync(auth, current, me);
+      if (!current()) return;
+      identity.set(me);
+      await sync(auth, current);
     }),
     ingest: (payload: IngestPayload) => authenticated(documentError, async (auth, current) => {
       const result = await ingestDocument(auth, payload);
@@ -262,6 +353,13 @@ export function createSaasWorkspace(reachable: (online: boolean) => void) {
       }, ...items.filter((item) => item.id !== result.document_id)]);
     }),
     refreshBilling: () => authenticated(billingError, refreshBilling),
+    ledgerFilter,
+    filterLedger: (filter: string) => loadLedgerPage(filter, 0),
+    changeLedgerPage: (direction: -1 | 1) => {
+      const page = account()?.ledgerPage;
+      if (!page || (direction < 0 ? page.offset === 0 : !page.hasMore)) return;
+      return loadLedgerPage(ledgerFilter(), Math.max(0, page.offset + direction * page.limit));
+    },
     purchase: (packageId: BillingPackageId) => authenticated(billingError, async (auth, current) => {
       // Reuse the key on a retry so a lost response cannot create a second intent.
       const key = intentKeys.get(packageId) ?? crypto.randomUUID();

@@ -31,7 +31,7 @@ type Citation = {
 };
 export type MessageRecord = {
   id: string; conversation_id: string; role: string; content: string; token_count: number | null; created_at: string;
-  citations?: Citation[]; referenced_citations?: number[]; retrieval_meta?: Json;
+  client_message_id?: string; citations?: Citation[]; referenced_citations?: number[]; retrieval_meta?: Json;
 };
 type Run = Dated & {
   id: string; tenant_id: string; goal: string; status: string; state_json: Json; plan_json: Json;
@@ -96,6 +96,7 @@ const httpErrors: Record<number, string> = {
   401: "身份验证失败，请重新连接",
   402: "Token 余额不足",
   403: "当前身份没有权限",
+  409: "请求已提交或发生冲突",
   429: "请求过于频繁，请稍后重试",
 };
 
@@ -171,8 +172,10 @@ export function createConversation(auth: AuthSession, title?: string) {
 export function listMessages(auth: AuthSession, id: string) {
   return request<MessageRecord[]>(`${conversationPath(id)}/messages`, { auth });
 }
-export function sendConversationChat(auth: AuthSession, id: string, message: string, useRag: boolean) {
-  return request<MessageRecord>(`${conversationPath(id)}/chat`, { auth, body: { prompt: message, use_rag: useRag }, timeout: 120_000 });
+export function sendConversationChat(auth: AuthSession, id: string, prompt: string, messageId: string) {
+  return request<MessageRecord>(`${conversationPath(id)}/chat`, {
+    auth, body: { prompt, client_message_id: messageId, use_rag: true }, timeout: 120_000,
+  });
 }
 export function startAgentRun(auth: AuthSession, goal: string) {
   return request<AgentRunResponse>("/api/agent/runs", { auth, body: { goal }, timeout: 180_000 });
@@ -183,11 +186,14 @@ export function ingestDocument(auth: AuthSession, payload: IngestPayload) {
 export function fetchBillingSummary(auth: AuthSession) {
   return request<BillingSummary>("/api/billing/summary", { auth });
 }
-export function fetchBillingLedger(auth: AuthSession, limit?: number, offset?: number) {
+export function fetchBillingLedger(auth: AuthSession, filter: string, offset: number) {
   const params = [];
-  if (limit !== undefined) params.push(`limit=${encodeURIComponent(limit)}`);
-  if (offset !== undefined) params.push(`offset=${encodeURIComponent(offset)}`);
+  if (filter !== "all") params.push(`entry_type=${encodeURIComponent(filter)}`);
+  if (offset > 0) params.push(`offset=${encodeURIComponent(offset)}`);
   return request<BillingLedger>(`/api/billing/ledger${params.length ? "?" + params.join("&") : ""}`, { auth });
+}
+export function fetchBillingIntent(auth: AuthSession, id: string) {
+  return request<BillingIntent>(`/api/billing/intents/${encodeURIComponent(id)}`, { auth });
 }
 export function createBillingIntent(auth: AuthSession, packageId: BillingPackageId, idempotencyKey: string = crypto.randomUUID()) {
   return request<BillingIntentResponse>("/api/billing/intents", {

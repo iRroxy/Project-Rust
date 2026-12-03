@@ -104,6 +104,8 @@ pub async fn list_messages(
 #[derive(Deserialize)]
 pub struct ConversationChatRequest {
     pub prompt: String,
+    /// Client-generated ID for deduplicating submission of this user message.
+    pub client_message_id: Option<Uuid>,
     #[serde(default)]
     pub tier: Option<ModelTier>,
     #[serde(default)]
@@ -134,6 +136,82 @@ struct PreparedChat<'request> {
     has_prior_history: bool,
     rag_options: RagOptions,
     guard: TokenReservationGuard,
+    reply_claim: Option<ReplyClaim>,
+}
+
+enum ChatPreparation<'request> {
+    Generate(PreparedChat<'request>),
+    Replay(Message),
+}
+
+struct ReplyClaim {
+    db: ai_db::PgPool,
+    tasks: tokio_util::task::TaskTracker,
+    user_message_id: Uuid,
+    client_message_id: Uuid,
+    attempt_id: Uuid,
+    active: bool,
+}
+
+fn reply_in_progress() -> AppError {
+    AppError::Conflict("reply is already being generated; retry with the same message ID".into())
+}
+
+impl ReplyClaim {
+    async fn acquire(
+        state: &AppState,
+        user_message_id: Uuid,
+        client_message_id: Uuid,
+    ) -> AppResult<Self> {
+        let db = state.db.clone();
+        let tasks = state.background_tasks.clone();
+        // If the HTTP request ends during acquisition, the task's output still
+        // owns the claim and releases it on drop.
+        state
+            .background_tasks
+            .spawn(async move {
+                let attempt_id = Uuid::new_v4();
+                if !ai_db::message::claim_chat_reply(&db, user_message_id, attempt_id).await? {
+                    return Err(reply_in_progress());
+                }
+                Ok(Self {
+                    db,
+                    tasks,
+                    user_message_id,
+                    client_message_id,
+                    attempt_id,
+                    active: true,
+                })
+            })
+            .await
+            .map_err(|err| AppError::Internal(err.into()))?
+    }
+
+    async fn release(&mut self) {
+        if ai_db::message::release_chat_reply(&self.db, self.user_message_id, self.attempt_id)
+            .await
+            .is_ok()
+        {
+            self.active = false;
+        }
+    }
+}
+
+impl Drop for ReplyClaim {
+    fn drop(&mut self) {
+        if self.active {
+            let db = self.db.clone();
+            let user_message_id = self.user_message_id;
+            let attempt_id = self.attempt_id;
+            self.tasks.spawn(async move {
+                if let Err(error) =
+                    ai_db::message::release_chat_reply(&db, user_message_id, attempt_id).await
+                {
+                    tracing::warn!(%user_message_id, %error, "Could not release chat reply claim");
+                }
+            });
+        }
+    }
 }
 
 async fn prepare_chat<'request>(
@@ -141,8 +219,8 @@ async fn prepare_chat<'request>(
     ctx: &TenantContext,
     id: Uuid,
     request: &'request ConversationChatRequest,
-    endpoint: &str,
-) -> AppResult<PreparedChat<'request>> {
+    endpoint: LlmEndpoint,
+) -> AppResult<ChatPreparation<'request>> {
     let selection = state.resolve_model_selection(request.tier, request.model.as_deref())?;
     let rag_options = request.rag.clone().unwrap_or_default();
     if request.use_rag || request.rag.is_some() {
@@ -163,8 +241,37 @@ async fn prepare_chat<'request>(
     if request.use_rag {
         validate_rag_prompt(state, prompt)?;
     }
-    let mut history =
-        ai_db::message::get_recent_chat_history(&state.db, id, DEFAULT_LIMIT - 1).await?;
+    let resumable_id = request
+        .client_message_id
+        .filter(|_| matches!(endpoint, LlmEndpoint::ConversationChat));
+    let existing_user_id = if let Some(client_id) = resumable_id
+        && let Some(turn) = ai_db::message::get_client_chat_turn(&state.db, id, client_id).await?
+    {
+        if turn.content != prompt {
+            return Err(AppError::Conflict(
+                "message ID was already used for a different prompt".into(),
+            ));
+        }
+        if let Some(reply_id) = turn.reply_message_id {
+            return Ok(ChatPreparation::Replay(
+                ai_db::message::get_message(&state.db, reply_id).await?,
+            ));
+        }
+        if turn.in_progress {
+            return Err(reply_in_progress());
+        }
+        Some(turn.id)
+    } else {
+        None
+    };
+    let history_limit = DEFAULT_LIMIT - 1 + i64::from(existing_user_id.is_some());
+    let mut history = ai_db::message::get_recent_chat_history(&state.db, id, history_limit).await?;
+    if let Some(user_id) = existing_user_id {
+        history.retain(|message| message.id != user_id);
+        if history.len() == history_limit as usize {
+            history.remove(0);
+        }
+    }
     let has_prior_history = !history.is_empty();
     let input_tokens = count_tokens(prompt)
         + history
@@ -176,33 +283,55 @@ async fn prepare_chat<'request>(
         ctx,
         estimate_chat_reserve(input_tokens),
         Uuid::new_v4().to_string(),
-        json!({ "endpoint": endpoint, "conversation_id": id }),
+        json!({ "endpoint": endpoint.as_str(), "conversation_id": id }),
     )
     .await?;
-    let user = match ai_db::message::save_message(&state.db, id, "user", prompt, None).await {
-        Ok(user) => user,
+    let prepare_user = async {
+        let user_id = match (existing_user_id, request.client_message_id) {
+            (Some(user_id), _) => user_id,
+            (None, Some(client_id)) => {
+                ai_db::message::insert_user_message_once(&state.db, id, client_id, prompt)
+                    .await?
+                    .ok_or_else(|| AppError::Conflict("message ID already submitted".into()))?
+                    .id
+            }
+            (None, None) => {
+                ai_db::message::save_message(&state.db, id, "user", prompt, None)
+                    .await?
+                    .id
+            }
+        };
+        let reply_claim = match resumable_id {
+            Some(client_id) => Some(ReplyClaim::acquire(state, user_id, client_id).await?),
+            None => None,
+        };
+        Ok((user_id, reply_claim))
+    };
+    let (user_id, reply_claim) = match prepare_user.await {
+        Ok(prepared) => prepared,
         Err(error) => {
             guard
                 .refund_best_effort(json!({ "reason": "user_message_save_failed" }))
                 .await;
-            return Err(error.into());
+            return Err(error);
         }
     };
     // The RAG prompt builder appends the current user message after budgeting the history.
     if !request.use_rag {
         history.push(ChatHistoryMessage {
-            id: user.id,
-            role: user.role,
-            content: user.content,
+            id: user_id,
+            role: "user".to_string(),
+            content: prompt.to_string(),
         });
     }
-    Ok(PreparedChat {
+    Ok(ChatPreparation::Generate(PreparedChat {
         selection,
         history,
         has_prior_history,
         rag_options,
         guard,
-    })
+        reply_claim,
+    }))
 }
 
 async fn save_assistant_reply(
@@ -210,6 +339,7 @@ async fn save_assistant_reply(
     id: Uuid,
     text: &str,
     packet: Option<&StreamCitations>,
+    claim: Option<&mut ReplyClaim>,
 ) -> AppResult<(Message, Vec<usize>)> {
     let citation_count = packet.map_or(0, |packet| packet.citations.len());
     let referenced = extract_citation_indices(text, citation_count);
@@ -220,15 +350,31 @@ async fn save_assistant_reply(
             "retrieval_meta": packet.retrieval_meta,
         })
     });
-    let saved = ai_db::message::save_message_with_metadata(
-        &state.db,
-        id,
-        "assistant",
-        text,
-        None,
-        metadata.as_ref(),
-    )
-    .await?;
+    let saved = if let Some(claim) = claim {
+        let mut metadata = metadata.unwrap_or_else(|| json!({}));
+        metadata["client_message_id"] = json!(claim.client_message_id);
+        let saved = ai_db::message::save_claimed_chat_reply(
+            &state.db,
+            claim.user_message_id,
+            claim.attempt_id,
+            text,
+            &metadata,
+        )
+        .await?
+        .ok_or_else(reply_in_progress)?;
+        claim.active = false;
+        saved
+    } else {
+        ai_db::message::save_message_with_metadata(
+            &state.db,
+            id,
+            "assistant",
+            text,
+            None,
+            metadata.as_ref(),
+        )
+        .await?
+    };
     Ok((saved, referenced))
 }
 
@@ -247,8 +393,12 @@ pub async fn chat(
         history,
         rag_options,
         guard,
+        mut reply_claim,
         ..
-    } = prepare_chat(&state, &ctx, id, &payload, endpoint.as_str()).await?;
+    } = match prepare_chat(&state, &ctx, id, &payload, endpoint).await? {
+        ChatPreparation::Generate(prepared) => prepared,
+        ChatPreparation::Replay(reply) => return Ok(Json(reply)),
+    };
     let prompt = payload.prompt.trim();
     let history_messages = history_to_chat_messages(&history);
 
@@ -278,7 +428,8 @@ pub async fn chat(
         input_tokens = count_chat_input(&messages);
         let reply = state.llm.chat_completion(&messages, selection).await?;
         output_tokens = count_tokens(&reply);
-        let (saved, _) = save_assistant_reply(&state, id, &reply, packet.as_ref()).await?;
+        let (saved, _) =
+            save_assistant_reply(&state, id, &reply, packet.as_ref(), reply_claim.as_mut()).await?;
         Ok(saved)
     }
     .await;
@@ -295,6 +446,9 @@ pub async fn chat(
             guard
                 .refund_best_effort(json!({ "reason": "chat_failed" }))
                 .await;
+            if let Some(claim) = &mut reply_claim {
+                claim.release().await;
+            }
             Err(error)
         }
     };
@@ -330,13 +484,17 @@ pub async fn chat_stream(
 ) -> AppResult<Response> {
     let started = Instant::now();
     let endpoint = LlmEndpoint::ConversationChatStream;
-    let PreparedChat {
+    let ChatPreparation::Generate(PreparedChat {
         selection,
         history,
         has_prior_history,
         rag_options,
         guard,
-    } = prepare_chat(&state, &ctx, id, &payload, endpoint.as_str()).await?;
+        ..
+    }) = prepare_chat(&state, &ctx, id, &payload, endpoint).await?
+    else {
+        unreachable!("streaming chat does not replay saved replies");
+    };
     let prompt = payload.prompt.trim();
     let history_messages = history_to_chat_messages(&history);
     let mut usage = crate::analytics::Usage::start_at(&state, &ctx, endpoint, selection, started);
@@ -368,21 +526,24 @@ pub async fn chat_stream(
         CacheLookupResult::Hit(hit) => {
             usage.cache_status(CacheStatus::Hit);
             let packet = semantic_cache::cached_citations(&hit)?;
-            let (saved, referenced_citations) =
-                match save_assistant_reply(&state, id, &hit.record.response_text, packet.as_ref())
-                    .await
-                {
-                    Ok(reply) => reply,
-                    Err(error) => {
-                        guard
-                            .refund_best_effort(
-                                json!({ "reason": "assistant_message_save_failed" }),
-                            )
-                            .await;
-                        usage.record(&state, LlmOutcome::Error, 0, 0);
-                        return Err(error);
-                    }
-                };
+            let (saved, referenced_citations) = match save_assistant_reply(
+                &state,
+                id,
+                &hit.record.response_text,
+                packet.as_ref(),
+                None,
+            )
+            .await
+            {
+                Ok(reply) => reply,
+                Err(error) => {
+                    guard
+                        .refund_best_effort(json!({ "reason": "assistant_message_save_failed" }))
+                        .await;
+                    usage.record(&state, LlmOutcome::Error, 0, 0);
+                    return Err(error);
+                }
+            };
             let saved_tokens = semantic_cache::saved_tokens(&hit);
             if let Err(error) = guard
                 .refund(json!({
@@ -492,7 +653,8 @@ pub async fn chat_stream(
             }
 
             let (saved, referenced_citations) =
-                save_assistant_reply(&state, id, &full_response, citations_packet.as_ref()).await?;
+                save_assistant_reply(&state, id, &full_response, citations_packet.as_ref(), None)
+                    .await?;
             Ok((saved, referenced_citations, completed))
         }
         .await;
@@ -766,12 +928,41 @@ mod tests {
     }
 
     #[sqlx::test(migrations = "../../migrations")]
-    async fn chat_preserves_user_on_provider_failure(pool: ai_db::PgPool) {
+    async fn rag_chat_retries_failed_turn_and_replays_reply_without_duplicate(pool: ai_db::PgPool) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let entered = Arc::new(Notify::new());
+        let finish = Arc::new(Notify::new());
+        let upstream = (calls.clone(), entered.clone(), finish.clone());
         let provider = Router::new().route(
             "/chat/completions",
-            post(|| async { StatusCode::SERVICE_UNAVAILABLE }),
+            post(move |Json(body): Json<serde_json::Value>| {
+                let (calls, entered, finish) = upstream.clone();
+                async move {
+                    let call = calls.fetch_add(1, Ordering::SeqCst);
+                    let user_count = body["messages"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .filter(|message| {
+                            message["role"] == "user" && message["content"] == "keep this question"
+                        })
+                        .count();
+                    if user_count != 1 || call == 0 {
+                        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                    }
+                    if call == 1 {
+                        entered.notify_one();
+                        finish.notified().await;
+                    }
+                    Json(json!({ "choices": [{ "finish_reason": "stop",
+                        "message": { "content": "provider recovered" } }] }))
+                    .into_response()
+                }
+            }),
         );
         let provider_task = tokio::spawn(async move {
             axum::serve(listener, provider).await.unwrap();
@@ -789,23 +980,86 @@ mod tests {
             format!("http://{address}"),
             "local-test-only".to_string(),
         );
-        let req = Request::builder()
-            .method("POST")
-            .uri(format!("/api/conversations/{}/chat", conv.id))
-            .header("content-type", "application/json")
-            .body(Body::from(r#"{"prompt":"  keep this question  "}"#))
+        let client_message_id = Uuid::new_v4();
+        let request = |prompt| {
+            Request::builder()
+                .method("POST")
+                .uri(format!("/api/conversations/{}/chat", conv.id))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({"prompt": prompt, "use_rag": true, "client_message_id": client_message_id})
+                        .to_string(),
+                ))
+                .unwrap()
+        };
+        let prompt = "  keep this question  ";
+        let first = app.clone().oneshot(request(prompt)).await.unwrap();
+        assert_eq!(first.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let after_error = ai_db::message::get_recent_messages(&pool, conv.id, 50)
+            .await
             .unwrap();
-        let response = app.oneshot(req).await;
+        assert_eq!(after_error.len(), 1);
+
+        let retry = tokio::spawn(app.clone().oneshot(request(prompt)));
+        tokio::time::timeout(Duration::from_secs(5), entered.notified())
+            .await
+            .unwrap();
+        let concurrent = app.clone().oneshot(request(prompt)).await.unwrap();
+        assert_eq!(concurrent.status(), StatusCode::CONFLICT);
+        finish.notify_one();
+        let reply = retry.await.unwrap().unwrap();
+        assert_eq!(reply.status(), StatusCode::OK);
+        let replied: Message =
+            serde_json::from_slice(&reply.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(replied.content, "provider recovered");
+
+        let replay = app.clone().oneshot(request(prompt)).await.unwrap();
+        assert_eq!(replay.status(), StatusCode::OK);
+        let replayed: Message =
+            serde_json::from_slice(&replay.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(replayed.id, replied.id);
+        let mismatch = app.oneshot(request("a different question")).await.unwrap();
+        assert_eq!(mismatch.status(), StatusCode::CONFLICT);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
         provider_task.abort();
-        let resp = response.unwrap();
-        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
 
         let messages = ai_db::message::get_recent_messages(&pool, conv.id, 50)
             .await
             .unwrap();
-        assert_eq!(messages.len(), 1);
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[0].id, after_error[0].id);
+        assert_eq!(messages[1].id, replied.id);
+        assert_eq!(
+            serde_json::to_value(&messages[0]).unwrap()["client_message_id"],
+            json!(client_message_id)
+        );
         assert_eq!(messages[0].role, "user");
         assert_eq!(messages[0].content, "keep this question");
+        assert_eq!(
+            serde_json::to_value(&messages[1]).unwrap()["client_message_id"],
+            json!(client_message_id)
+        );
+        let commits: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM token_ledger WHERE entry_type = 'commit'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(commits, 1);
+        let other_conv =
+            ai_db::conversations::create_conversation(&pool, ai_db::DEFAULT_TENANT_ID, None)
+                .await
+                .unwrap();
+        let other = ai_db::message::insert_user_message_once(
+            &pool,
+            other_conv.id,
+            client_message_id,
+            "same client key",
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_ne!(messages[0].id, other.id);
     }
 
     const FIRST_CHUNK: &str =

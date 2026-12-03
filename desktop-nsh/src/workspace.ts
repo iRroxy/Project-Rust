@@ -18,10 +18,12 @@ export type Message = {
   citations?: string[];
   pending?: boolean;
   createdAt?: number;
+  clientMessageId?: string;
 };
 
 type LedgerEntry = { id: string; type: string; label: string; delta: number; balance: number; time: string };
-export type Account = { tier: string; balance: number; ledger: LedgerEntry[]; rpm?: number; reconciled?: boolean; ledgerTotal?: number };
+type LedgerPage = { total: number; offset: number; limit: number; hasMore: boolean };
+export type Account = { tier: string; balance: number; ledger: LedgerEntry[]; rpm?: number; reconciled?: boolean; ledgerPage?: LedgerPage };
 export type Conversation = { id: string; title: string; topic: string; messages: Message[] };
 
 export const documentStatuses = {
@@ -276,6 +278,9 @@ export function createWorkspace(backendStatus: () => BackendStatus, reachable: (
     newConversation: saas.newConversation,
     ingest: saas.ingest,
     refreshBilling: saas.refreshBilling,
+    ledgerFilter: saas.ledgerFilter,
+    filterLedger: saas.filterLedger,
+    changeLedgerPage: saas.changeLedgerPage,
     account: () => saas.account() ?? demo.account(),
     rpm: () => saas.account()?.rpm ?? demo.rpm(),
     reconciled: () => authenticated() ? saas.account()?.reconciled : demo.reconciled(),

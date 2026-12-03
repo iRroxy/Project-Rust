@@ -10,7 +10,7 @@ The workbench targets Windows Win32 and Direct2D at desktop density. The rail ho
 | Sidebar navigation | The active marker slides between rows over 180 ms. The incoming view fades in over 180 ms. |
 | Theme and backend status | Surface colors and the status wash transition over 180 ms. Native File, View and Window menus use system motion. |
 | Chat | The transcript scrolls to a new turn. A demo reply reveals numbered steps at 220 ms intervals. |
-| Documents and ledger | Filtered rows and new records use a short fade. Counts and quota show the committed values immediately. |
+| Documents and ledger | Filtered rows, ledger page changes and new records use a short fade. The ledger keeps its rows while loading. Counts and quota show the committed values immediately. |
 | Account and SaaS actions | The account view uses the shared navigation fade and segmented control. Busy, error, session and settlement states update in place. |
 
 Reduced-motion settings remove transforms, fades and animated scrolling. Demo replies show all steps together with reduced motion.

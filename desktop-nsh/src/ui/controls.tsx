@@ -121,7 +121,7 @@ export function Input(props: {
   );
 }
 
-export function Filter(props: { label: string; items: SelectItem[]; value: string; onChange: (value: string) => void }) {
+export function Filter(props: { label: string; items: SelectItem[]; value: string; onChange: (value: string) => void; disabled?: boolean }) {
   return (
     <View class="w-40 gap-1.5">
       <Text class="text-xs font-medium text-muted-foreground">{props.label}</Text>
@@ -129,6 +129,7 @@ export function Filter(props: { label: string; items: SelectItem[]; value: strin
         accessibilityLabel={props.label}
         items={props.items}
         value={props.value}
+        disabled={props.disabled}
         onChange={({ value }) => { if (value !== null) props.onChange(value); }}
         offset={4}
         cover={false}

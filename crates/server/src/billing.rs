@@ -8,7 +8,7 @@ use ai_parser::{TokenCounter, TokenizerEncoding};
 use axum::{
     Json,
     body::Bytes,
-    extract::{Query, State},
+    extract::{Path, Query, State},
     http::{HeaderMap, StatusCode},
 };
 use hmac::{Hmac, Mac};
@@ -402,6 +402,18 @@ pub async fn list_billing_intents(
         TenantRepository::list_billing_intents(&state.db, ctx.tenant_id, query.limit.unwrap_or(20))
             .await?;
     Ok(Json(items))
+}
+
+pub async fn get_billing_intent(
+    State(state): State<AppState>,
+    ctx: TenantContext,
+    Path(id): Path<Uuid>,
+) -> AppResult<Json<BillingIntentRecord>> {
+    ctx.require_admin_or_owner()?;
+    let intent = TenantRepository::get_billing_intent(&state.db, ctx.tenant_id, id)
+        .await?
+        .ok_or_else(|| AppError::NotFound("billing intent not found".to_string()))?;
+    Ok(Json(intent))
 }
 
 pub fn count_tokens(text: &str) -> i64 {
@@ -1684,6 +1696,21 @@ mod tests {
             let response = billing_request(&app, token, path, None, None).await;
             assert_eq!(response.status(), StatusCode::OK);
             assert_eq!(json_body(response).await, json!([expected]));
+        }
+        let intent_path = format!("{path}/{}", intent.id);
+        let response = billing_request(&app, &owner, &intent_path, None, None).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(json_body(response).await, body["intent"]);
+        for (token, expected) in [
+            (member, StatusCode::FORBIDDEN),
+            (other_owner.as_str(), StatusCode::NOT_FOUND),
+        ] {
+            assert_eq!(
+                billing_request(&app, token, &intent_path, None, None)
+                    .await
+                    .status(),
+                expected
+            );
         }
         let response = billing_request(&app, &owner, "/api/billing/summary", None, None).await;
         assert_eq!(response.status(), StatusCode::OK);

@@ -307,10 +307,69 @@ test("authenticated RAG renders the server reply and citations and refreshes bil
   const request = app.requests().find((item) => item.url === endpoint);
   expect(request?.method).toBe("POST");
   expect(header(request, "authorization")).toBe("Bearer test-jwt");
-  expect(JSON.parse(request?.body ?? "")).toEqual({ prompt: "查找架构", use_rag: true });
+  const body = JSON.parse(request?.body ?? "");
+  expect(body).toEqual({ prompt: "查找架构", use_rag: true, client_message_id: body.client_message_id });
+  expect(typeof body.client_message_id).toBe("string");
   await app.press("id:nav-billing");
   await app.waitFor("real-turn-charge");
   expect(app.requests().filter((item) => item.url === `${api}/billing/ledger`)).toHaveLength(2);
+});
+
+test("a saved RAG question can retry generation without adding a duplicate", async () => {
+  const { routes } = workspaceRoutes();
+  const prompt = "检查保存后的失败";
+  const ids: string[] = [];
+  let historyReads = 0;
+  routes[`POST ${conversationUrl}/chat`] = (request) => {
+    ids.push(JSON.parse(request.body ?? "").client_message_id);
+    if (ids.length === 1) return { status: 500, body: { error: { message: "provider failed" } } };
+    if (ids.length === 2) return { status: 409, body: { error: { message: "reply is already being generated" } } };
+    return { body: { ...savedMessage, id: "retried-answer", client_message_id: ids[0], content: "重试后得到回复" } };
+  };
+  routes[`${conversationUrl}/messages`] = () => {
+    historyReads++;
+    if (historyReads === 1) return { body: [savedMessage] };
+    if (historyReads === 2) return { status: 503 };
+    return { body: [savedMessage, { ...savedMessage, id: "saved-question", client_message_id: ids[0], role: "user", content: prompt }] };
+  };
+  const app = await open("./App.tsx", { ...desktop, network: routes });
+  await connectWithJwt(app);
+  await app.press("id:nav-chat");
+  await app.waitFor(savedMessage.content);
+  await app.type("label:消息", prompt);
+  await app.press("id:send");
+  await app.waitFor("HTTP 500 · 后端服务错误 · provider failed");
+  await app.press("id:send");
+  await app.waitFor("HTTP 409 · 请求已提交或发生冲突 · reply is already being generated · 提问已保存，可重试生成");
+  await app.press("id:send");
+  await app.waitFor("重试后得到回复");
+  expect(ids).toEqual([ids[0], ids[0], ids[0]]);
+  expect(app.texts().filter((text) => text === prompt)).toHaveLength(1);
+  await expect(app.press("id:send")).rejects.toMatchObject({ code: "ERR_NSH_TEST_DISABLED" });
+});
+
+test("a lost RAG response recovers the reply from history", async () => {
+  const { routes } = workspaceRoutes();
+  const prompt = "确认已保存的回复";
+  let clientId: string | undefined;
+  routes[`POST ${conversationUrl}/chat`] = (request) => {
+    clientId = JSON.parse(request.body ?? "").client_message_id;
+    return { error: "Connection lost" };
+  };
+  routes[`${conversationUrl}/messages`] = () => ({ body: clientId ? [
+    savedMessage,
+    { ...savedMessage, id: "stored-user", role: "user", content: prompt, client_message_id: clientId },
+    { ...savedMessage, id: "stored-reply", content: "已保存的本轮回复", client_message_id: clientId },
+  ] : [savedMessage] });
+  const app = await open("./App.tsx", { ...desktop, network: routes });
+  await connectWithJwt(app);
+  await app.press("id:nav-chat");
+  await app.waitFor(savedMessage.content);
+  await app.type("label:消息", prompt);
+  await app.press("id:send");
+  await app.waitFor("已保存的本轮回复");
+  expect(app.texts().filter((text) => text === prompt)).toHaveLength(1);
+  await expect(app.press("id:send")).rejects.toMatchObject({ code: "ERR_NSH_TEST_DISABLED" });
 });
 
 test("authenticated Agent displays a final answer and a later pending approval", async () => {
@@ -360,10 +419,25 @@ test("authenticated ingestion sends filename and content and lists the returned 
 test("authenticated top-up and PRO create pending intents without credit or upgrade", async () => {
   const { routes } = workspaceRoutes();
   const endpoint = `${api}/billing/intents`;
+  let settled = false;
+  let ledgerUnavailable = false;
+  const ledgerUrl = `${api}/billing/ledger`;
+  routes[ledgerUrl] = () => ledgerUnavailable
+    ? { status: 503, body: { error: { message: "temporary ledger failure" } } }
+    : { body: {
+      items: [{ id: "ledger-1", entry_type: "grant", delta: 8217, balance_after: 8217, reference_id: "initial-grant", created_at: time }],
+      total: 1, offset: 0, limit: 20, has_more: false,
+    } };
+  routes[`${api}/billing/summary`] = () => ({ body: {
+    plan_tier: settled ? "pro" : "free", token_balance: settled ? 1_008_217 : 8217,
+    rpm_limit: settled ? 120 : 45, reconciled: true,
+  } });
   routes[`POST ${endpoint}`] = (request) => ({ status: 201, body: {
     intent: { id: `intent-${JSON.parse(request.body ?? "").package_id}`, status: "pending" },
     replayed: false,
   } });
+  const currentIntent = `${endpoint}/intent-pro_monthly`;
+  routes[currentIntent] = () => ({ body: { id: "intent-pro_monthly", status: settled ? "completed" : "pending" } });
   const app = await open("./App.tsx", { ...desktop, network: routes });
   await connectWithJwt(app);
   await app.press("id:nav-billing");
@@ -382,9 +456,62 @@ test("authenticated top-up and PRO create pending intents without credit or upgr
   expect(bodies.map((body) => body.package_id)).toEqual(["topup_100k", "pro_monthly"]);
   expect(bodies.every((body) => typeof body.idempotency_key === "string" && body.idempotency_key.length > 0)).toBe(true);
   expect(bodies[0].idempotency_key === bodies[1].idempotency_key).toBe(false);
+  ledgerUnavailable = true;
+  settled = true;
   await app.press("刷新账本");
-  expect(app.requests().filter((request) => request.url === `${api}/billing/ledger`)).toHaveLength(2);
-  expect(app.texts()).toContain("8,217");
+  await app.waitFor("intent_id intent-pro_monthly · completed");
+  await app.waitFor("1,008,217");
+  await app.waitFor("已升级 PRO");
+  const ledgerError = "HTTP 503 · 后端服务错误 · temporary ledger failure";
+  await app.waitFor(ledgerError);
+  expect(app.texts()).toContain("initial-grant");
+  expect(header(app.requests().find((request) => request.url === currentIntent), "authorization")).toBe("Bearer test-jwt");
+  expect(app.texts()).not.toContain("等待支付渠道通过 /api/webhooks/billing 结算，结算后可刷新账本。");
+  ledgerUnavailable = false;
+  await app.press("刷新账本");
+  expect(app.texts()).not.toContain(ledgerError);
+  expect(app.requests().filter((request) => request.url === ledgerUrl)).toHaveLength(3);
+});
+
+test("authenticated ledger opens older pages and filters across the full history", async () => {
+  const { routes } = workspaceRoutes();
+  const endpoint = `${api}/billing/ledger`;
+  const grant = { id: "old-grant", entry_type: "grant", reference_id: "较早的发放记录", delta: 8217, balance_after: 8217, created_at: time };
+  const recent = Array.from({ length: 20 }, (_, index) => ({
+    ...grant, id: `charge-${index}`, entry_type: "commit", reference_id: `近期扣费记录 ${index}`, delta: -1,
+  }));
+  routes[endpoint] = { body: { items: recent, total: 21, limit: 20, offset: 0, has_more: true } };
+  routes[`${endpoint}?offset=20`] = { body: { items: [grant], total: 21, limit: 20, offset: 20, has_more: false } };
+  routes[`${endpoint}?entry_type=grant`] = { body: { items: [grant], total: 1, limit: 20, offset: 0, has_more: false } };
+  const app = await open("./App.tsx", { ...desktop, network: routes });
+  await connectWithJwt(app);
+  await app.press("id:nav-billing");
+  await app.waitFor("第 1–20 笔 · 共 21 笔");
+  await expect(app.press("上一页")).rejects.toMatchObject({ code: "ERR_NSH_TEST_DISABLED" });
+  await app.press("下一页");
+  await app.waitFor("第 21–21 笔 · 共 21 笔");
+  await app.waitFor(grant.reference_id);
+  await expect(app.press("下一页")).rejects.toMatchObject({ code: "ERR_NSH_TEST_DISABLED" });
+  await app.press("上一页");
+  await app.waitFor("第 1–20 笔 · 共 21 笔");
+  await app.press("label:账本类型");
+  await app.press("发放");
+  await app.waitFor("第 1–1 笔 · 共 1 笔");
+  await app.waitFor(grant.reference_id);
+  expect(app.texts()).not.toContain("近期扣费记录 0");
+});
+
+test("existing conversations are available when the billing ledger fails to sync", async () => {
+  const { routes } = workspaceRoutes();
+  routes[`${api}/billing/ledger`] = { status: 503, body: { error: { message: "ledger unavailable" } } };
+  const app = await open("./App.tsx", { ...desktop, network: routes });
+  await connectWithJwt(app);
+  await app.waitFor("HTTP 503 · 后端服务错误 · ledger unavailable");
+  await app.press("id:nav-chat");
+  await app.waitFor(savedMessage.content);
+  expect(app.enabled("label:消息")).toBe(true);
+  await app.press("id:nav-billing");
+  await app.waitFor("HTTP 503 · 后端服务错误 · ledger unavailable");
 });
 
 test("a failed workspace sync preserves the verified session and can be retried", async () => {
@@ -397,6 +524,9 @@ test("a failed workspace sync preserves the verified session and can be retried"
   const app = await open("./App.tsx", { ...desktop, network: routes });
   await connectWithJwt(app);
   await app.waitFor("HTTP 503 · 后端服务错误 · history unavailable");
+  await app.press("id:nav-billing");
+  await app.waitFor("initial-grant");
+  await app.press("id:nav-account");
   await app.press("同步工作区");
   await app.press("id:nav-chat");
   await app.waitFor(savedMessage.content);

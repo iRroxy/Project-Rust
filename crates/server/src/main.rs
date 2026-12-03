@@ -375,6 +375,10 @@ pub fn build_app(state: AppState) -> Router {
             "/api/billing/intents",
             get(billing::list_billing_intents).post(billing::create_billing_intent),
         )
+        .route(
+            "/api/billing/intents/{id}",
+            get(billing::get_billing_intent),
+        )
         .route("/api/auth/me", get(auth::me))
         .route(
             "/api/auth/members",

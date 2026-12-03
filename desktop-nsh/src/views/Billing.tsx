@@ -3,9 +3,17 @@ import { Badge, Button, Card, Filter } from "../ui/controls";
 import { FadeIn } from "../ui/motion";
 import { ledgerTypes, tokens, topUpTokens, upgradeTokens, type Workspace } from "../workspace";
 
-const filters = [
-  { value: "all", title: "全部类型" },
+const allTypes = { value: "all", title: "全部类型" };
+const demoFilters = [
+  allTypes,
   ...Object.entries(ledgerTypes).map(([value, title]) => ({ value, title })),
+];
+const saasLedgerTypes: Record<string, string> = {
+  grant: "发放", reserve: "预留", commit: "扣费", refund: "退款", purchase: "购买", adjustment: "调整",
+};
+const saasFilters = [
+  allTypes,
+  ...Object.entries(saasLedgerTypes).map(([value, title]) => ({ value, title })),
 ];
 
 function Metric(props: { label: string; value: string; testID?: string }) {
@@ -21,13 +29,25 @@ function Metric(props: { label: string; value: string; testID?: string }) {
 
 export function Billing(props: { workspace: Workspace }) {
   const workspace = props.workspace;
-  const filter = signal("all");
-  const typeLabel = (type: string) => workspace.authenticated() ? type : ledgerTypes[type as keyof typeof ledgerTypes] ?? type;
-  const filterItems = computed(() => workspace.authenticated() ? [
-    filters[0],
-    ...Array.from(new Set(workspace.account().ledger.map((entry) => entry.type))).map((type) => ({ value: type, title: type })),
-  ] : filters);
-  const entries = computed(() => workspace.account().ledger.filter((entry) => filter() === "all" || entry.type === filter()));
+  const demoFilter = signal("all");
+  const filter = () => workspace.authenticated() ? workspace.ledgerFilter() : demoFilter();
+  const changeFilter = (value: string) => {
+    if (workspace.authenticated()) void workspace.filterLedger(value);
+    else demoFilter.set(value);
+  };
+  const typeLabel = (type: string) => (workspace.authenticated() ? saasLedgerTypes[type] : ledgerTypes[type as keyof typeof ledgerTypes]) ?? type;
+  const entries = computed(() => {
+    const { ledger } = workspace.account();
+    return workspace.authenticated() || demoFilter() === "all" ? ledger : ledger.filter((entry) => entry.type === demoFilter());
+  });
+  const page = () => workspace.account().ledgerPage;
+  const ledgerCount = () => {
+    const pagination = page();
+    const visible = entries().length;
+    if (!pagination) return `显示 ${visible} 笔 · 共 ${workspace.account().ledger.length} 笔`;
+    if (!visible) return "0 笔记录";
+    return `第 ${pagination.offset + 1}–${pagination.offset + visible} 笔 · 共 ${pagination.total} 笔`;
+  };
   const reconciliationLabel = () => workspace.reconciled() === undefined ? "等待对账数据"
     : workspace.reconciled() ? "账实一致" : "账实不一致";
   const pending = () => workspace.intent()?.status === "pending";
@@ -70,14 +90,14 @@ export function Billing(props: { workspace: Workspace }) {
               <Text role="header" class="text-base font-semibold text-foreground">Token 账本</Text>
               <Badge label={reconciliationLabel()} tone={workspace.reconciled() === undefined ? "neutral" : workspace.reconciled() ? "positive" : "caution"} dot />
             </View>
-            <Text class="text-xs text-muted-foreground">{`显示 ${entries().length} 笔 · 共 ${workspace.account().ledgerTotal ?? workspace.account().ledger.length} 笔`}</Text>
+            <Text class="text-xs text-muted-foreground">{ledgerCount()}</Text>
           </View>
           <If when={workspace.authenticated()}>
             <Button label="刷新账本" icon="refresh" size="compact" variant="outline" disabled={workspace.busy()} onPress={workspace.refreshBilling} />
           </If>
-          <Filter label="账本类型" items={filterItems()} value={filter()} onChange={filter.set} />
+          <Filter label="账本类型" items={workspace.authenticated() ? saasFilters : demoFilters} value={filter()} onChange={changeFilter} disabled={workspace.authenticated() && workspace.busy()} />
         </View>
-        <FadeIn revision={`${filter()}|${workspace.account().ledger.length}`}>
+        <FadeIn revision={`${filter()}|${page()?.offset ?? 0}|${entries().length}`}>
           <List
             class="min-h-0 flex-1"
             testID="ledger"
@@ -103,6 +123,12 @@ export function Billing(props: { workspace: Workspace }) {
             )}
           </List>
         </FadeIn>
+        <If when={(page()?.offset ?? 0) > 0 || page()?.hasMore}>
+          <View class="shrink-0 flex-row justify-end gap-2 border-t border-border px-4 py-2">
+            <Button label="上一页" size="compact" variant="outline" disabled={workspace.busy() || !page()?.offset} onPress={() => workspace.changeLedgerPage(-1)} />
+            <Button label="下一页" size="compact" variant="outline" disabled={workspace.busy() || !page()?.hasMore} onPress={() => workspace.changeLedgerPage(1)} />
+          </View>
+        </If>
       </View>
     </View>
   );
