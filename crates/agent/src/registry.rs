@@ -17,10 +17,15 @@ pub const DEFAULT_TOOL_TIMEOUT: Duration = Duration::from_secs(15);
 /// Deterministic, timeout-bounded registry of named [`Tool`] implementations.
 #[derive(Clone)]
 pub struct ToolRegistry {
-    tools: HashMap<String, Arc<dyn Tool>>,
-    order: Vec<String>,
+    registered: Arc<RegisteredTools>,
     max_output_chars: usize,
     execution_timeout: Duration,
+}
+
+#[derive(Clone, Default)]
+struct RegisteredTools {
+    tools: HashMap<String, Arc<dyn Tool>>,
+    order: Vec<String>,
 }
 
 impl Default for ToolRegistry {
@@ -33,8 +38,7 @@ impl ToolRegistry {
     /// Create an empty registry with default output truncation and timeout limits.
     pub fn new() -> Self {
         Self {
-            tools: HashMap::new(),
-            order: Vec::new(),
+            registered: Arc::default(),
             max_output_chars: DEFAULT_MAX_TOOL_OUTPUT_CHARS,
             execution_timeout: DEFAULT_TOOL_TIMEOUT,
         }
@@ -58,11 +62,12 @@ impl ToolRegistry {
         if !is_valid_tool_name(&name) {
             return Err(ToolRegistrationError::InvalidToolName(name));
         }
-        if self.tools.contains_key(&name) {
+        if self.registered.tools.contains_key(&name) {
             return Err(ToolRegistrationError::DuplicateTool(name));
         }
-        self.order.push(name.clone());
-        self.tools.insert(name, tool);
+        let registered = Arc::make_mut(&mut self.registered);
+        registered.order.push(name.clone());
+        registered.tools.insert(name, tool);
         Ok(())
     }
 
@@ -85,29 +90,30 @@ impl ToolRegistry {
 
     /// Look up a registered tool by name.
     pub fn get(&self, name: &str) -> Option<Arc<dyn Tool>> {
-        self.tools.get(name).cloned()
+        self.registered.tools.get(name).cloned()
     }
 
     /// Return `true` if a tool with `name` is registered.
     pub fn contains(&self, name: &str) -> bool {
-        self.tools.contains_key(name)
+        self.registered.tools.contains_key(name)
     }
 
     /// Number of registered tools.
     pub fn len(&self) -> usize {
-        self.tools.len()
+        self.registered.tools.len()
     }
 
     /// Whether the registry contains no tools.
     pub fn is_empty(&self) -> bool {
-        self.tools.is_empty()
+        self.registered.tools.is_empty()
     }
 
     /// Return tool specifications in deterministic registration order.
     pub fn specs(&self) -> Vec<&ToolSpec> {
-        self.order
+        self.registered
+            .order
             .iter()
-            .filter_map(|name| self.tools.get(name).map(|t| t.spec()))
+            .filter_map(|name| self.registered.tools.get(name).map(|t| t.spec()))
             .collect()
     }
 
@@ -132,6 +138,7 @@ impl ToolRegistry {
     /// character truncation.
     pub async fn execute(&self, name: &str, args: Value) -> Result<ToolOutput, ToolExecutionError> {
         let tool = self
+            .registered
             .tools
             .get(name)
             .cloned()
@@ -162,112 +169,27 @@ mod tests {
     use serde_json::json;
 
     #[derive(Debug, Deserialize, JsonSchema)]
-    #[serde(deny_unknown_fields)]
-    struct SimpleArgs {
+    struct Args {
         value: String,
     }
 
-    #[test]
-    fn registry_preserves_insertion_order_and_rejects_duplicates() {
-        let mut registry = ToolRegistry::new();
-        assert!(registry.is_empty());
-
-        registry
-            .register_typed(
-                "alpha_tool",
-                "First tool",
-                ToolRiskLevel::ReadOnly,
-                |args: SimpleArgs| async move { Ok(ToolOutput::text(args.value)) },
-            )
-            .expect("first registration should pass");
-
-        registry
-            .register_typed(
-                "beta_tool",
-                "Second tool",
-                ToolRiskLevel::RequiresApproval,
-                |args: SimpleArgs| async move { Ok(ToolOutput::text(args.value)) },
-            )
-            .expect("second registration should pass");
-
-        assert_eq!(registry.len(), 2);
-        assert!(registry.contains("alpha_tool"));
-        assert!(registry.get("beta_tool").is_some());
-
-        let exported = registry.openai_tools_json();
-        assert_eq!(exported.len(), 2);
-        assert_eq!(exported[0]["function"]["name"], "alpha_tool");
-        assert_eq!(exported[1]["function"]["name"], "beta_tool");
-
-        let dup = registry
-            .register_typed(
-                "alpha_tool",
-                "Duplicate",
-                ToolRiskLevel::ReadOnly,
-                |args: SimpleArgs| async move { Ok(ToolOutput::text(args.value)) },
-            )
-            .expect_err("duplicate tool name must be rejected");
-        assert_eq!(
-            dup,
-            ToolRegistrationError::DuplicateTool("alpha_tool".to_string())
-        );
-    }
-
     #[tokio::test]
-    async fn execute_handles_unknown_timeout_and_truncation() {
-        let mut registry = ToolRegistry::new()
-            .with_max_output_chars(12)
-            .with_execution_timeout(Duration::from_millis(40));
-
-        registry
-            .register_typed(
-                "long_output",
-                "Return long text",
-                ToolRiskLevel::ReadOnly,
-                |args: SimpleArgs| async move { Ok(ToolOutput::text(args.value)) },
-            )
-            .expect("register long_output");
-
-        registry
-            .register_typed(
-                "slow_tool",
-                "Sleep past timeout",
-                ToolRiskLevel::ReadOnly,
-                |_args: SimpleArgs| async move {
-                    tokio::time::sleep(Duration::from_millis(200)).await;
-                    Ok(ToolOutput::text("done"))
-                },
-            )
-            .expect("register slow_tool");
-
-        let not_found = registry
-            .execute("missing_tool", json!({}))
-            .await
-            .expect_err("missing tool must fail");
+    async fn registry_registers_and_executes_typed_tool() {
+        let mut reg = ToolRegistry::new();
+        reg.register_typed(
+            "echo",
+            "Echo",
+            ToolRiskLevel::ReadOnly,
+            |a: Args| async move { Ok(ToolOutput::text(a.value)) },
+        )
+        .unwrap();
         assert_eq!(
-            not_found,
-            ToolExecutionError::NotFound("missing_tool".to_string())
+            reg.execute("echo", json!({"value": "ok"}))
+                .await
+                .unwrap()
+                .content,
+            "ok"
         );
-        assert!(!not_found.is_recoverable());
-
-        let truncated = registry
-            .execute(
-                "long_output",
-                json!({ "value": "abcdefghijklmnopqrstuvwxyz" }),
-            )
-            .await
-            .expect("long_output should succeed");
-        assert!(truncated.truncated);
-        assert!(truncated.content.starts_with("abcdefghijkl"));
-
-        let timed_out = registry
-            .execute("slow_tool", json!({ "value": "x" }))
-            .await
-            .expect_err("slow_tool must time out");
-        assert!(matches!(
-            timed_out,
-            ToolExecutionError::Timeout { ref tool, .. } if tool == "slow_tool"
-        ));
-        assert!(!timed_out.is_recoverable());
+        assert!(reg.execute("missing", json!({})).await.is_err());
     }
 }

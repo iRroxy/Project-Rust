@@ -18,8 +18,6 @@ COPY Cargo.toml Cargo.lock ./
 COPY crates/agent/Cargo.toml crates/agent/Cargo.toml
 COPY crates/core/Cargo.toml crates/core/Cargo.toml
 COPY crates/db/Cargo.toml crates/db/Cargo.toml
-COPY crates/eval/Cargo.toml crates/eval/Cargo.toml
-COPY crates/mcp/Cargo.toml crates/mcp/Cargo.toml
 COPY crates/parser/Cargo.toml crates/parser/Cargo.toml
 COPY crates/server/Cargo.toml crates/server/Cargo.toml
 

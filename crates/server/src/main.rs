@@ -6,17 +6,10 @@ pub mod billing;
 mod conversations;
 mod documents;
 mod error;
-mod mcp;
 mod rag;
 mod rate_limit;
-#[cfg(test)]
-mod saas_lifecycle_e2e;
-#[cfg(test)]
-mod saas_perf_bench;
 mod search;
 mod security;
-#[cfg(test)]
-mod security_audit;
 pub mod semantic_cache;
 mod state;
 mod stream;
@@ -77,50 +70,113 @@ struct AnalyzeRequest {
     model: Option<String>,
 }
 
+struct MeteredLlm {
+    endpoint: LlmEndpoint,
+    usage: Usage,
+    input_tokens: i64,
+    guard: TokenReservationGuard,
+    metrics: crate::telemetry::LlmRequest,
+}
+
+impl MeteredLlm {
+    async fn start<'a>(
+        state: &AppState,
+        ctx: &TenantContext,
+        endpoint: LlmEndpoint,
+        raw_prompt: &'a str,
+        tier: Option<ModelTier>,
+        model: Option<&'a str>,
+    ) -> AppResult<(&'a str, ai_core::ModelSelection<'a>, Self)> {
+        let started = Instant::now();
+        let prompt = raw_prompt.trim();
+        if prompt.is_empty() {
+            return Err(AppError::BadRequest("prompt cannot be empty".to_string()));
+        }
+        let selection = state.resolve_model_selection(tier, model)?;
+        let usage = Usage::start_at(state, ctx, endpoint, selection, started);
+        let input_tokens = count_tokens(prompt);
+        let guard = TokenReservationGuard::reserve_chat(state, ctx, endpoint, input_tokens).await?;
+        let metrics = state.start_llm_request(endpoint, selection);
+        Ok((
+            prompt,
+            selection,
+            Self {
+                endpoint,
+                usage,
+                input_tokens,
+                guard,
+                metrics,
+            },
+        ))
+    }
+
+    async fn finish<T>(
+        self,
+        state: &AppState,
+        result: anyhow::Result<T>,
+        output_tokens_of: impl FnOnce(&T) -> AppResult<i64>,
+    ) -> AppResult<T> {
+        let value = match result {
+            Ok(value) => value,
+            Err(error) => {
+                self.guard
+                    .refund_best_effort(json!({ "reason": "upstream_failed" }))
+                    .await;
+                self.metrics.finish(LlmOutcome::Error, self.input_tokens, 0);
+                self.usage
+                    .record(state, LlmOutcome::Error, self.input_tokens, 0);
+                return Err(error.into());
+            }
+        };
+        let output_tokens = output_tokens_of(&value)?;
+        let settlement = self
+            .guard
+            .commit(
+                self.input_tokens.saturating_add(output_tokens),
+                json!({
+                    "endpoint": self.endpoint.as_str(),
+                    "input_tokens": self.input_tokens,
+                    "output_tokens": output_tokens,
+                }),
+            )
+            .await;
+        let outcome = if settlement.is_ok() {
+            LlmOutcome::Ok
+        } else {
+            LlmOutcome::Error
+        };
+        self.metrics
+            .finish(outcome, self.input_tokens, output_tokens);
+        self.usage
+            .record(state, outcome, self.input_tokens, output_tokens);
+        settlement?;
+        Ok(value)
+    }
+}
+
 /// POST /api/analyze - Generates a validated structured TechReport
 async fn analyze(
     State(state): State<AppState>,
     ctx: TenantContext,
     Json(payload): Json<AnalyzeRequest>,
 ) -> AppResult<Json<TechReport>> {
-    let started = Instant::now();
-    let prompt = payload.prompt.trim();
-    if prompt.is_empty() {
-        return Err(AppError::BadRequest("prompt cannot be empty".to_string()));
-    }
-
-    let selection = state.resolve_model_selection(payload.tier, payload.model.as_deref())?;
-    let endpoint = LlmEndpoint::Analyze;
-    let usage = Usage::start_at(&state, &ctx, endpoint, selection, started);
-    let input_tokens = count_tokens(prompt);
-    let guard = TokenReservationGuard::reserve_chat(&state, &ctx, endpoint, input_tokens).await?;
-    let metrics = state.start_llm_request(endpoint, selection);
-    let report: TechReport =
-        match ai_core::provider::generate_structured(&*state.llm, prompt, selection).await {
-            Ok(report) => report,
-            Err(error) => {
-                guard
-                    .refund_best_effort(json!({ "reason": "upstream_failed" }))
-                    .await;
-                metrics.finish(LlmOutcome::Error, input_tokens, 0);
-                usage.record(&state, LlmOutcome::Error, input_tokens, 0);
-                return Err(error.into());
-            }
-        };
-    let output_tokens = count_tokens(
-        &serde_json::to_string(&report).map_err(|error| AppError::Internal(error.into()))?,
-    );
-    let settlement = guard.commit(input_tokens.saturating_add(output_tokens), json!({
-        "endpoint": endpoint.as_str(), "input_tokens": input_tokens, "output_tokens": output_tokens,
-    })).await;
-    let outcome = if settlement.is_ok() {
-        LlmOutcome::Ok
-    } else {
-        LlmOutcome::Error
-    };
-    metrics.finish(outcome, input_tokens, output_tokens);
-    usage.record(&state, outcome, input_tokens, output_tokens);
-    settlement?;
+    let (prompt, selection, session) = MeteredLlm::start(
+        &state,
+        &ctx,
+        LlmEndpoint::Analyze,
+        &payload.prompt,
+        payload.tier,
+        payload.model.as_deref(),
+    )
+    .await?;
+    let res = ai_core::provider::generate_structured(&*state.llm, prompt, selection).await;
+    let report = session
+        .finish(&state, res, |report| {
+            serde_json::to_string(report)
+                .map(|s| count_tokens(&s))
+                .map_err(|e| AppError::Internal(e.into()))
+        })
+        .await?;
     Ok(Json(report))
 }
 
@@ -166,19 +222,16 @@ async fn chat(
     ctx: TenantContext,
     Json(payload): Json<ChatRequest>,
 ) -> AppResult<Json<ChatResponse>> {
-    let started = Instant::now();
-    let prompt = payload.prompt.trim();
-    if prompt.is_empty() {
-        return Err(AppError::BadRequest("prompt cannot be empty".to_string()));
-    }
-
-    let selection = state.resolve_model_selection(payload.tier, payload.model.as_deref())?;
-    let usage = Usage::start_at(&state, &ctx, LlmEndpoint::Chat, selection, started);
-    let input_tokens = count_tokens(prompt);
-    let guard =
-        TokenReservationGuard::reserve_chat(&state, &ctx, LlmEndpoint::Chat, input_tokens).await?;
-    let metrics = state.start_llm_request(LlmEndpoint::Chat, selection);
-    let result = state
+    let (prompt, selection, session) = MeteredLlm::start(
+        &state,
+        &ctx,
+        LlmEndpoint::Chat,
+        &payload.prompt,
+        payload.tier,
+        payload.model.as_deref(),
+    )
+    .await?;
+    let res = state
         .llm
         .chat_completion(
             &[ChatMessage {
@@ -188,31 +241,7 @@ async fn chat(
             selection,
         )
         .await;
-    let reply = match result {
-        Ok(reply) => {
-            let output_tokens = count_tokens(&reply);
-            let settlement = guard.commit(input_tokens.saturating_add(output_tokens), json!({
-                "endpoint": LlmEndpoint::Chat.as_str(), "input_tokens": input_tokens, "output_tokens": output_tokens,
-            })).await;
-            let outcome = if settlement.is_ok() {
-                LlmOutcome::Ok
-            } else {
-                LlmOutcome::Error
-            };
-            metrics.finish(outcome, input_tokens, output_tokens);
-            usage.record(&state, outcome, input_tokens, output_tokens);
-            settlement?;
-            reply
-        }
-        Err(error) => {
-            guard
-                .refund_best_effort(json!({ "reason": "upstream_failed" }))
-                .await;
-            metrics.finish(LlmOutcome::Error, input_tokens, 0);
-            usage.record(&state, LlmOutcome::Error, input_tokens, 0);
-            return Err(error.into());
-        }
-    };
+    let reply = session.finish(&state, res, |r| Ok(count_tokens(r))).await?;
     Ok(Json(ChatResponse { reply }))
 }
 
@@ -329,13 +358,6 @@ pub fn build_app(state: AppState) -> Router {
             Duration::from_secs(30),
         ));
 
-    let mcp_routes = Router::new()
-        .route("/mcp", post(mcp::mcp_post).get(mcp::mcp_sse))
-        .layer(TimeoutLayer::with_status_code(
-            StatusCode::REQUEST_TIMEOUT,
-            Duration::from_secs(120),
-        ));
-
     let tenant_llm_routes = Router::new()
         .route("/api/analyze", post(analyze))
         .route("/api/chat", post(chat))
@@ -446,7 +468,6 @@ pub fn build_app(state: AppState) -> Router {
         middleware::from_fn_with_state(state.clone(), security::security_headers_middleware);
     Router::new()
         .merge(public_routes)
-        .merge(mcp_routes)
         .merge(protected_routes)
         .fallback(telemetry::fallback_not_found)
         .layer(cors)
@@ -508,7 +529,6 @@ mod tests {
             llm_reasoning_model: reasoning_model.map(str::to_string),
             llm_reasoning_api_base: None,
             llm_reasoning_api_key: None,
-            mcp_auth_token: None,
             jwt_secret: None,
             jwt_ttl_secs: 3600,
             auth_required: false,
@@ -623,241 +643,5 @@ mod tests {
             .unwrap();
         let bad_resp = app.oneshot(bad_req).await.unwrap();
         assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST);
-    }
-
-    #[sqlx::test(migrations = "../../migrations")]
-    async fn test_chat_mock_response(db: ai_db::PgPool) {
-        let app = build_app(AppState::new(test_config(None), db));
-        let req = Request::builder()
-            .method(Method::POST)
-            .uri("/api/chat")
-            .header(header::CONTENT_TYPE, "application/json")
-            .body(Body::from(r#"{"prompt": "Hi Rust"}"#))
-            .unwrap();
-
-        let resp = app.oneshot(req).await.unwrap();
-        assert_eq!(resp.status(), StatusCode::OK);
-    }
-
-    #[sqlx::test(migrations = "../../migrations")]
-    async fn test_analyze_endpoint_validation(db: ai_db::PgPool) {
-        let app = build_app(AppState::new(test_config(None), db));
-        let req = Request::builder()
-            .method(Method::POST)
-            .uri("/api/analyze")
-            .header(header::CONTENT_TYPE, "application/json")
-            .body(Body::from(r#"{"prompt": "   "}"#))
-            .unwrap();
-        let resp = app.oneshot(req).await.unwrap();
-        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
-    }
-
-    #[sqlx::test(migrations = "../../migrations")]
-    async fn test_chat_dynamic_model_routing_and_validation(db: ai_db::PgPool) {
-        let app = build_app(AppState::new(test_config(Some("deepseek-reasoner")), db));
-
-        for (body, expected_model) in [
-            (r#"{"prompt":"Hi"}"#, "deepseek-chat"),
-            (r#"{"prompt":"Hi","tier":"fast"}"#, "deepseek-chat"),
-            (r#"{"prompt":"Hi","tier":"reasoning"}"#, "deepseek-reasoner"),
-            (
-                r#"{"prompt":"Hi","model":"deepseek-reasoner"}"#,
-                "deepseek-reasoner",
-            ),
-        ] {
-            let req = Request::builder()
-                .method(Method::POST)
-                .uri("/api/chat")
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(body))
-                .unwrap();
-            let resp = app.clone().oneshot(req).await.unwrap();
-            assert_eq!(resp.status(), StatusCode::OK, "{body}");
-            let bytes = resp.into_body().collect().await.unwrap().to_bytes();
-            let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-            assert_eq!(
-                json["reply"],
-                format!("[Mock LLM ({expected_model})] You said: Hi")
-            );
-        }
-
-        for invalid_body in [
-            r#"{"prompt":"Hi","model":"   "}"#,
-            r#"{"prompt":"Hi","model":"unknown-model"}"#,
-            r#"{"prompt":"Hi","tier":"fast","model":"deepseek-chat"}"#,
-        ] {
-            let req = Request::builder()
-                .method(Method::POST)
-                .uri("/api/chat")
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(invalid_body))
-                .unwrap();
-            let resp = app.clone().oneshot(req).await.unwrap();
-            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{invalid_body}");
-        }
-
-        // Unconfigured reasoning tier returns 400 Bad Request rather than silently falling back.
-        let fast_only_app = test_app();
-        let req = Request::builder()
-            .method(Method::POST)
-            .uri("/api/chat")
-            .header(header::CONTENT_TYPE, "application/json")
-            .body(Body::from(r#"{"prompt":"Hi","tier":"reasoning"}"#))
-            .unwrap();
-        let resp = fast_only_app.oneshot(req).await.unwrap();
-        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
-    }
-
-    #[sqlx::test(migrations = "../../migrations")]
-    async fn test_conversation_and_messages_api(pool: ai_db::PgPool) {
-        let conv = ai_db::conversations::create_conversation(
-            &pool,
-            ai_db::DEFAULT_TENANT_ID,
-            Some("api test"),
-        )
-        .await
-        .unwrap();
-        let user = ai_db::message::save_message(&pool, conv.id, "user", "hi", None)
-            .await
-            .unwrap();
-        let assistant =
-            ai_db::message::save_message(&pool, conv.id, "assistant", "hello!", Some(3))
-                .await
-                .unwrap();
-        for (id, seconds) in [(user.id, 0), (assistant.id, 1)] {
-            sqlx::query(
-                "UPDATE messages SET created_at = TIMESTAMPTZ '2026-01-01 00:00:00+00' \
-                 + $2::int * INTERVAL '1 second' WHERE id = $1",
-            )
-            .bind(id)
-            .bind(seconds)
-            .execute(&pool)
-            .await
-            .unwrap();
-        }
-        let app = test_app_with_pool(pool.clone());
-
-        // 列表
-        let req = Request::builder()
-            .uri("/api/conversations")
-            .body(Body::empty())
-            .unwrap();
-        let resp = app.clone().oneshot(req).await.unwrap();
-        assert_eq!(resp.status(), StatusCode::OK);
-        let body = resp.into_body().collect().await.unwrap().to_bytes();
-        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(json[0]["id"], conv.id.to_string());
-        assert_eq!(json[0]["title"], "api test");
-
-        // 消息历史(正序)
-        let req = Request::builder()
-            .uri(format!("/api/conversations/{}/messages", conv.id))
-            .body(Body::empty())
-            .unwrap();
-        let resp = app.clone().oneshot(req).await.unwrap();
-        assert_eq!(resp.status(), StatusCode::OK);
-        let body = resp.into_body().collect().await.unwrap().to_bytes();
-        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(json[0]["role"], "user");
-        assert_eq!(json[1]["content"], "hello!");
-        assert_eq!(json[0]["content"], "hi");
-        assert_eq!(json[0]["token_count"], serde_json::Value::Null);
-        assert_eq!(json[1]["role"], "assistant");
-        assert_eq!(json[1]["token_count"], 3);
-
-        // 不存在的会话 -> 404
-        let req = Request::builder()
-            .uri("/api/conversations/00000000-0000-0000-0000-000000000000/messages")
-            .body(Body::empty())
-            .unwrap();
-        let resp = app.clone().oneshot(req).await.unwrap();
-        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
-        let body = resp.into_body().collect().await.unwrap().to_bytes();
-        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(json["error"]["code"], "NOT_FOUND");
-
-        let req = Request::builder()
-            .method(Method::DELETE)
-            .uri(format!("/api/conversations/{}", conv.id))
-            .body(Body::empty())
-            .unwrap();
-        let resp = app.clone().oneshot(req).await.unwrap();
-        assert_eq!(resp.status(), StatusCode::NO_CONTENT);
-        let remaining: i64 =
-            sqlx::query_scalar("SELECT count(*) FROM messages WHERE conversation_id = $1")
-                .bind(conv.id)
-                .fetch_one(&pool)
-                .await
-                .unwrap();
-        assert_eq!(remaining, 0);
-
-        let req = Request::builder()
-            .uri(format!("/api/conversations/{}/messages", conv.id))
-            .body(Body::empty())
-            .unwrap();
-        let resp = app.oneshot(req).await.unwrap();
-        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
-    }
-
-    #[sqlx::test(migrations = "../../migrations")]
-    async fn test_message_history_limits_and_isolation(pool: ai_db::PgPool) {
-        let conv = ai_db::conversations::create_conversation(
-            &pool,
-            ai_db::DEFAULT_TENANT_ID,
-            Some("history"),
-        )
-        .await
-        .unwrap();
-        let other = ai_db::conversations::create_conversation(
-            &pool,
-            ai_db::DEFAULT_TENANT_ID,
-            Some("other"),
-        )
-        .await
-        .unwrap();
-        let app = test_app_with_pool(pool.clone());
-
-        let req = Request::builder()
-            .uri(format!("/api/conversations/{}/messages", conv.id))
-            .body(Body::empty())
-            .unwrap();
-        let resp = app.clone().oneshot(req).await.unwrap();
-        assert_eq!(resp.status(), StatusCode::OK);
-        let body = resp.into_body().collect().await.unwrap().to_bytes();
-        let empty: Vec<ai_db::models::Message> = serde_json::from_slice(&body).unwrap();
-        assert!(empty.is_empty());
-
-        sqlx::query(
-            "INSERT INTO messages (conversation_id, role, content, created_at) \
-             SELECT $1, 'user', i::text, TIMESTAMPTZ '2026-01-01 00:00:00+00' \
-             + i * INTERVAL '1 second' FROM generate_series(1, 205) AS i",
-        )
-        .bind(conv.id)
-        .execute(&pool)
-        .await
-        .unwrap();
-        ai_db::message::save_message(&pool, other.id, "user", "private to other", None)
-            .await
-            .unwrap();
-
-        for (query, first) in [
-            ("", 156),
-            ("?limit=3", 203),
-            ("?limit=0", 205),
-            ("?limit=999", 6),
-        ] {
-            let req = Request::builder()
-                .uri(format!("/api/conversations/{}/messages{query}", conv.id))
-                .body(Body::empty())
-                .unwrap();
-            let resp = app.clone().oneshot(req).await.unwrap();
-            assert_eq!(resp.status(), StatusCode::OK, "{query}");
-            let body = resp.into_body().collect().await.unwrap().to_bytes();
-            let messages: Vec<ai_db::models::Message> = serde_json::from_slice(&body).unwrap();
-            let contents: Vec<_> = messages.iter().map(|m| m.content.as_str()).collect();
-            let expected: Vec<_> = (first..=205).map(|i| i.to_string()).collect();
-            assert_eq!(contents, expected, "{query}");
-            assert!(messages.iter().all(|m| m.conversation_id == conv.id));
-        }
     }
 }

@@ -20,9 +20,3 @@ eventsource-stream.workspace = true
 async-stream.workspace = true
 schemars.workspace = true
 jsonschema.workspace = true
-
-[dev-dependencies]
-dotenvy.workspace = true
-axum.workspace = true
-rayon.workspace = true
-tracing-subscriber.workspace = true

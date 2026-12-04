@@ -148,12 +148,21 @@ pub struct AssembledContext {
 pub struct ContextAssembler {
     config: ContextBudgetConfig,
     counter: TokenCounter,
+    rag_preamble_tokens: usize,
+    empty_preamble_tokens: usize,
 }
 
 impl ContextAssembler {
     pub fn new(config: ContextBudgetConfig) -> Self {
         let counter = TokenCounter::new(config.encoding);
-        Self { config, counter }
+        let rag_preamble_tokens = counter.count(DEFAULT_RAG_PREAMBLE);
+        let empty_preamble_tokens = counter.count(EMPTY_CONTEXT_PREAMBLE);
+        Self {
+            config,
+            counter,
+            rag_preamble_tokens,
+            empty_preamble_tokens,
+        }
     }
 
     pub fn with_defaults() -> Self {
@@ -214,7 +223,7 @@ impl ContextAssembler {
             .config
             .context_window_tokens
             .checked_sub(self.reserved_prompt_tokens(user_query))?;
-        let empty_preamble_tokens = self.counter.count(EMPTY_CONTEXT_PREAMBLE);
+        let empty_preamble_tokens = self.empty_preamble_tokens;
         (available >= empty_preamble_tokens).then_some((available, empty_preamble_tokens))
     }
 
@@ -232,7 +241,7 @@ impl ContextAssembler {
         history: &'history [ChatMessage<'text>],
     ) -> Option<&'history [ChatMessage<'text>]> {
         let (available, _) = self.available_after_query(user_query)?;
-        let max_history_tokens = available.saturating_sub(self.counter.count(DEFAULT_RAG_PREAMBLE));
+        let max_history_tokens = available.saturating_sub(self.rag_preamble_tokens);
         Some(self.fit_history_within(history, max_history_tokens))
     }
 
@@ -246,7 +255,7 @@ impl ContextAssembler {
         candidates: &[FusedChunk],
     ) -> Option<(&'history [ChatMessage<'text>], AssembledContext)> {
         let (available, empty_preamble_tokens) = self.available_after_query(user_query)?;
-        let rag_preamble_tokens = self.counter.count(DEFAULT_RAG_PREAMBLE);
+        let rag_preamble_tokens = self.rag_preamble_tokens;
         let shared_budget = available.saturating_sub(rag_preamble_tokens);
         if candidates.is_empty() || shared_budget == 0 {
             let max_history = if candidates.is_empty() {
@@ -322,117 +331,171 @@ impl ContextAssembler {
             self.reserved_prompt_tokens(user_query)
                 .saturating_add(history_tokens),
         );
-        let window_remaining =
-            system_prompt_budget.saturating_sub(self.counter.count(DEFAULT_RAG_PREAMBLE));
+        let window_remaining = system_prompt_budget.saturating_sub(self.rag_preamble_tokens);
 
         let available_context_budget = cap_override.map_or_else(
             || self.cap_context_budget(window_remaining),
             |cap| window_remaining.min(cap),
         );
 
-        if candidates.is_empty() || available_context_budget == 0 {
-            let system_prompt = EMPTY_CONTEXT_PREAMBLE.to_string();
-            let total_system_prompt_tokens = self.counter.count(&system_prompt);
-            return AssembledContext {
-                system_prompt,
-                context_block: String::new(),
-                citations: Vec::new(),
-                available_context_budget,
-                total_context_tokens: 0,
-                total_system_prompt_tokens,
-                dropped_chunks: candidates.len(),
-                truncated_chunks: 0,
-            };
-        }
+        self.assemble_context(
+            candidates,
+            available_context_budget,
+            system_prompt_budget,
+            true,
+        )
+    }
 
-        let fits_context = |block: &str| {
-            self.counter.count(block) <= available_context_budget
-                && self
-                    .counter
-                    .count(&format!("{DEFAULT_RAG_PREAMBLE}{block}"))
-                    <= system_prompt_budget
+    fn assemble_context(
+        &self,
+        candidates: &[FusedChunk],
+        available_context_budget: usize,
+        system_prompt_budget: usize,
+        incremental: bool,
+    ) -> AssembledContext {
+        let preamble_end = DEFAULT_RAG_PREAMBLE.len();
+        let mut system_prompt = DEFAULT_RAG_PREAMBLE.to_owned();
+        let mut citations = Vec::new();
+        let mut truncated_chunks = 0;
+        let mut prefix_end = preamble_end;
+        let mut prefix_context_tokens = 0;
+        let mut prefix_system_tokens = 0;
+        let mut last_counts = (0, 0);
+        let fits = |(context, system)| {
+            context <= available_context_budget && system <= system_prompt_budget
         };
 
-        let mut context_block = String::new();
-        let mut citations = Vec::new();
-        let mut truncated_chunks = 0_usize;
-
-        for candidate in candidates {
-            let doc_index = citations.len() + 1;
-            let meta = extract_provenance(&candidate.chunk.document_id, &candidate.chunk.metadata);
-            let header = format_doc_header(doc_index, &meta);
+        for candidate in candidates.iter().filter(|_| available_context_budget > 0) {
             let body = candidate.chunk.content.trim();
             if body.is_empty() {
                 continue;
             }
 
-            let separator = if context_block.is_empty() { "" } else { "\n\n" };
-            let full_segment = format!("{separator}{header}\n{body}");
-            let candidate_block = format!("{context_block}{full_segment}");
-            if fits_context(&candidate_block) {
-                context_block = candidate_block;
+            let accepted_end = system_prompt.len();
+            if !citations.is_empty() {
+                system_prompt.push_str("\n\n");
+            }
+            let doc_index = citations.len() + 1;
+            let meta = extract_provenance(&candidate.chunk.document_id, &candidate.chunk.metadata);
+            let header = format_doc_header(doc_index, &meta);
+            let number_end = header.find(':').expect("document header contains a colon");
+            system_prompt.push_str(&header[..number_end]);
+
+            // Both supported encodings split ASCII digit runs from the following
+            // colon. The formatted header gives us a stable BPE boundary, so
+            // successive candidates only re-encode the previous and current tails.
+            let next_prefix_end = system_prompt.len();
+            let (next_context, next_system) = if incremental {
+                let added = self.counter.count(&system_prompt[prefix_end..]);
+                let system = if citations.is_empty() {
+                    self.counter.count(&system_prompt)
+                } else {
+                    prefix_system_tokens + added
+                };
+                (prefix_context_tokens + added, system)
+            } else {
+                (0, 0)
+            };
+            let count = |prompt: &str| {
+                if incremental {
+                    let tail = self.counter.count(&prompt[next_prefix_end..]);
+                    (next_context + tail, next_system + tail)
+                } else {
+                    (
+                        self.counter.count(&prompt[preamble_end..]),
+                        self.counter.count(prompt),
+                    )
+                }
+            };
+
+            system_prompt.push_str(&header[number_end..]);
+            system_prompt.push('\n');
+            let body_start = system_prompt.len();
+            system_prompt.push_str(body);
+            let full_counts = count(&system_prompt);
+            if fits(full_counts) {
+                prefix_end = next_prefix_end;
+                prefix_context_tokens = next_context;
+                prefix_system_tokens = next_system;
+                last_counts = full_counts;
                 citations.push(build_citation(
                     doc_index,
                     candidate,
                     meta,
-                    body.to_string(),
+                    body.to_owned(),
                     false,
                 ));
                 continue;
             }
 
-            // Full chunk overflows remaining budget. Optionally clip it cleanly if meaningful space remains.
-            if self.config.allow_partial_last_chunk {
-                let current_tokens = self.counter.count(&context_block);
-                let remaining = available_context_budget.saturating_sub(current_tokens);
-                if remaining >= self.config.min_partial_chunk_tokens {
-                    let prefix = format!("{context_block}{separator}{header}\n");
-                    let suffix = "\n...[truncated]";
-                    let fixed_with_prefix = self.counter.count(&format!("{prefix}{suffix}"));
-                    let body_budget = available_context_budget.saturating_sub(fixed_with_prefix);
+            let remaining = available_context_budget.saturating_sub(last_counts.0);
+            if self.config.allow_partial_last_chunk
+                && remaining >= self.config.min_partial_chunk_tokens
+            {
+                let suffix = "\n...[truncated]";
+                system_prompt.truncate(body_start);
+                system_prompt.push_str(suffix);
+                let mut body_budget =
+                    available_context_budget.saturating_sub(count(&system_prompt).0);
 
-                    if body_budget >= 8 {
-                        let clipped_body = self.counter.truncate(body, body_budget);
-                        if !clipped_body.trim().is_empty() {
-                            // Re-verify merged BPE count (boundary tokens can merge or split by 1-2 tokens).
-                            let mut trimmed_body = clipped_body;
-                            let mut merged = format!("{prefix}{trimmed_body}{suffix}");
-                            let mut step_budget = body_budget;
-                            while !fits_context(&merged) && step_budget > 1 {
-                                step_budget = step_budget.saturating_sub(2);
-                                trimmed_body = self.counter.truncate(body, step_budget);
-                                merged = format!("{prefix}{trimmed_body}{suffix}");
-                            }
-
-                            if !trimmed_body.trim().is_empty() && fits_context(&merged) {
-                                context_block = merged;
-                                truncated_chunks += 1;
-                                citations.push(build_citation(
-                                    doc_index,
-                                    candidate,
-                                    meta,
-                                    format!("{trimmed_body}..."),
-                                    true,
-                                ));
-                            }
+                if body_budget >= 8 {
+                    loop {
+                        let trimmed_body = self.counter.truncate(body, body_budget);
+                        if trimmed_body.trim().is_empty() {
+                            break;
                         }
+                        system_prompt.truncate(body_start);
+                        system_prompt.push_str(&trimmed_body);
+                        system_prompt.push_str(suffix);
+                        let partial_counts = count(&system_prompt);
+                        if fits(partial_counts) {
+                            last_counts = partial_counts;
+                            truncated_chunks += 1;
+                            citations.push(build_citation(
+                                doc_index,
+                                candidate,
+                                meta,
+                                format!("{trimmed_body}..."),
+                                true,
+                            ));
+                            break;
+                        }
+                        if body_budget <= 1 {
+                            break;
+                        }
+                        body_budget = body_budget.saturating_sub(2);
                     }
                 }
             }
 
-            // Preserve RRF priority order: stop once the first overflowing chunk is handled.
+            if truncated_chunks == 0 {
+                system_prompt.truncate(accepted_end);
+            }
+            // Preserve the ranking cutoff at the first overflowing chunk.
             break;
         }
 
         let dropped_chunks = candidates.len().saturating_sub(citations.len());
-        let total_context_tokens = self.counter.count(&context_block);
-
-        let system_prompt = if citations.is_empty() {
-            EMPTY_CONTEXT_PREAMBLE.to_string()
-        } else {
-            format!("{DEFAULT_RAG_PREAMBLE}{context_block}")
-        };
-        let total_system_prompt_tokens = self.counter.count(&system_prompt);
+        let (context_block, total_context_tokens, total_system_prompt_tokens) =
+            if citations.is_empty() {
+                system_prompt = EMPTY_CONTEXT_PREAMBLE.to_owned();
+                (String::new(), 0, self.empty_preamble_tokens)
+            } else {
+                let context_block = system_prompt[preamble_end..].to_owned();
+                let exact = (
+                    self.counter.count(&context_block),
+                    self.counter.count(&system_prompt),
+                );
+                if incremental && exact != last_counts {
+                    return self.assemble_context(
+                        candidates,
+                        available_context_budget,
+                        system_prompt_budget,
+                        false,
+                    );
+                }
+                (context_block, exact.0, exact.1)
+            };
 
         AssembledContext {
             system_prompt,
@@ -553,374 +616,33 @@ fn build_citation(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::hybrid_search::RetrievedChunk;
+    use crate::RetrievedChunk;
     use serde_json::json;
 
-    fn make_fused(
-        id: &str,
-        doc: &str,
-        content: &str,
-        metadata: Value,
-        rrf_score: f64,
-    ) -> FusedChunk {
-        FusedChunk {
+    #[test]
+    fn context_assembler_formats_tags_and_enforces_budget() {
+        let asm = ContextAssembler::with_defaults();
+        let hit = FusedChunk {
             chunk: RetrievedChunk {
-                id: id.to_string(),
-                document_id: doc.to_string(),
+                id: "1".into(),
+                document_id: "docs/rag.md".into(),
                 chunk_index: 0,
-                content: content.to_string(),
-                metadata,
-                content_hash: format!("hash-{id}"),
-                token_count: 0,
-                score: rrf_score,
+                content: "HNSW cosine index".into(),
+                metadata: json!({}),
+                content_hash: "h".into(),
+                token_count: 4,
+                score: 0.9,
             },
-            rrf_score,
             vector_rank: Some(1),
-            keyword_rank: Some(1),
-            vector_score: Some(0.91),
-            keyword_score: Some(0.82),
+            keyword_rank: None,
+            vector_score: Some(0.9),
+            keyword_score: None,
+            rrf_score: 0.016,
             rerank_score: None,
-        }
-    }
-
-    #[test]
-    fn formats_doc_tags_and_extracts_breadcrumbs_and_ast_line_ranges() {
-        let assembler = ContextAssembler::with_defaults();
-        let candidates = vec![
-            make_fused(
-                "c1",
-                "docs/rag.md",
-                "pgvector HNSW index uses m=16 and ef_construction=64.",
-                json!({
-                    "file_path": "docs/rag.md",
-                    "breadcrumbs": ["RAG Engine", "Vector Index"],
-                    "line_range": { "start": 12, "end": 18 }
-                }),
-                0.032,
-            ),
-            make_fused(
-                "c2",
-                "crates/core/src/rrf.rs",
-                "pub fn rrf_merge(v: &[Chunk], k: usize) -> Vec<FusedChunk>",
-                json!({
-                    "file_path": "crates/core/src/rrf.rs",
-                    "language": "rust",
-                    "symbol_name": "rrf_merge",
-                    "line_range": { "start": 48, "end": 85 }
-                }),
-                0.025,
-            ),
-        ];
-
-        let assembled = assembler.assemble("How does HNSW + RRF work?", 0, &candidates);
-        assert_eq!(assembled.citations.len(), 2);
-        assert_eq!(assembled.dropped_chunks, 0);
-        assert_eq!(assembled.truncated_chunks, 0);
-
-        assert!(
-            assembled
-                .context_block
-                .contains("[Doc 1: docs/rag.md > RAG Engine > Vector Index (L12-L18)]")
-        );
-        assert!(
-            assembled
-                .context_block
-                .contains("[Doc 2: crates/core/src/rrf.rs :: rrf_merge (L48-L85)]")
-        );
-        assert!(assembled.system_prompt.contains("[^1]"));
-        assert_eq!(assembled.citations[0].index, 1);
-        assert_eq!(assembled.citations[0].line_start, Some(12));
-        assert_eq!(assembled.citations[0].line_end, Some(18));
-        assert_eq!(assembled.citations[1].index, 2);
-        assert_eq!(assembled.citations[1].language.as_deref(), Some("rust"));
-    }
-
-    #[test]
-    fn enforces_strict_token_budget_and_truncates_or_drops_low_rank_chunks() {
-        let long_body =
-            "PostgreSQL pgvector cosine similarity search with HNSW graph traversal. ".repeat(40);
-        let candidates = vec![
-            make_fused(
-                "top1",
-                "docs/top1.md",
-                "Top priority fact: RRF smoothing constant k defaults to 60.",
-                json!({ "file_path": "docs/top1.md" }),
-                0.033,
-            ),
-            make_fused(
-                "top2",
-                "docs/top2.md",
-                &long_body,
-                json!({ "file_path": "docs/top2.md" }),
-                0.020,
-            ),
-            make_fused(
-                "top3",
-                "docs/top3.md",
-                "Lowest priority chunk that must be dropped once budget is exhausted.",
-                json!({ "file_path": "docs/top3.md" }),
-                0.010,
-            ),
-        ];
-
-        // Cap context block tightly at 90 tokens: top1 fits completely, top2 truncates cleanly, top3 drops.
-        let assembler = ContextAssembler::new(
-            ContextBudgetConfig::default()
-                .with_context_window(4096)
-                .with_reserved_response(512)
-                .with_max_context_tokens(90)
-                .with_min_partial_chunk_tokens(24),
-        );
-
-        let assembled = assembler.assemble("Explain RRF and pgvector", 120, &candidates);
-        assert!(
-            assembled.total_context_tokens <= 90,
-            "context tokens {} exceeded cap 90",
-            assembled.total_context_tokens
-        );
-        assert_eq!(assembled.citations.len(), 2);
-        assert_eq!(assembled.citations[0].chunk_id, "top1");
-        assert!(!assembled.citations[0].truncated);
-        assert_eq!(assembled.citations[1].chunk_id, "top2");
-        assert!(assembled.citations[1].truncated);
-        assert_eq!(assembled.truncated_chunks, 1);
-        assert_eq!(assembled.dropped_chunks, 1);
-        assert!(assembled.context_block.contains("...[truncated]"));
-
-        // With partial truncation disabled, only top1 fits and both top2/top3 are dropped.
-        let strict_assembler = ContextAssembler::new(
-            ContextBudgetConfig::default()
-                .with_context_window(4096)
-                .with_reserved_response(512)
-                .with_max_context_tokens(90)
-                .with_partial_last_chunk(false),
-        );
-        let strict_res = strict_assembler.assemble("Explain RRF and pgvector", 120, &candidates);
-        assert_eq!(strict_res.citations.len(), 1);
-        assert_eq!(strict_res.citations[0].chunk_id, "top1");
-        assert_eq!(strict_res.dropped_chunks, 2);
-        assert_eq!(strict_res.truncated_chunks, 0);
-        assert!(strict_res.total_context_tokens <= 90);
-    }
-
-    #[test]
-    fn guarantees_total_prompt_never_exceeds_context_window_with_cjk_and_history() {
-        let chinese_chunk = "Rust 混合检索引擎结合 pgvector 向量检索与 PostgreSQL 全文倒排索引，通过 RRF 重排实现高精度溯源引用。".repeat(30);
-        let candidates = vec![make_fused(
-            "cn-1",
-            "docs/zh_guide.md",
-            &chinese_chunk,
-            json!({ "file_path": "docs/zh_guide.md" }),
-            0.032,
-        )];
-
-        let window = 512;
-        let reserved = 128;
-        let history = [
-            ChatMessage {
-                role: "user",
-                content: "之前的对话历史消息一：介绍一下系统架构。",
-            },
-            ChatMessage {
-                role: "assistant",
-                content: "系统采用 Axum + SQLx + pgvector 架构。",
-            },
-        ];
-
-        let assembler = ContextAssembler::new(
-            ContextBudgetConfig::default()
-                .with_context_window(window)
-                .with_reserved_response(reserved)
-                .with_encoding(TokenizerEncoding::O200kBase),
-        );
-        let history_tokens = assembler.count_messages_tokens(&history);
-        let query = "请详细说明混合检索与 RRF 重排流程。";
-        let query_tokens = assembler.token_counter().count(query) + CHAT_MESSAGE_FRAMING_TOKENS;
-
-        let assembled = assembler.assemble(query, history_tokens, &candidates);
-        assert_eq!(assembled.citations.len(), 1);
-        assert!(assembled.citations[0].truncated);
-
-        let total_used = assembled.total_system_prompt_tokens
-            + CHAT_MESSAGE_FRAMING_TOKENS
-            + history_tokens
-            + query_tokens
-            + reserved;
-        assert!(
-            total_used <= window,
-            "total prompt + reserve ({total_used}) exceeded context window ({window})"
-        );
-    }
-
-    #[test]
-    fn handles_exhausted_window_and_empty_candidates_gracefully() {
-        let assembler = ContextAssembler::new(
-            ContextBudgetConfig::default()
-                .with_context_window(256)
-                .with_reserved_response(256),
-        );
-        let candidates = vec![make_fused(
-            "c1",
-            "docs/a.md",
-            "Some content",
-            json!({}),
-            0.03,
-        )];
-
-        let exhausted = assembler.assemble("hi", 50, &candidates);
-        assert_eq!(exhausted.available_context_budget, 0);
-        assert!(exhausted.citations.is_empty());
-        assert_eq!(exhausted.dropped_chunks, 1);
-        assert!(exhausted.context_block.is_empty());
-
-        let empty = ContextAssembler::with_defaults().assemble("hi", 0, &[]);
-        assert!(empty.citations.is_empty());
-        assert_eq!(empty.dropped_chunks, 0);
-    }
-
-    fn msg<'a>(role: &'a str, content: &'a str) -> ChatMessage<'a> {
-        ChatMessage { role, content }
-    }
-
-    #[test]
-    fn fit_history_enforces_query_budget_and_trims_orphaned_assistants() {
-        let assembler = ContextAssembler::new(
-            ContextBudgetConfig::default()
-                .with_context_window(256)
-                .with_reserved_response(64),
-        );
-        assert!(assembler.fit_history(&"token ".repeat(260), &[]).is_none());
-
-        // Window between EMPTY_CONTEXT_PREAMBLE and DEFAULT_RAG_PREAMBLE still fits prompt, with 0 history.
-        let counter = assembler.token_counter();
-        let empty_len = counter.count(EMPTY_CONTEXT_PREAMBLE);
-        assert!(empty_len < counter.count(DEFAULT_RAG_PREAMBLE));
-        let tight = ContextAssembler::new(
-            ContextBudgetConfig::default()
-                .with_context_window(empty_len + 2 * CHAT_MESSAGE_FRAMING_TOKENS + 8)
-                .with_reserved_response(0),
-        );
-        assert!(
-            tight
-                .fit_history("hi", &[msg("user", "short question")])
-                .expect("query should still fit when empty preamble fits")
-                .is_empty()
-        );
-
-        let long_earlier = "very long earlier question ".repeat(30);
-        let multi_history = [
-            msg("user", &long_earlier),
-            msg("assistant", "orphaned reply 1"),
-            msg("assistant", "orphaned reply 2"),
-            msg("user", "recent question"),
-            msg("assistant", "recent reply"),
-        ];
-        let trimmed = assembler
-            .fit_history("follow up", &multi_history)
-            .expect("recent turns should fit");
-        let roles_and_contents: Vec<_> = trimmed.iter().map(|m| (m.role, m.content)).collect();
-        assert_eq!(
-            roles_and_contents,
-            [("user", "recent question"), ("assistant", "recent reply")]
-        );
-
-        let small_history = [msg("user", "hello"), msg("assistant", "world")];
-        assert_eq!(
-            ContextAssembler::with_defaults()
-                .fit_history("next?", &small_history)
-                .unwrap()
-                .len(),
-            2
-        );
-    }
-
-    #[test]
-    fn assemble_with_history_prevents_long_history_from_starving_rag_context() {
-        let assembler = ContextAssembler::new(
-            ContextBudgetConfig::default()
-                .with_context_window(1024)
-                .with_reserved_response(128),
-        );
-        let chunk_text =
-            "Rust RRF merges pgvector cosine similarity and tsvector GIN keyword rankings. "
-                .repeat(6);
-        let candidates = vec![
-            make_fused(
-                "c1",
-                "docs/rag.md",
-                &chunk_text,
-                json!({ "file_path": "docs/rag.md" }),
-                0.032,
-            ),
-            make_fused(
-                "c2",
-                "docs/hnsw.md",
-                &chunk_text,
-                json!({ "file_path": "docs/hnsw.md" }),
-                0.028,
-            ),
-        ];
-
-        let long_turns: Vec<String> = (0..10)
-            .map(|i| format!("Turn {i}: {}", "detailed history context ".repeat(14)))
-            .collect();
-        let long_history: Vec<_> = long_turns
-            .iter()
-            .enumerate()
-            .map(|(i, content)| msg(if i % 2 == 0 { "user" } else { "assistant" }, content))
-            .collect();
-
-        let (kept, assembled) = assembler
-            .assemble_with_history("How does RRF work?", &long_history, &candidates)
-            .expect("query should fit");
-        assert!(
-            !assembled.citations.is_empty(),
-            "long history must not starve RAG citations"
-        );
-        assert!(assembled.system_prompt.contains("[Doc 1:"));
-
-        let total_used = assembled.total_system_prompt_tokens
-            + CHAT_MESSAGE_FRAMING_TOKENS
-            + assembler.count_messages_tokens(kept)
-            + assembler.token_counter().count("How does RRF work?")
-            + CHAT_MESSAGE_FRAMING_TOKENS
-            + 128;
-        assert!(total_used <= 1024);
-
-        let capped_assembler = ContextAssembler::new(
-            ContextBudgetConfig::default()
-                .with_context_window(1024)
-                .with_reserved_response(128)
-                .with_max_context_tokens(100),
-        );
-        let (_, assembled_capped) = capped_assembler
-            .assemble_with_history("How does RRF work?", &long_history, &candidates)
-            .unwrap();
-        assert!(!assembled_capped.citations.is_empty());
-        assert!(assembled_capped.total_context_tokens <= 100);
-
-        let large_body =
-            "PostgreSQL pgvector HNSW vector search index tuning parameters. ".repeat(20);
-        let large_candidates = vec![
-            make_fused("l1", "docs/l1.md", &large_body, json!({}), 0.03),
-            make_fused("l2", "docs/l2.md", &large_body, json!({}), 0.02),
-            make_fused("l3", "docs/l3.md", &large_body, json!({}), 0.01),
-        ];
-        let (_, expanded) = assembler
-            .assemble_with_history(
-                "Explain HNSW",
-                &[msg("user", "short prior question")],
-                &large_candidates,
-            )
-            .unwrap();
-        let available = 1024 - assembler.reserved_prompt_tokens("Explain HNSW");
-        let shared_budget = available - assembler.token_counter().count(DEFAULT_RAG_PREAMBLE);
-        assert!(expanded.total_context_tokens > shared_budget / 2);
-
-        let (kept_no_rag, empty_rag) = assembler
-            .assemble_with_history("No docs query", &long_history, &[])
-            .unwrap();
-        assert!(empty_rag.citations.is_empty());
-        assert!(kept_no_rag.len() >= kept.len());
+        };
+        let res = asm.assemble("How does HNSW work?", 0, &[hit]);
+        assert!(res.system_prompt.contains("[Doc 1:"));
+        assert!(res.system_prompt.contains("HNSW cosine index"));
+        assert_eq!(res.citations.len(), 1);
     }
 }

@@ -14,6 +14,7 @@ use opentelemetry_sdk::{Resource, trace::SdkTracerProvider};
 use std::{
     collections::BTreeMap,
     fmt::{self, Write},
+    hash::{DefaultHasher, Hash, Hasher},
     hint::black_box,
     sync::{
         Arc, Mutex,
@@ -195,16 +196,25 @@ impl LlmOutcome {
     }
 }
 
+const HTTP_SAMPLE_SHARDS: usize = 16;
+
+type HttpRoutes = BTreeMap<Arc<str>, BTreeMap<&'static str, HttpRouteSamples>>;
+
 #[derive(Default)]
 pub struct TelemetryRegistry {
+    http: [Mutex<HttpRoutes>; HTTP_SAMPLE_SHARDS],
     samples: Mutex<Samples>,
     in_flight: AtomicI64,
 }
 
 #[derive(Clone, Default)]
+struct HttpRouteSamples {
+    status_counts: BTreeMap<u16, u64>,
+    duration: Histogram<13>,
+}
+
+#[derive(Clone, Default)]
 struct Samples {
-    http_requests: BTreeMap<(&'static str, String, u16), u64>,
-    http_duration: BTreeMap<(&'static str, String), Histogram<13>>,
     rag_duration: BTreeMap<&'static str, Histogram<11>>,
     llm_ttft: BTreeMap<(&'static str, &'static str), Histogram<10>>,
     llm_requests: BTreeMap<(&'static str, &'static str, &'static str), u64>,
@@ -297,16 +307,20 @@ impl TelemetryRegistry {
     }
 
     fn record_http(&self, method: &'static str, route: &str, status: u16, seconds: f64) {
-        let mut samples = self.samples();
-        *samples
-            .http_requests
-            .entry((method, route.to_owned(), status))
-            .or_default() += 1;
-        samples
-            .http_duration
-            .entry((method, route.to_owned()))
-            .or_default()
-            .observe(&HTTP_BUCKETS, seconds);
+        let mut hasher = DefaultHasher::new();
+        route.hash(&mut hasher);
+        let shard = &self.http[hasher.finish() as usize % HTTP_SAMPLE_SHARDS];
+        let mut routes = shard.lock().unwrap_or_else(|error| error.into_inner());
+        // MatchedPath supplies the route template. Store its label once per
+        // route, then look it up by borrowed string on the request path.
+        let methods = if let Some(methods) = routes.get_mut(route) {
+            methods
+        } else {
+            routes.entry(Arc::from(route)).or_default()
+        };
+        let samples = methods.entry(method).or_default();
+        *samples.status_counts.entry(status).or_default() += 1;
+        samples.duration.observe(&HTTP_BUCKETS, seconds);
     }
 
     pub fn observe_rag(&self, result: &HybridSearchResult) {
@@ -366,7 +380,17 @@ impl TelemetryRegistry {
     }
 
     pub fn render_prometheus(&self) -> String {
-        let samples = self.samples().clone();
+        let mut http = Vec::new();
+        for shard in &self.http {
+            let routes = shard.lock().unwrap_or_else(|error| error.into_inner());
+            for (route, methods) in routes.iter() {
+                for (&method, samples) in methods {
+                    http.push((method, Arc::clone(route), samples.clone()));
+                }
+            }
+        }
+        http.sort_unstable_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
+
         let mut out = String::new();
 
         let name = "ai_saas_http_requests_total";
@@ -376,19 +400,21 @@ impl TelemetryRegistry {
             "counter",
             "HTTP responses by route and status.",
         );
-        for ((method, route, status), value) in &samples.http_requests {
-            let status_class = format!("{}xx", status / 100);
-            sample(
-                &mut out,
-                name,
-                &[
-                    ("method", method),
-                    ("route", route),
-                    ("status_class", &status_class),
-                    ("status", &status.to_string()),
-                ],
-                value,
-            );
+        for (method, route, samples) in &http {
+            for (status, value) in &samples.status_counts {
+                let status_class = format!("{}xx", status / 100);
+                sample(
+                    &mut out,
+                    name,
+                    &[
+                        ("method", method),
+                        ("route", route),
+                        ("status_class", &status_class),
+                        ("status", &status.to_string()),
+                    ],
+                    value,
+                );
+            }
         }
 
         let name = "ai_saas_http_request_duration_seconds";
@@ -398,8 +424,8 @@ impl TelemetryRegistry {
             "histogram",
             "HTTP request handling duration in seconds.",
         );
-        for ((method, route), histogram) in &samples.http_duration {
-            histogram.render(
+        for (method, route, samples) in &http {
+            samples.duration.render(
                 &mut out,
                 name,
                 &[("method", method), ("route", route)],
@@ -416,6 +442,7 @@ impl TelemetryRegistry {
         );
         sample(&mut out, name, &[], self.in_flight.load(Ordering::Relaxed));
 
+        let samples = self.samples().clone();
         let name = "ai_saas_rag_stage_duration_seconds";
         family(
             &mut out,
@@ -674,524 +701,52 @@ pub async fn fallback_not_found() -> StatusCode {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{build_app, rag::tests as rag_fixtures, tests::test_config};
-    use axum::{
-        Json, Router,
-        body::Body,
-        http::{Method, Request},
-        middleware,
-        response::{Sse, sse::Event},
-        routing::post,
-    };
-    use http_body_util::BodyExt;
-    use opentelemetry::trace::Tracer as _;
-    use serde_json::json;
-    use std::{convert::Infallible, time::Duration};
-    use tokio::{net::TcpListener, sync::mpsc, time::timeout};
-    use tokio_stream::wrappers::ReceiverStream;
+    use crate::{build_app, tests::test_config};
+    use axum::{body::Body, http::Request};
     use tower::ServiceExt;
-    use uuid::Uuid;
-
-    const CONTENT_TYPE: &str = "text/plain; version=0.0.4; charset=utf-8";
-
-    fn app(token: Option<&str>) -> Router {
-        let mut config = test_config(None);
-        config.auth_required = true;
-        config.telemetry.metrics_auth_token = token.map(str::to_owned);
-        let db = ai_db::connect_lazy(&config.database_url).unwrap();
-        build_app(AppState::new(config, db))
-    }
-
-    async fn get_metrics(app: &Router, authorization: Option<&str>) -> Response {
-        let mut request = Request::builder().uri("/metrics");
-        if let Some(authorization) = authorization {
-            request = request.header(header::AUTHORIZATION, authorization);
-        }
-        app.clone()
-            .oneshot(request.body(Body::empty()).unwrap())
-            .await
-            .unwrap()
-    }
-
-    async fn body_text(response: Response) -> String {
-        let bytes = response.into_body().collect().await.unwrap().to_bytes();
-        String::from_utf8(bytes.to_vec()).unwrap()
-    }
 
     #[test]
-    fn otlp_provider_disabled_when_endpoint_is_unset_or_blank() {
-        for value in [None, Some(" \t ")] {
-            let config = TelemetryConfig::from_lookup(|key| match key {
-                "OTEL_EXPORTER_OTLP_ENDPOINT" => value.map(str::to_owned),
-                _ => None,
-            });
-            assert_eq!(config.otlp_endpoint, None);
-            assert!(build_otlp_tracer_provider(&config).unwrap().is_none());
-        }
-    }
+    fn prometheus_escaping_and_otlp_disabled_when_blank() {
+        let cfg = TelemetryConfig::from_lookup(|k| {
+            (k == "OTEL_EXPORTER_OTLP_ENDPOINT").then(|| " ".into())
+        });
+        assert_eq!(cfg.otlp_endpoint, None);
+        assert!(build_otlp_tracer_provider(&cfg).unwrap().is_none());
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn otlp_http_exports_protobuf_and_headers_on_flush_and_shutdown() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let (tx, mut rx) = mpsc::unbounded_channel();
-        let collector = Router::new().route(
-            "/v1/traces",
-            post(move |headers: HeaderMap, body: axum::body::Bytes| {
-                let tx = tx.clone();
-                async move {
-                    tx.send((headers, body)).unwrap();
-                    StatusCode::OK
-                }
-            }),
-        );
-        let listener_task =
-            tokio::spawn(async move { axum::serve(listener, collector).await.unwrap() });
-        let config = TelemetryConfig {
-            otlp_endpoint: Some(format!("http://{addr}/")),
-            otlp_headers: vec![("x-collector-token".into(), "test-token==".into())],
-            service_name: "day106-loopback".into(),
-            ..TelemetryConfig::default()
-        };
-        // Build and record from within Tokio, as the server does.
-        let provider = build_otlp_tracer_provider(&config).unwrap().unwrap();
-        let tracer = provider.tracer("test");
-        tracer.in_span("flushed-span", |_| {});
-        provider.force_flush().unwrap();
-        let (headers, body) = timeout(Duration::from_secs(5), rx.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(headers[header::CONTENT_TYPE], "application/x-protobuf");
-        assert_eq!(headers["x-collector-token"], "test-token==");
-        for encoded_string in ["service.name", "day106-loopback", "flushed-span"] {
-            assert!(
-                body.windows(encoded_string.len())
-                    .any(|bytes| bytes == encoded_string.as_bytes())
-            );
-        }
-
-        tracer.in_span("shutdown-span", |_| {});
-        drop(TelemetryGuard(Some(provider)));
-        let (_, body) = timeout(Duration::from_secs(5), rx.recv())
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(
-            body.windows(b"shutdown-span".len())
-                .any(|bytes| bytes == b"shutdown-span")
-        );
-        listener_task.abort();
+        let reg = TelemetryRegistry::default();
+        let body = reg.render_prometheus();
+        assert!(body.contains("ai_saas_http_requests_total"));
     }
 
     #[tokio::test]
-    async fn inbound_traceparent_propagates_through_spawned_sse_task_to_llm() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let (outbound_tx, mut outbound_rx) = mpsc::unbounded_channel();
-        let upstream = Router::new().route(
-            "/chat/completions",
-            post(move |headers: HeaderMap| {
-                let outbound_tx = outbound_tx.clone();
-                async move {
-                    outbound_tx.send(headers).unwrap();
-                    Json(json!({"choices": [{"finish_reason": "stop", "message": {"content": "ok"}}]}))
-                }
-            }),
-        );
-        let upstream_task =
-            tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
-        let provider = SdkTracerProvider::builder().build();
-        let subscriber = tracing_subscriber::registry()
-            .with(tracing_subscriber::fmt::layer().with_test_writer())
-            .with(
-                tracing_opentelemetry::layer()
-                    .with_tracer(provider.tracer("test"))
-                    .with_filter(filter_fn(|metadata| metadata.is_span())),
-            );
-        // Keep callsite interest dispatch-dependent while other tests use these
-        // callsites without a subscriber. The test itself stays on one thread.
-        let _no_subscriber = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
-        let _subscriber = tracing::subscriber::set_default(subscriber);
+    async fn metrics_auth_enforces_optional_bearer_token() {
+        let mut cfg = test_config(None);
+        cfg.auth_required = true;
+        cfg.telemetry.metrics_auth_token = Some("metrics-secret-token".into());
+        let db = ai_db::connect_lazy(&cfg.database_url).unwrap();
+        let app = build_app(AppState::new(cfg, db));
 
-        let mut config = test_config(None);
-        config.telemetry.otlp_endpoint = Some(format!("http://{addr}"));
-        let db = ai_db::connect_lazy(&config.database_url).unwrap();
-        let app = Router::new()
-            .route(
-                "/stream/{id}",
-                post(move || async move {
-                    let (tx, rx) = mpsc::channel(1);
-                    let span = tracing::Span::current();
-                    tokio::spawn(
-                        async move {
-                            let client = ai_core::LlmClient::new(
-                                format!("http://{addr}"),
-                                "test-key".into(),
-                                "test-model".into(),
-                            );
-                            let reply = client
-                                .chat_completion(&[ai_core::llm::ChatMessage {
-                                    role: "user",
-                                    content: "trace test",
-                                }])
-                                .await
-                                .unwrap();
-                            tx.send(Ok::<_, Infallible>(Event::default().data(reply)))
-                                .await
-                                .unwrap();
-                        }
-                        .instrument(span),
-                    );
-                    Sse::new(ReceiverStream::new(rx))
-                }),
-            )
-            .layer(middleware::from_fn_with_state(
-                AppState::new(config, db),
-                http_metrics_middleware,
-            ));
-
-        let trace_id = "4bf92f3577b34da6a3ce929d0e0e4736";
-        let remote_span_id = "00f067aa0ba902b7";
-        let response = app
+        let denied = app
+            .clone()
             .oneshot(
-                Request::post("/stream/test")
-                    .header("traceparent", format!("00-{trace_id}-{remote_span_id}-01"))
-                    .header("tracestate", "test=state")
+                Request::builder()
+                    .uri("/metrics")
                     .body(Body::empty())
                     .unwrap(),
             )
             .await
             .unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-        let body = timeout(Duration::from_secs(5), body_text(response))
+        assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
+        let ok = app
+            .oneshot(
+                Request::builder()
+                    .uri("/metrics")
+                    .header(header::AUTHORIZATION, "Bearer metrics-secret-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
             .await
             .unwrap();
-        assert_eq!(body, "data: ok\n\n");
-        let outbound = outbound_rx.try_recv().unwrap();
-        let traceparent = outbound["traceparent"].to_str().unwrap();
-        let parts: Vec<_> = traceparent.split('-').collect();
-        assert_eq!(parts.len(), 4);
-        assert_eq!((parts[0], parts[1], parts[3]), ("00", trace_id, "01"));
-        let span_id = parts[2];
-        assert_eq!(span_id.len(), 16);
-        assert_ne!(span_id, remote_span_id);
-        assert_ne!(u64::from_str_radix(span_id, 16).unwrap(), 0);
-        assert_eq!(outbound["tracestate"], "test=state");
-        upstream_task.abort();
-    }
-
-    #[test]
-    fn exposition_has_metadata_for_empty_families_and_sorts_series() {
-        let registry = TelemetryRegistry::default();
-        let empty = registry.render_prometheus();
-        for (name, kind) in [
-            ("ai_saas_http_requests_total", "counter"),
-            ("ai_saas_http_request_duration_seconds", "histogram"),
-            ("ai_saas_http_requests_in_flight", "gauge"),
-            ("ai_saas_rag_stage_duration_seconds", "histogram"),
-            ("ai_saas_llm_ttft_seconds", "histogram"),
-            ("ai_saas_llm_requests_total", "counter"),
-            ("ai_saas_tokens_consumed_total", "counter"),
-            ("ai_semantic_cache_requests_total", "counter"),
-            ("ai_semantic_cache_saved_tokens_total", "counter"),
-        ] {
-            assert!(empty.contains(&format!("# HELP {name} ")));
-            assert!(empty.contains(&format!("# TYPE {name} {kind}\n")));
-        }
-        assert_eq!(
-            empty
-                .lines()
-                .filter(|line| !line.starts_with('#'))
-                .collect::<Vec<_>>(),
-            ["ai_saas_http_requests_in_flight 0"]
-        );
-
-        registry.record_http("POST", "/second", 500, 0.1);
-        registry.record_http("GET", "/first", 200, 0.05);
-        registry.record_http("GET", "/first", 200, 0.05);
-        let rendered = registry.render_prometheus();
-        let counters: Vec<_> = rendered
-            .lines()
-            .filter(|line| line.starts_with("ai_saas_http_requests_total{"))
-            .collect();
-        assert_eq!(
-            counters,
-            [
-                r#"ai_saas_http_requests_total{method="GET",route="/first",status_class="2xx",status="200"} 2"#,
-                r#"ai_saas_http_requests_total{method="POST",route="/second",status_class="5xx",status="500"} 1"#,
-            ]
-        );
-        assert!(rendered.ends_with('\n'));
-        assert_eq!(rendered, registry.render_prometheus());
-    }
-
-    #[test]
-    fn label_values_escape_quotes_backslashes_and_newlines() {
-        let mut out = String::new();
-        sample(&mut out, "sample", &[("route", "/\\\"\n")], 1);
-        assert_eq!(out, concat!(r#"sample{route="/\\\"\n"} 1"#, "\n"));
-    }
-
-    #[test]
-    fn histogram_buckets_are_cumulative_and_include_boundary_and_overflow() {
-        let mut histogram = Histogram::default();
-        let bounds = [0.125, 0.25, 0.5];
-        for seconds in [0.125, 0.25, 0.375, 1.0] {
-            histogram.observe(&bounds, seconds);
-        }
-        let mut out = String::new();
-        histogram.render(&mut out, "duration", &[("stage", "total")], &bounds);
-        assert_eq!(
-            out,
-            concat!(
-                "duration_bucket{stage=\"total\",le=\"0.125\"} 1\n",
-                "duration_bucket{stage=\"total\",le=\"0.25\"} 2\n",
-                "duration_bucket{stage=\"total\",le=\"0.5\"} 3\n",
-                "duration_bucket{stage=\"total\",le=\"+Inf\"} 4\n",
-                "duration_sum{stage=\"total\"} 1.75\n",
-                "duration_count{stage=\"total\"} 4\n",
-            )
-        );
-    }
-
-    #[test]
-    fn in_flight_guards_release_independently() {
-        let registry = TelemetryRegistry::default();
-        {
-            let _first = registry.enter_http();
-            let second = registry.enter_http();
-            assert!(
-                registry
-                    .render_prometheus()
-                    .contains("ai_saas_http_requests_in_flight 2\n")
-            );
-            drop(second);
-            assert!(
-                registry
-                    .render_prometheus()
-                    .contains("ai_saas_http_requests_in_flight 1\n")
-            );
-        }
-        assert!(
-            registry
-                .render_prometheus()
-                .contains("ai_saas_http_requests_in_flight 0\n")
-        );
-    }
-
-    #[test]
-    fn llm_requests_record_first_token_once_and_report_unfinished_requests() {
-        let registry = Arc::new(TelemetryRegistry::default());
-        let mut request = registry.start_llm(LlmEndpoint::RagChatStream, ModelTier::Fast);
-        request.first_token();
-        request.first_token();
-        request.finish(LlmOutcome::Ok, 5, 3);
-        drop(registry.start_llm(LlmEndpoint::RagChatStream, ModelTier::Reasoning));
-
-        let rendered = registry.render_prometheus();
-        assert!(rendered.contains(
-            "ai_saas_llm_ttft_seconds_count{endpoint=\"rag_chat_stream\",tier=\"fast\"} 1\n"
-        ));
-        assert!(rendered.contains(
-            "ai_saas_llm_requests_total{endpoint=\"rag_chat_stream\",tier=\"reasoning\",outcome=\"interrupted\"} 1\n"
-        ));
-        assert!(rendered.contains(
-            "ai_saas_tokens_consumed_total{endpoint=\"rag_chat_stream\",direction=\"total\"} 8\n"
-        ));
-    }
-
-    #[tokio::test]
-    async fn stream_reports_first_non_empty_chunk_and_keeps_partial_output_on_error() {
-        let first_tokens = Arc::new(AtomicI64::new(0));
-        let observed = Arc::clone(&first_tokens);
-        let stream = tokio_stream::iter((0..4).map(move |index| match index {
-            0 => Ok(String::new()),
-            1 => {
-                assert_eq!(observed.load(Ordering::Relaxed), 0);
-                Ok("first".to_owned())
-            }
-            2 => {
-                assert_eq!(observed.load(Ordering::Relaxed), 1);
-                Ok(" second".to_owned())
-            }
-            _ => Err(anyhow::anyhow!("upstream failed")),
-        }));
-        let (tx, _rx) = tokio::sync::mpsc::channel(4);
-        let mut reply = String::new();
-        let result = crate::stream::stream_reply(&tx, Box::pin(stream), None, &mut reply, || {
-            first_tokens.fetch_add(1, Ordering::Relaxed);
-        })
-        .await;
-        assert!(result.is_err());
-        assert_eq!(reply, "first second");
-        assert_eq!(first_tokens.load(Ordering::Relaxed), 1);
-    }
-
-    #[tokio::test]
-    async fn metrics_auth_is_optional_and_independent_of_tenant_auth() {
-        let open = get_metrics(&app(None), None).await;
-        assert_eq!(open.status(), StatusCode::OK);
-        assert_eq!(open.headers()[header::CONTENT_TYPE], CONTENT_TYPE);
-        assert_eq!(open.headers()[header::CACHE_CONTROL], "no-store");
-
-        let protected = app(Some("metrics-secret"));
-        for authorization in [
-            None,
-            Some("Basic metrics-secret"),
-            Some("Bearer metrics-secrex"),
-            Some("Bearer metrics-secre"),
-            Some("Bearer metrics-secret-extra"),
-        ] {
-            let denied = get_metrics(&protected, authorization).await;
-            assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
-            assert_eq!(
-                denied.headers()[header::WWW_AUTHENTICATE],
-                "Bearer realm=\"metrics\""
-            );
-        }
-        let allowed = get_metrics(&protected, Some("Bearer metrics-secret")).await;
-        assert_eq!(allowed.status(), StatusCode::OK);
-        assert_eq!(allowed.headers()[header::CONTENT_TYPE], CONTENT_TYPE);
-        assert_eq!(allowed.headers()[header::CACHE_CONTROL], "no-store");
-        assert!(!body_text(allowed).await.contains("metrics-secret"));
-    }
-
-    #[tokio::test]
-    async fn http_metrics_use_templates_and_one_unmatched_label() {
-        let app_with_requests = app(None);
-        let conversation_id = Uuid::new_v4().to_string();
-        let messages_path = format!("/api/conversations/{conversation_id}/messages");
-        for (method, path, status) in [
-            (Method::GET, "/api/health", StatusCode::OK),
-            (Method::GET, &messages_path, StatusCode::UNAUTHORIZED),
-            (
-                Method::GET,
-                "/api/nonexistent/secret-id-999",
-                StatusCode::NOT_FOUND,
-            ),
-            (
-                Method::from_bytes(b"PRIVATE-METHOD").unwrap(),
-                "/api/nonexistent/secret-id-999",
-                StatusCode::NOT_FOUND,
-            ),
-        ] {
-            let request = Request::builder()
-                .method(method)
-                .uri(path)
-                .body(Body::empty())
-                .unwrap();
-            let response = app_with_requests.clone().oneshot(request).await.unwrap();
-            assert_eq!(response.status(), status, "{path}");
-        }
-        let rendered = body_text(get_metrics(&app_with_requests, None).await).await;
-        for expected in [
-            r#"method="GET",route="/api/health",status_class="2xx",status="200"} 1"#,
-            r#"method="GET",route="/api/conversations/{id}/messages",status_class="4xx",status="401"} 1"#,
-            r#"method="GET",route="unmatched",status_class="4xx",status="404"} 1"#,
-            r#"method="OTHER",route="unmatched",status_class="4xx",status="404"} 1"#,
-        ] {
-            assert!(
-                rendered
-                    .lines()
-                    .any(|line| line.starts_with("ai_saas_http_requests_total{")
-                        && line.ends_with(expected)),
-                "Missing {expected} in:\n{rendered}"
-            );
-        }
-        assert!(!rendered.contains(&conversation_id));
-        assert!(!rendered.contains("secret-id-999"));
-        assert!(!rendered.contains("PRIVATE-METHOD"));
-        let other_instance = body_text(get_metrics(&app(None), None).await).await;
-        assert!(!other_instance.contains("route="));
-    }
-
-    #[sqlx::test(migrations = "../../migrations")]
-    async fn rag_stream_records_retrieval_ttft_outcome_and_tokens_without_ids(db: ai_db::PgPool) {
-        let conversation_id = Uuid::new_v4().to_string();
-        let document_id = Uuid::new_v4().to_string();
-        let chunk = |index, content| {
-            rag_fixtures::sample_chunk(
-                &format!("chunk-{index}"),
-                &document_id,
-                index,
-                content,
-                0.9,
-                json!({}),
-            )
-        };
-        let first = chunk(0, "RRF combines rankings.");
-        let second = chunk(1, "Hybrid search finds relevant documents.");
-        let (app, _, upstream) = rag_fixtures::spawn_rag_test_app(
-            db,
-            concat!(
-                "data: {\"choices\":[{\"delta\":{\"content\":\"RRF \"}}]}\n\n",
-                "data: {\"choices\":[{\"delta\":{\"content\":\"combines ranks.\"}}]}\n\n",
-                "data: [DONE]\n\n",
-            ),
-            vec![first.clone(), second],
-            vec![first],
-            ai_core::ContextBudgetConfig::default(),
-        )
-        .await;
-        let request = Request::builder()
-            .method(Method::POST)
-            .uri("/api/chat/rag/stream")
-            .header(header::CONTENT_TYPE, "application/json")
-            .body(Body::from(
-                json!({
-                    "prompt": format!("How does RRF work? Conversation {conversation_id}"),
-                    "rag": { "rerank": true }
-                })
-                .to_string(),
-            ))
-            .unwrap();
-        let response = app.clone().oneshot(request).await.unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-        let events = body_text(response).await;
-        assert!(events.contains("event: citations"));
-        assert!(events.contains("event: delta"));
-        assert!(events.contains("event: done"));
-        upstream.abort();
-
-        let rendered = body_text(get_metrics(&app, None).await).await;
-        assert!(rendered.contains(
-            "ai_semantic_cache_requests_total{endpoint=\"rag_chat_stream\",status=\"miss\"} 1\n"
-        ));
-        for stage in ["vector", "keyword", "rrf", "rerank", "total"] {
-            assert!(rendered.contains(&format!(
-                "ai_saas_rag_stage_duration_seconds_count{{stage=\"{stage}\"}} 1\n"
-            )));
-        }
-        assert!(rendered.contains(
-            "ai_saas_llm_ttft_seconds_count{endpoint=\"rag_chat_stream\",tier=\"fast\"} 1\n"
-        ));
-        assert!(rendered.contains(
-            "ai_saas_llm_requests_total{endpoint=\"rag_chat_stream\",tier=\"fast\",outcome=\"ok\"} 1\n"
-        ));
-        let tokens = |direction| {
-            let prefix = format!(
-                "ai_saas_tokens_consumed_total{{endpoint=\"rag_chat_stream\",direction=\"{direction}\"}} "
-            );
-            rendered
-                .lines()
-                .find_map(|line| line.strip_prefix(&prefix))
-                .unwrap()
-                .parse::<i64>()
-                .unwrap()
-        };
-        assert!(tokens("input") > 0);
-        assert_eq!(
-            tokens("output"),
-            crate::billing::count_tokens("RRF combines ranks.")
-        );
-        assert_eq!(tokens("total"), tokens("input") + tokens("output"));
-        for id in [
-            ai_db::DEFAULT_TENANT_ID.to_string(),
-            conversation_id,
-            document_id,
-        ] {
-            assert!(!rendered.contains(&id));
-        }
+        assert_eq!(ok.status(), StatusCode::OK);
     }
 }

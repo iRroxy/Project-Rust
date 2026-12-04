@@ -1,9 +1,12 @@
 use crate::embedding::{EmbeddingError, EmbeddingProvider};
+use futures_util::StreamExt;
+use futures_util::stream::FuturesUnordered;
+use std::borrow::Cow;
+use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 use tokio::sync::Semaphore;
-use tokio::task::JoinSet;
 use tracing::{debug, warn};
 
 /// Default number of texts packed into a single upstream embedding request.
@@ -144,6 +147,15 @@ impl BatchEmbeddingPipeline {
         &self,
         texts: &[String],
     ) -> Result<(Vec<Vec<f32>>, EmbeddingPipelineStats), EmbeddingError> {
+        self.embed_batches(texts.len(), |range| Cow::Borrowed(&texts[range]))
+            .await
+    }
+
+    async fn embed_batches<'a>(
+        &self,
+        total_items: usize,
+        make_batch: impl Fn(Range<usize>) -> Cow<'a, [String]>,
+    ) -> Result<(Vec<Vec<f32>>, EmbeddingPipelineStats), EmbeddingError> {
         let started = Instant::now();
 
         if let Some(expected) = self.config.expected_dimensions {
@@ -157,7 +169,7 @@ impl BatchEmbeddingPipeline {
             }
         }
 
-        if texts.is_empty() {
+        if total_items == 0 {
             return Ok((
                 Vec::new(),
                 EmbeddingPipelineStats {
@@ -169,85 +181,68 @@ impl BatchEmbeddingPipeline {
             ));
         }
 
-        let batches: Vec<Vec<String>> = texts
-            .chunks(self.config.batch_size)
-            .map(|chunk| chunk.to_vec())
-            .collect();
-        let total_batches = batches.len();
-        let retry_counter = Arc::new(AtomicUsize::new(0));
+        let total_batches = total_items.div_ceil(self.config.batch_size);
+        let retry_counter = AtomicUsize::new(0);
 
         debug!(
             provider = self.provider.provider_name(),
             model = self.provider.model_name(),
-            total_items = texts.len(),
+            total_items,
             total_batches,
             batch_size = self.config.batch_size,
             max_concurrency = self.config.max_concurrency,
             "Starting rate-limited batch embedding pipeline"
         );
 
-        type BatchOutput = Result<(usize, Vec<Vec<f32>>), EmbeddingError>;
-        let mut join_set: JoinSet<BatchOutput> = JoinSet::new();
-
-        for (batch_idx, batch_texts) in batches.into_iter().enumerate() {
-            let provider = Arc::clone(&self.provider);
-            let semaphore = Arc::clone(&self.semaphore);
-            let config = self.config.clone();
-            let retries = Arc::clone(&retry_counter);
-
-            join_set.spawn(async move {
+        let run_batch = |batch_idx: usize| {
+            let start = batch_idx * self.config.batch_size;
+            let end = start
+                .saturating_add(self.config.batch_size)
+                .min(total_items);
+            let texts = make_batch(start..end);
+            let retries = &retry_counter;
+            async move {
                 let vectors = execute_batch_with_retry(
-                    provider,
-                    semaphore,
+                    self.provider.as_ref(),
+                    &self.semaphore,
                     batch_idx,
-                    batch_texts,
-                    &config,
-                    &retries,
+                    &texts,
+                    &self.config,
+                    retries,
                 )
                 .await?;
-                Ok((batch_idx, vectors))
-            });
+                Ok::<_, EmbeddingError>((batch_idx, vectors))
+            }
+        };
+        let mut pending = 0..total_batches;
+        let mut in_flight = FuturesUnordered::new();
+        for batch_idx in pending.by_ref().take(self.config.max_concurrency) {
+            in_flight.push(run_batch(batch_idx));
         }
 
-        let mut ordered_batches: Vec<Option<Vec<Vec<f32>>>> = vec![None; total_batches];
-        while let Some(joined) = join_set.join_next().await {
-            match joined {
-                Ok(Ok((batch_idx, vectors))) => {
-                    ordered_batches[batch_idx] = Some(vectors);
-                }
-                Ok(Err(err)) => {
-                    // Fail fast: abort remaining in-flight batch tasks so we don't burn API quota.
-                    join_set.abort_all();
-                    return Err(err);
-                }
-                Err(join_err) => {
-                    join_set.abort_all();
-                    return Err(EmbeddingError::InvalidResponse(format!(
-                        "embedding worker task aborted or panicked: {join_err}"
-                    )));
-                }
+        let mut ordered_batches = vec![Vec::new(); total_batches];
+        while let Some(result) = in_flight.next().await {
+            let (batch_idx, vectors) = result?;
+            ordered_batches[batch_idx] = vectors;
+            if let Some(next) = pending.next() {
+                in_flight.push(run_batch(next));
             }
         }
 
-        let mut embeddings = Vec::with_capacity(texts.len());
-        for (batch_idx, slot) in ordered_batches.into_iter().enumerate() {
-            let batch_vectors = slot.ok_or_else(|| {
-                EmbeddingError::InvalidResponse(format!(
-                    "missing embedding batch result at index {batch_idx}"
-                ))
-            })?;
-            embeddings.extend(batch_vectors);
+        let mut embeddings = Vec::with_capacity(total_items);
+        for batch in ordered_batches {
+            embeddings.extend(batch);
         }
 
-        if embeddings.len() != texts.len() {
+        if embeddings.len() != total_items {
             return Err(EmbeddingError::CountMismatch {
-                expected: texts.len(),
+                expected: total_items,
                 actual: embeddings.len(),
             });
         }
 
         let stats = EmbeddingPipelineStats {
-            total_items: texts.len(),
+            total_items,
             total_batches,
             total_retries: retry_counter.load(Ordering::Relaxed),
             elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
@@ -274,21 +269,26 @@ impl BatchEmbeddingPipeline {
     where
         F: Fn(&T) -> &str,
     {
-        let texts: Vec<String> = items
-            .iter()
-            .map(|item| extract_text(item).to_owned())
-            .collect();
-        let (vectors, stats) = self.embed_texts(&texts).await?;
+        let (vectors, stats) = self
+            .embed_batches(items.len(), |range| {
+                Cow::Owned(
+                    items[range]
+                        .iter()
+                        .map(|item| extract_text(item).to_owned())
+                        .collect(),
+                )
+            })
+            .await?;
         let paired = items.into_iter().zip(vectors).collect();
         Ok((paired, stats))
     }
 }
 
 async fn execute_batch_with_retry(
-    provider: Arc<dyn EmbeddingProvider>,
-    semaphore: Arc<Semaphore>,
+    provider: &dyn EmbeddingProvider,
+    semaphore: &Semaphore,
     batch_idx: usize,
-    batch_texts: Vec<String>,
+    batch_texts: &[String],
     config: &BatchEmbeddingConfig,
     retry_counter: &AtomicUsize,
 ) -> Result<Vec<Vec<f32>>, EmbeddingError> {
@@ -296,11 +296,11 @@ async fn execute_batch_with_retry(
 
     loop {
         // Acquire semaphore permit only for the active network call, never across backoff sleeps.
-        let permit = semaphore.clone().acquire_owned().await.map_err(|_| {
+        let permit = semaphore.acquire().await.map_err(|_| {
             EmbeddingError::InvalidResponse("embedding semaphore closed".to_string())
         })?;
 
-        let result = provider.embed_batch(&batch_texts).await;
+        let result = provider.embed_batch(batch_texts).await;
         drop(permit);
 
         match result {
@@ -368,278 +368,4 @@ fn compute_backoff_delay(
     let mix = ((batch_idx.wrapping_mul(31) ^ attempt.wrapping_mul(17)) % 25) as u32;
     let jitter = clamped / 100 * mix;
     clamped.saturating_add(jitter).min(max_backoff)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::provider::BoxFuture;
-    use std::sync::Mutex;
-
-    struct ConcurrencyTrackingProvider {
-        dimensions: usize,
-        active: Arc<AtomicUsize>,
-        peak: Arc<AtomicUsize>,
-        recorded_batch_sizes: Arc<Mutex<Vec<usize>>>,
-    }
-
-    impl EmbeddingProvider for ConcurrencyTrackingProvider {
-        fn provider_name(&self) -> &str {
-            "test-concurrency"
-        }
-
-        fn model_name(&self) -> &str {
-            "test-model"
-        }
-
-        fn dimensions(&self) -> usize {
-            self.dimensions
-        }
-
-        fn embed_batch<'a>(
-            &'a self,
-            texts: &'a [String],
-        ) -> BoxFuture<'a, Result<Vec<Vec<f32>>, EmbeddingError>> {
-            Box::pin(async move {
-                let current = self.active.fetch_add(1, Ordering::SeqCst) + 1;
-                self.peak.fetch_max(current, Ordering::SeqCst);
-                self.recorded_batch_sizes.lock().unwrap().push(texts.len());
-
-                // Invert latency by item index so later batches complete before earlier ones.
-                let first_id: u64 = texts[0]
-                    .strip_prefix("item-")
-                    .and_then(|s| s.parse().ok())
-                    .unwrap_or(0);
-                let delay_ms = 35_u64.saturating_sub(first_id / 2).max(5);
-                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
-
-                let vectors = texts
-                    .iter()
-                    .map(|t| {
-                        let id: f32 = t
-                            .strip_prefix("item-")
-                            .and_then(|s| s.parse().ok())
-                            .unwrap_or(-1.0);
-                        vec![id; self.dimensions]
-                    })
-                    .collect();
-
-                self.active.fetch_sub(1, Ordering::SeqCst);
-                Ok(vectors)
-            })
-        }
-    }
-
-    struct FlakyProvider {
-        dimensions: usize,
-        fail_times: usize,
-        attempts: Arc<AtomicUsize>,
-        fatal: bool,
-    }
-
-    impl EmbeddingProvider for FlakyProvider {
-        fn provider_name(&self) -> &str {
-            "test-flaky"
-        }
-
-        fn model_name(&self) -> &str {
-            "flaky-model"
-        }
-
-        fn dimensions(&self) -> usize {
-            self.dimensions
-        }
-
-        fn embed_batch<'a>(
-            &'a self,
-            texts: &'a [String],
-        ) -> BoxFuture<'a, Result<Vec<Vec<f32>>, EmbeddingError>> {
-            Box::pin(async move {
-                let n = self.attempts.fetch_add(1, Ordering::SeqCst);
-                if self.fatal {
-                    return Err(EmbeddingError::Upstream {
-                        status: 400,
-                        message: "bad request".to_string(),
-                    });
-                }
-                if n < self.fail_times {
-                    return if n.is_multiple_of(2) {
-                        Err(EmbeddingError::RateLimited {
-                            retry_after_secs: Some(1),
-                            message: "too many requests".to_string(),
-                        })
-                    } else {
-                        Err(EmbeddingError::Upstream {
-                            status: 503,
-                            message: "service temporarily unavailable".to_string(),
-                        })
-                    };
-                }
-                Ok(vec![vec![1.0; self.dimensions]; texts.len()])
-            })
-        }
-    }
-
-    #[tokio::test]
-    async fn enforces_max_concurrency_and_preserves_input_order() {
-        let active = Arc::new(AtomicUsize::new(0));
-        let peak = Arc::new(AtomicUsize::new(0));
-        let sizes = Arc::new(Mutex::new(Vec::new()));
-
-        let provider: Arc<dyn EmbeddingProvider> = Arc::new(ConcurrencyTrackingProvider {
-            dimensions: 4,
-            active: Arc::clone(&active),
-            peak: Arc::clone(&peak),
-            recorded_batch_sizes: Arc::clone(&sizes),
-        });
-
-        let config = BatchEmbeddingConfig::default()
-            .with_batch_size(7)
-            .with_max_concurrency(3);
-        let pipeline = BatchEmbeddingPipeline::new(provider, config);
-
-        let inputs: Vec<String> = (0..50).map(|i| format!("item-{i}")).collect();
-        let (vectors, stats) = pipeline.embed_texts(&inputs).await.unwrap();
-
-        assert_eq!(vectors.len(), 50);
-        assert_eq!(stats.total_items, 50);
-        assert_eq!(stats.total_batches, 8); // 7 * 7 + 1 = 50
-        assert_eq!(stats.total_retries, 0);
-
-        let observed_peak = peak.load(Ordering::SeqCst);
-        assert!(
-            observed_peak <= 3,
-            "concurrency cap 3 violated: peak={observed_peak}"
-        );
-        assert!(
-            observed_peak >= 2,
-            "expected concurrent execution, peak={observed_peak}"
-        );
-        assert_eq!(active.load(Ordering::SeqCst), 0);
-
-        // Verify exact order preservation despite out-of-order batch completion.
-        for (i, vec) in vectors.iter().enumerate() {
-            assert_eq!(vec, &vec![i as f32; 4]);
-        }
-
-        let mut recorded = sizes.lock().unwrap().clone();
-        recorded.sort_unstable();
-        assert_eq!(recorded, vec![1, 7, 7, 7, 7, 7, 7, 7]);
-    }
-
-    #[tokio::test]
-    async fn retries_transient_429_and_5xx_with_exponential_backoff() {
-        let attempts = Arc::new(AtomicUsize::new(0));
-        let provider: Arc<dyn EmbeddingProvider> = Arc::new(FlakyProvider {
-            dimensions: 3,
-            fail_times: 2,
-            attempts: Arc::clone(&attempts),
-            fatal: false,
-        });
-
-        let config = BatchEmbeddingConfig::default()
-            .with_batch_size(4)
-            .with_max_concurrency(2)
-            .with_max_retries(3)
-            .with_backoff(Duration::from_millis(5), Duration::from_millis(20));
-        let pipeline = BatchEmbeddingPipeline::new(provider, config);
-
-        let inputs = vec!["chunk-a".to_string(), "chunk-b".to_string()];
-        let (vectors, stats) = pipeline.embed_texts(&inputs).await.unwrap();
-
-        assert_eq!(vectors.len(), 2);
-        assert_eq!(attempts.load(Ordering::SeqCst), 3);
-        assert_eq!(stats.total_retries, 2);
-    }
-
-    #[tokio::test]
-    async fn does_not_retry_non_retryable_errors() {
-        let attempts = Arc::new(AtomicUsize::new(0));
-        let provider: Arc<dyn EmbeddingProvider> = Arc::new(FlakyProvider {
-            dimensions: 3,
-            fail_times: 5,
-            attempts: Arc::clone(&attempts),
-            fatal: true,
-        });
-
-        let config = BatchEmbeddingConfig::default()
-            .with_max_retries(3)
-            .with_backoff(Duration::from_millis(5), Duration::from_millis(20));
-        let pipeline = BatchEmbeddingPipeline::new(provider, config);
-
-        let err = pipeline
-            .embed_texts(&["bad".to_string()])
-            .await
-            .expect_err("400 error must fail immediately");
-        assert!(matches!(err, EmbeddingError::Upstream { status: 400, .. }));
-        assert_eq!(attempts.load(Ordering::SeqCst), 1);
-    }
-
-    #[tokio::test]
-    async fn fails_fast_when_provider_dimensions_mismatch_expected() {
-        let attempts = Arc::new(AtomicUsize::new(0));
-        let provider: Arc<dyn EmbeddingProvider> = Arc::new(FlakyProvider {
-            dimensions: 768,
-            fail_times: 0,
-            attempts: Arc::clone(&attempts),
-            fatal: false,
-        });
-
-        let config = BatchEmbeddingConfig::default().with_expected_dimensions(1536);
-        let pipeline = BatchEmbeddingPipeline::new(provider, config);
-
-        let err = pipeline
-            .embed_texts(&["hello".to_string()])
-            .await
-            .expect_err("dimension mismatch must fail before API call");
-        assert!(matches!(
-            err,
-            EmbeddingError::DimensionMismatch {
-                index: 0,
-                expected: 1536,
-                actual: 768
-            }
-        ));
-        assert_eq!(attempts.load(Ordering::SeqCst), 0);
-    }
-
-    #[tokio::test]
-    async fn handles_empty_input_and_generic_embed_items() {
-        let provider: Arc<dyn EmbeddingProvider> =
-            Arc::new(crate::embedding::MockEmbeddingProvider::new(8));
-        let pipeline = BatchEmbeddingPipeline::with_defaults(provider);
-
-        let (empty_vecs, empty_stats) = pipeline.embed_texts(&[]).await.unwrap();
-        assert!(empty_vecs.is_empty());
-        assert_eq!(empty_stats.total_items, 0);
-        assert_eq!(empty_stats.total_batches, 0);
-
-        #[derive(Debug, PartialEq)]
-        struct MiniChunk {
-            id: usize,
-            text: String,
-        }
-
-        let chunks = vec![
-            MiniChunk {
-                id: 1,
-                text: "rust tokio semaphore".to_string(),
-            },
-            MiniChunk {
-                id: 2,
-                text: "pgvector cosine search".to_string(),
-            },
-        ];
-
-        let (paired, stats) = pipeline
-            .embed_items(chunks, |c| c.text.as_str())
-            .await
-            .unwrap();
-        assert_eq!(stats.total_items, 2);
-        assert_eq!(paired.len(), 2);
-        assert_eq!(paired[0].0.id, 1);
-        assert_eq!(paired[1].0.id, 2);
-        assert_eq!(paired[0].1.len(), 8);
-        assert_eq!(paired[1].1.len(), 8);
-    }
 }

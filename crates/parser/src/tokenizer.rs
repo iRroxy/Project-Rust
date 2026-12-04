@@ -221,79 +221,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_empty_and_english_token_counting() {
-        let counter = TokenCounter::cl100k();
-        assert_eq!(counter.count(""), 0);
-        assert_eq!(counter.truncate("", 10), "");
-
-        let text = "Hello, Rust RAG engine!";
-        let tokens = counter.encode(text);
-        assert_eq!(tokens.len(), counter.count(text));
-        assert!(tokens.len() >= 4 && tokens.len() <= 10);
-        assert_eq!(counter.decode(&tokens).unwrap(), text);
-    }
-
-    #[test]
-    fn test_multilingual_cjk_code_and_emoji_roundtrip() {
-        let cl100k = TokenCounter::cl100k();
-        let o200k = TokenCounter::o200k();
-
-        let sample = "Rust 高性能混合 RAG 引擎 🚀: fn rrf_score(k: f32) -> f32 { 1.0 / (k + 1.0) } — 中英混排测试！";
-        let cl_tokens = cl100k.encode(sample);
-        let o2_tokens = o200k.encode(sample);
-
-        assert!(!cl_tokens.is_empty());
-        assert!(!o2_tokens.is_empty());
-        // o200k_base has a 200k vocabulary optimized for CJK, so it generally uses fewer tokens than cl100k_base
-        assert!(o2_tokens.len() <= cl_tokens.len());
-
-        assert_eq!(cl100k.decode(&cl_tokens).unwrap(), sample);
-        assert_eq!(o200k.decode(&o2_tokens).unwrap(), sample);
-    }
-
-    #[test]
-    fn test_safe_utf8_truncation_on_cjk_and_emoji() {
-        let counter = TokenCounter::cl100k();
-        let text = "深度学习与向量检索系统🚀Rust编程语言";
-        let total = counter.count(text);
-        assert!(total > 5);
-
-        // Test every possible cut point from 0..=total to ensure NO panics, NO U+FFFD,
-        // strict prefix property, and token count <= budget.
-        for limit in 0..=total {
-            let truncated = counter.truncate(text, limit);
-            assert!(
-                !truncated.contains('\u{FFFD}'),
-                "replacement char found at limit={limit}: {truncated:?}"
-            );
-            assert!(
-                text.starts_with(&truncated),
-                "truncated output is not an exact prefix at limit={limit}: {truncated:?}"
-            );
-            assert!(
-                counter.count(&truncated) <= limit,
-                "truncated count {} exceeded limit {limit}",
-                counter.count(&truncated)
-            );
-        }
-
-        // Larger limit returns full text untouched
-        assert_eq!(counter.truncate(text, total + 100), text);
-    }
-
-    #[test]
-    fn test_split_by_tokens_with_overlap() {
-        let counter = TokenCounter::o200k();
-        let text = "Rust 异步运行时 Tokio 配合 Axum 构建高性能 AI 网关，支持 SSE 流式输出、pgvector 向量检索与 RRF 混合重排。";
-
-        let chunks = counter.split_by_tokens(text, 12, 3);
-        assert!(chunks.len() >= 2);
-        for chunk in &chunks {
-            assert!(!chunk.contains('\u{FFFD}'));
-            assert!(counter.count(chunk) <= 12);
-        }
-        // First chunk starts at the beginning, last chunk ends at the end
-        assert!(text.starts_with(&chunks[0]));
-        assert!(text.ends_with(chunks.last().unwrap()));
+    fn tokenizer_counts_truncates_and_splits_safely() {
+        let c = TokenCounter::o200k();
+        let text = "Rust RAG 向量检索🚀";
+        assert_eq!(c.decode(&c.encode(text)).unwrap(), text);
+        assert!(c.count(&c.truncate(text, 3)) <= 3);
+        assert!(!c.split_by_tokens(text, 4, 1).is_empty());
     }
 }

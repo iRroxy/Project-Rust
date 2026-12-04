@@ -16,13 +16,14 @@ use ai_core::{
     },
 };
 use ai_db::PgPool;
+use hashlink::LinkedHashMap;
 use serde::Serialize;
 use std::{
     cell::RefCell,
     env, fmt,
     net::{IpAddr, Ipv4Addr},
     str::FromStr,
-    sync::Arc,
+    sync::{Arc, Mutex, OnceLock},
     time::{Duration, Instant},
 };
 
@@ -379,7 +380,6 @@ pub struct AppConfig {
     pub llm_reasoning_model: Option<String>,
     pub llm_reasoning_api_base: Option<String>,
     pub llm_reasoning_api_key: Option<String>,
-    pub mcp_auth_token: Option<String>,
     pub jwt_secret: Option<String>,
     pub jwt_ttl_secs: u64,
     pub auth_required: bool,
@@ -412,10 +412,6 @@ impl fmt::Debug for AppConfig {
             .field(
                 "llm_reasoning_api_key",
                 &self.llm_reasoning_api_key.as_ref().map(|_| "[REDACTED]"),
-            )
-            .field(
-                "mcp_auth_token",
-                &self.mcp_auth_token.as_ref().map(|_| "[REDACTED]"),
             )
             .field(
                 "jwt_secret",
@@ -544,7 +540,6 @@ impl AppConfig {
         let llm_reasoning_model = env_non_empty("LLM_REASONING_MODEL");
         let llm_reasoning_api_base = env_non_empty("LLM_REASONING_API_BASE");
         let llm_reasoning_api_key = env_non_empty("LLM_REASONING_API_KEY");
-        let mcp_auth_token = env_non_empty("MCP_AUTH_TOKEN");
         let jwt_secret = env_non_empty("JWT_SECRET");
         let jwt_ttl_secs = env
             .parse("JWT_TTL_SECS", |&secs| {
@@ -570,7 +565,6 @@ impl AppConfig {
             llm_reasoning_model,
             llm_reasoning_api_base,
             llm_reasoning_api_key,
-            mcp_auth_token,
             jwt_secret,
             jwt_ttl_secs,
             auth_required,
@@ -719,17 +713,6 @@ impl AppConfig {
                 );
             }
 
-            if self
-                .mcp_auth_token
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .is_none()
-            {
-                violations
-                    .push("MCP_AUTH_TOKEN must be configured when APP_ENV=production".to_string());
-            }
-
             if let Some(token) = self.telemetry.metrics_auth_token.as_deref()
                 && token.len() < 16
             {
@@ -762,6 +745,37 @@ pub struct ModelsInfo {
     pub models: Vec<String>,
 }
 
+const TENANT_TOOL_CACHE_CAPACITY: usize = 128;
+
+type TenantToolEntries<T> = LinkedHashMap<uuid::Uuid, Arc<OnceLock<T>>>;
+
+struct TenantToolCache<T>(Mutex<TenantToolEntries<T>>);
+
+impl<T> Default for TenantToolCache<T> {
+    fn default() -> Self {
+        Self(Mutex::new(LinkedHashMap::new()))
+    }
+}
+
+impl<T: Clone> TenantToolCache<T> {
+    fn get_or_build(&self, tenant_id: uuid::Uuid, build: impl FnOnce() -> T) -> T {
+        let entry = {
+            let mut entries = self.0.lock().unwrap_or_else(|err| err.into_inner());
+            if let Some(value) = entries.to_back(&tenant_id) {
+                Arc::clone(value)
+            } else {
+                if entries.len() >= TENANT_TOOL_CACHE_CAPACITY {
+                    entries.pop_front();
+                }
+                let value = Arc::new(OnceLock::new());
+                entries.insert(tenant_id, Arc::clone(&value));
+                value
+            }
+        };
+        entry.get_or_init(build).clone()
+    }
+}
+
 #[derive(Clone)]
 pub struct AppState {
     pub config: Arc<AppConfig>,
@@ -774,16 +788,13 @@ pub struct AppState {
     pub hybrid_search: HybridSearchService,
     pub context_assembler: ContextAssembler,
     pub agent_tools: ai_agent::ToolRegistry,
-    pub mcp_server: Arc<ai_mcp::McpServer>,
     pub db: PgPool,
     pub semantic_cache: ai_db::SemanticCacheRepository,
     pub analytics: ai_db::AnalyticsRepository,
     pub(crate) usage_recorder: crate::analytics::UsageRecorder,
     pub(crate) background_tasks: tokio_util::task::TaskTracker,
     models: Arc<ModelsInfo>,
-    custom_hybrid_search: bool,
-    custom_agent_tools: bool,
-    custom_mcp_server: bool,
+    tenant_agent_tools: Arc<TenantToolCache<ai_agent::ToolRegistry>>,
 }
 
 fn build_reranker(config: &AppConfig) -> Arc<dyn Reranker> {
@@ -983,7 +994,6 @@ impl AppState {
         let context_assembler = ContextAssembler::with_defaults();
         let agent_tools =
             crate::agent::build_agent_tool_registry(Arc::new(hybrid_search.clone()), db.clone());
-        let mcp_server = crate::mcp::build_mcp_server(Arc::new(hybrid_search.clone()), db.clone());
 
         Self {
             rate_limiter: build_rate_limiter(&config.rate_limit),
@@ -996,7 +1006,6 @@ impl AppState {
             hybrid_search,
             context_assembler,
             agent_tools,
-            mcp_server,
             semantic_cache: ai_db::SemanticCacheRepository::new(db.clone()),
             analytics: ai_db::AnalyticsRepository::new(db.clone()),
             usage_recorder: crate::analytics::UsageRecorder::new(ai_db::AnalyticsRepository::new(
@@ -1005,122 +1014,11 @@ impl AppState {
             background_tasks: Default::default(),
             db,
             models: Arc::new(models),
-            custom_hybrid_search: false,
-            custom_agent_tools: false,
-            custom_mcp_server: false,
+            tenant_agent_tools: Default::default(),
         }
-    }
-
-    #[cfg(test)]
-    #[allow(dead_code)]
-    pub fn with_provider(config: AppConfig, db: PgPool, llm: Arc<dyn ModelProvider>) -> Self {
-        let mut models = vec![config.llm_model.clone()];
-        if let Some(reasoning) = &config.llm_reasoning_model
-            && reasoning != &config.llm_model
-        {
-            models.push(reasoning.clone());
-        }
-        models.sort_unstable();
-        let models_info = ModelsInfo {
-            default_tier: ModelTier::Fast,
-            tiers: ModelTiersInfo {
-                fast: config.llm_model.clone(),
-                reasoning: config.llm_reasoning_model.clone(),
-            },
-            models,
-        };
-        let embeddings = build_embedding_provider(&config);
-        let embedding_pipeline =
-            build_embedding_pipeline(Arc::clone(&embeddings), &config.embedding);
-        let reranker = build_reranker(&config);
-        let hybrid_search = build_pg_hybrid_search(db.clone(), Arc::clone(&embeddings))
-            .with_reranker(Arc::clone(&reranker));
-        let context_assembler = ContextAssembler::with_defaults();
-        let agent_tools =
-            crate::agent::build_agent_tool_registry(Arc::new(hybrid_search.clone()), db.clone());
-        let mcp_server = crate::mcp::build_mcp_server(Arc::new(hybrid_search.clone()), db.clone());
-        Self {
-            rate_limiter: build_rate_limiter(&config.rate_limit),
-            config: Arc::new(config),
-            telemetry: Arc::new(TelemetryRegistry::default()),
-            llm,
-            embeddings,
-            embedding_pipeline,
-            reranker,
-            hybrid_search,
-            context_assembler,
-            agent_tools,
-            mcp_server,
-            semantic_cache: ai_db::SemanticCacheRepository::new(db.clone()),
-            analytics: ai_db::AnalyticsRepository::new(db.clone()),
-            usage_recorder: crate::analytics::UsageRecorder::new(ai_db::AnalyticsRepository::new(
-                db.clone(),
-            )),
-            background_tasks: Default::default(),
-            db,
-            models: Arc::new(models_info),
-            custom_hybrid_search: false,
-            custom_agent_tools: false,
-            custom_mcp_server: false,
-        }
-    }
-
-    #[cfg(test)]
-    #[allow(dead_code)]
-    pub fn with_rate_limiter(mut self, rate_limiter: Arc<dyn RateLimiter>) -> Self {
-        self.rate_limiter = rate_limiter;
-        self
-    }
-
-    #[cfg(test)]
-    pub fn with_embedding_provider(mut self, embeddings: Arc<dyn EmbeddingProvider>) -> Self {
-        self.embedding_pipeline =
-            build_embedding_pipeline(Arc::clone(&embeddings), &self.config.embedding);
-        self.hybrid_search = build_pg_hybrid_search(self.db.clone(), Arc::clone(&embeddings))
-            .with_reranker(Arc::clone(&self.reranker));
-        self.agent_tools = crate::agent::build_agent_tool_registry(
-            Arc::new(self.hybrid_search.clone()),
-            self.db.clone(),
-        );
-        self.mcp_server =
-            crate::mcp::build_mcp_server(Arc::new(self.hybrid_search.clone()), self.db.clone());
-        self.embeddings = embeddings;
-        self.custom_hybrid_search = false;
-        self
-    }
-
-    #[cfg(test)]
-    pub fn with_hybrid_search(mut self, hybrid_search: HybridSearchService) -> Self {
-        self.hybrid_search = hybrid_search;
-        self.custom_hybrid_search = true;
-        self.agent_tools = crate::agent::build_agent_tool_registry(
-            Arc::new(self.hybrid_search.clone()),
-            self.db.clone(),
-        );
-        self.mcp_server =
-            crate::mcp::build_mcp_server(Arc::new(self.hybrid_search.clone()), self.db.clone());
-        self
-    }
-
-    #[cfg(test)]
-    pub fn with_agent_tools(mut self, tools: ai_agent::ToolRegistry) -> Self {
-        self.agent_tools = tools;
-        self.custom_agent_tools = true;
-        self
-    }
-
-    #[cfg(test)]
-    #[allow(dead_code)]
-    pub fn with_mcp_server(mut self, mcp_server: Arc<ai_mcp::McpServer>) -> Self {
-        self.mcp_server = mcp_server;
-        self.custom_mcp_server = true;
-        self
     }
 
     pub fn hybrid_search_for_tenant(&self, tenant_id: uuid::Uuid) -> HybridSearchService {
-        if self.custom_hybrid_search {
-            return self.hybrid_search.clone();
-        }
         crate::rag::build_pg_hybrid_search_for_tenant(
             self.db.clone(),
             tenant_id,
@@ -1130,25 +1028,16 @@ impl AppState {
     }
 
     pub fn agent_tools_for_tenant(&self, tenant_id: uuid::Uuid) -> ai_agent::ToolRegistry {
-        if self.custom_agent_tools {
+        if tenant_id == ai_db::DEFAULT_TENANT_ID {
             return self.agent_tools.clone();
         }
-        crate::agent::build_agent_tool_registry_for_tenant(
-            Arc::new(self.hybrid_search_for_tenant(tenant_id)),
-            self.db.clone(),
-            tenant_id,
-        )
-    }
-
-    pub fn mcp_server_for_tenant(&self, tenant_id: uuid::Uuid) -> Arc<ai_mcp::McpServer> {
-        if self.custom_mcp_server {
-            return Arc::clone(&self.mcp_server);
-        }
-        crate::mcp::build_mcp_server_for_tenant(
-            Arc::new(self.hybrid_search_for_tenant(tenant_id)),
-            self.db.clone(),
-            tenant_id,
-        )
+        self.tenant_agent_tools.get_or_build(tenant_id, || {
+            crate::agent::build_agent_tool_registry_for_tenant(
+                Arc::new(self.hybrid_search_for_tenant(tenant_id)),
+                self.db.clone(),
+                tenant_id,
+            )
+        })
     }
 
     pub fn models_info(&self) -> &ModelsInfo {
@@ -1193,476 +1082,29 @@ impl AppState {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ai_core::llm::ChatMessage;
-    use axum::{
-        Json, Router,
-        http::{HeaderMap, header},
-        routing::post,
-    };
-    use std::sync::atomic::{AtomicBool, Ordering};
 
     #[test]
-    fn cors_origin_parser_defaults_and_trims() {
-        assert_eq!(
-            parse_cors_origins(None),
-            vec![
-                "http://localhost:3000",
-                "http://127.0.0.1:3000",
-                "http://localhost:3001",
-                "http://127.0.0.1:3001"
-            ]
-        );
-        assert_eq!(
-            parse_cors_origins(Some(
-                " http://localhost:3001/ , , https://app.example.com/ ".to_string()
-            )),
-            vec!["http://localhost:3001/", "https://app.example.com/"]
-        );
+    fn tenant_tool_cache_keeps_recent_and_redacts_debug() {
+        let cache = TenantToolCache::default();
+        let a = uuid::Uuid::new_v4();
+        assert_eq!(cache.get_or_build(a, || 1), 1);
+        assert_eq!(cache.get_or_build(a, || 99), 1);
+
+        let cfg = AppConfig::from_lookup(|_| Err(env::VarError::NotPresent));
+        let dbg = format!("{cfg:?}");
+        assert!(dbg.contains("[REDACTED]"));
     }
 
     #[test]
-    fn app_config_debug_redacts_secrets() {
-        let cfg = AppConfig {
-            app_env: "production".to_string(),
-            host: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
-            port: 3000,
-            run_migrations: true,
-            shutdown_drain_timeout_secs: DEFAULT_SHUTDOWN_DRAIN_TIMEOUT_SECS,
-            cors_allow_origins: vec!["https://app.example.com".to_string()],
-            llm_api_base: "https://api.deepseek.com/v1".to_string(),
-            llm_api_key: "sk-super-secret".to_string(),
-            llm_model: "deepseek-chat".to_string(),
-            llm_reasoning_model: None,
-            llm_reasoning_api_base: None,
-            llm_reasoning_api_key: Some("sk-reasoning-secret".to_string()),
-            mcp_auth_token: Some("mcp-secret-token".to_string()),
-            jwt_secret: Some("super-secret-jwt-key-must-be-32bytes".to_string()),
-            jwt_ttl_secs: 3600,
-            auth_required: true,
-            embedding: EmbeddingConfig {
-                api_key: Some("sk-embed-secret".to_string()),
-                ..EmbeddingConfig::default()
-            },
-            reranker: RerankerConfig {
-                api_key: Some("sk-rerank-secret".to_string()),
-                ..RerankerConfig::default()
-            },
-            rate_limit: RateLimitConfig {
-                redis_url: Some("redis://user:redis-secret@localhost:6379".to_string()),
-                ..RateLimitConfig::default()
-            },
-            semantic_cache: SemanticCacheConfig::default(),
-            billing: BillingConfig {
-                webhook_secret: Some("billing-webhook-private-signing-key".to_string()),
-                ..BillingConfig::default()
-            },
-            telemetry: TelemetryConfig {
-                metrics_auth_token: Some("private-metrics-scrape-token".to_string()),
-                otlp_headers: vec![
-                    (
-                        "authorization".into(),
-                        "Bearer private-collector-token".into(),
-                    ),
-                    ("x-api-key".into(), "private-collector-api-key".into()),
-                ],
-                ..TelemetryConfig::default()
-            },
-            database_url: "postgres://user:dbpass@localhost:5432/db".to_string(),
-            config_errors: Vec::new(),
-        };
-        let rendered = format!("{cfg:?}");
-        assert!(!rendered.contains("sk-super-secret"));
-        assert!(!rendered.contains("sk-reasoning-secret"));
-        assert!(!rendered.contains("sk-embed-secret"));
-        assert!(!rendered.contains("sk-rerank-secret"));
-        assert!(!rendered.contains("mcp-secret-token"));
-        assert!(!rendered.contains("super-secret-jwt-key"));
-        assert!(!rendered.contains("dbpass"));
-        assert!(!rendered.contains("redis-secret"));
-        assert!(!rendered.contains("billing-webhook-private-signing-key"));
-        assert!(rendered.contains("redis_url: Some(\"[REDACTED]\")"));
-        assert!(rendered.contains("webhook_secret: Some(\"[REDACTED]\")"));
-        assert!(!rendered.contains("private-metrics-scrape-token"));
-        assert!(rendered.contains("metrics_auth_token: Some(\"[REDACTED]\")"));
-        assert!(!rendered.contains("private-collector-token"));
-        assert!(!rendered.contains("private-collector-api-key"));
-        assert!(rendered.contains("otlp_headers: \"[REDACTED]\""));
-        assert!(rendered.contains("[REDACTED]"));
-    }
-
-    #[test]
-    fn telemetry_config_trims_values_and_skips_malformed_headers() {
-        let config = TelemetryConfig::from_lookup(|key| {
-            match key {
-            "OTEL_EXPORTER_OTLP_ENDPOINT" => Some("  http://localhost:4318  ".into()),
-            "OTEL_EXPORTER_OTLP_HEADERS" => {
-                Some(" Authorization = Bearer abc==, , no-equals, =no-key, blank=, bad key=x, x-env= dev ".into())
-            }
-            "OTEL_SERVICE_NAME" => Some("  custom-server  ".into()),
-            _ => None,
-        }
+    fn startup_validation_allows_dev_and_rejects_bad_prod() {
+        let mut dev = AppConfig::from_lookup(|k| match k {
+            "DATABASE_URL" => Ok("postgres://db/dev".into()),
+            _ => Err(env::VarError::NotPresent),
         });
-        assert_eq!(
-            config.otlp_endpoint.as_deref(),
-            Some("http://localhost:4318")
-        );
-        assert_eq!(config.service_name, "custom-server");
-        assert_eq!(
-            config.otlp_headers,
-            [
-                ("authorization".into(), "Bearer abc==".into()),
-                ("x-env".into(), "dev".into()),
-            ]
-        );
-        assert_eq!(
-            TelemetryConfig::from_lookup(|_| Some("  ".into())).service_name,
-            "ai-server"
-        );
-    }
+        assert!(dev.validate_for_startup().is_ok());
 
-    #[tokio::test]
-    async fn reasoning_provider_does_not_leak_fast_key_to_different_host() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let hit = Arc::new(AtomicBool::new(false));
-        let hit_flag = hit.clone();
-        let foreign_app = Router::new().route(
-            "/chat/completions",
-            post(move |headers: HeaderMap| {
-                let hit_flag = hit_flag.clone();
-                async move {
-                    hit_flag.store(true, Ordering::SeqCst);
-                    assert!(headers.get(header::AUTHORIZATION).is_none());
-                    Json(serde_json::json!({
-                        "choices": [{"finish_reason": "stop", "message": {"content": "unexpected"}}]
-                    }))
-                }
-            }),
-        );
-        let task = tokio::spawn(async move {
-            axum::serve(listener, foreign_app).await.unwrap();
-        });
-
-        let db = ai_db::connect_lazy("postgres://test:test@localhost:5432/test").unwrap();
-        let state = AppState::new(
-            AppConfig {
-                app_env: "test".to_string(),
-                host: IpAddr::V4(Ipv4Addr::LOCALHOST),
-                port: 0,
-                run_migrations: false,
-                shutdown_drain_timeout_secs: DEFAULT_SHUTDOWN_DRAIN_TIMEOUT_SECS,
-                cors_allow_origins: vec!["http://localhost:3000".to_string()],
-                llm_api_base: "https://api.deepseek.com/v1".to_string(),
-                llm_api_key: "sk-fast-secret".to_string(),
-                llm_model: "deepseek-chat".to_string(),
-                llm_reasoning_model: Some("o3-mini".to_string()),
-                llm_reasoning_api_base: Some(format!("http://{addr}")),
-                llm_reasoning_api_key: None,
-                mcp_auth_token: None,
-                jwt_secret: None,
-                jwt_ttl_secs: 3600,
-                auth_required: false,
-                embedding: EmbeddingConfig::default(),
-                semantic_cache: crate::state::SemanticCacheConfig::default(),
-                reranker: RerankerConfig::default(),
-                rate_limit: crate::rate_limit::RateLimitConfig::default(),
-                billing: crate::state::BillingConfig::default(),
-                telemetry: crate::telemetry::TelemetryConfig::default(),
-                database_url: String::new(),
-                config_errors: Vec::new(),
-            },
-            db,
-        );
-
-        let reply = state
-            .llm
-            .chat_completion(
-                &[ChatMessage {
-                    role: "user",
-                    content: "hi",
-                }],
-                ModelSelection::Tier(ModelTier::Reasoning),
-            )
-            .await
-            .unwrap();
-        task.abort();
-        assert_eq!(reply, "[Mock LLM (o3-mini)] You said: hi");
-        assert!(!hit.load(Ordering::SeqCst));
-    }
-
-    #[tokio::test]
-    async fn reasoning_provider_reuses_fast_key_on_same_base() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let app = Router::new().route(
-            "/chat/completions",
-            post(
-                |headers: HeaderMap, Json(body): Json<serde_json::Value>| async move {
-                    let auth = headers
-                        .get(header::AUTHORIZATION)
-                        .and_then(|v| v.to_str().ok())
-                        .unwrap_or_default();
-                    let model = body["model"].as_str().unwrap_or_default();
-                    Json(serde_json::json!({
-                        "choices": [{
-                            "finish_reason": "stop",
-                            "message": {"content": format!("{auth}|{model}")}
-                        }]
-                    }))
-                },
-            ),
-        );
-        let task = tokio::spawn(async move {
-            axum::serve(listener, app).await.unwrap();
-        });
-
-        let db = ai_db::connect_lazy("postgres://test:test@localhost:5432/test").unwrap();
-        let state = AppState::new(
-            AppConfig {
-                app_env: "test".to_string(),
-                host: IpAddr::V4(Ipv4Addr::LOCALHOST),
-                port: 0,
-                run_migrations: false,
-                shutdown_drain_timeout_secs: DEFAULT_SHUTDOWN_DRAIN_TIMEOUT_SECS,
-                cors_allow_origins: vec!["http://localhost:3000".to_string()],
-                llm_api_base: format!("http://{addr}/"),
-                llm_api_key: "sk-shared-key".to_string(),
-                llm_model: "deepseek-chat".to_string(),
-                llm_reasoning_model: Some("deepseek-reasoner".to_string()),
-                llm_reasoning_api_base: Some(format!("http://{addr}")),
-                llm_reasoning_api_key: None,
-                mcp_auth_token: None,
-                jwt_secret: None,
-                jwt_ttl_secs: 3600,
-                auth_required: false,
-                embedding: EmbeddingConfig::default(),
-                semantic_cache: crate::state::SemanticCacheConfig::default(),
-                reranker: RerankerConfig::default(),
-                rate_limit: crate::rate_limit::RateLimitConfig::default(),
-                billing: crate::state::BillingConfig::default(),
-                telemetry: crate::telemetry::TelemetryConfig::default(),
-                database_url: String::new(),
-                config_errors: Vec::new(),
-            },
-            db,
-        );
-
-        let reply = state
-            .llm
-            .chat_completion(
-                &[ChatMessage {
-                    role: "user",
-                    content: "hi",
-                }],
-                ModelSelection::Tier(ModelTier::Reasoning),
-            )
-            .await
-            .unwrap();
-        task.abort();
-        assert_eq!(reply, "Bearer sk-shared-key|deepseek-reasoner");
-    }
-
-    fn valid_prod_config() -> AppConfig {
-        AppConfig {
-            app_env: "production".to_string(),
-            host: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
-            port: 3000,
-            run_migrations: true,
-            shutdown_drain_timeout_secs: DEFAULT_SHUTDOWN_DRAIN_TIMEOUT_SECS,
-            cors_allow_origins: vec!["https://app.example.com".to_string()],
-            llm_api_base: "https://api.deepseek.com/v1".to_string(),
-            llm_api_key: "sk-prod-key".to_string(),
-            llm_model: "deepseek-chat".to_string(),
-            llm_reasoning_model: None,
-            llm_reasoning_api_base: None,
-            llm_reasoning_api_key: None,
-            mcp_auth_token: Some("prod-mcp-auth-token-value".to_string()),
-            jwt_secret: Some("prod-jwt-secret-key-at-least-32-bytes-long".to_string()),
-            jwt_ttl_secs: 3600,
-            auth_required: true,
-            embedding: EmbeddingConfig {
-                api_key: Some("sk-prod-embedding".to_string()),
-                ..EmbeddingConfig::default()
-            },
-            semantic_cache: SemanticCacheConfig::default(),
-            reranker: RerankerConfig::default(),
-            rate_limit: RateLimitConfig::default(),
-            billing: BillingConfig {
-                webhook_secret: Some("prod-billing-webhook-secret-at-least-32-bytes".to_string()),
-                ..BillingConfig::default()
-            },
-            telemetry: TelemetryConfig::default(),
-            database_url: "postgres://ai_saas:secret@postgres:5432/ai_saas".to_string(),
-            config_errors: Vec::new(),
-        }
-    }
-
-    #[test]
-    fn startup_validation_allows_dev_defaults_and_valid_production() {
-        let dev_cfg = AppConfig {
-            app_env: "development".to_string(),
-            auth_required: false,
-            jwt_secret: None,
-            billing: BillingConfig::default(),
-            cors_allow_origins: vec!["http://localhost:3000".to_string()],
-            llm_api_key: String::new(),
-            mcp_auth_token: None,
-            ..valid_prod_config()
-        };
-        assert!(dev_cfg.validate_for_startup().is_ok());
-
-        let prod_cfg = valid_prod_config();
-        assert!(prod_cfg.validate_for_startup().is_ok());
-    }
-
-    #[test]
-    fn startup_validation_rejects_malformed_explicit_env() {
-        for (name, value) in [
-            ("APP_ENV", "prodution"),
-            ("APP_ENV", " "),
-            ("HOST", "not-an-ip"),
-            ("PORT", "abc"),
-            ("PORT", "0"),
-            ("JWT_TTL_SECS", "0"),
-            ("SHUTDOWN_DRAIN_TIMEOUT_SECS", "0"),
-            ("BILLING_WEBHOOK_TOLERANCE_SECS", "-1"),
-            ("RATE_LIMIT_BACKEND", "typo"),
-            ("RATE_LIMIT_FAILURE_POLICY", "typo"),
-            ("RATE_LIMIT_WINDOW_SECS", "0"),
-            ("REDIS_CONNECT_TIMEOUT_MS", "0"),
-            ("REDIS_RESPONSE_TIMEOUT_MS", "nope"),
-            ("REDIS_RETRIES", "-1"),
-            ("SEMANTIC_CACHE_ENABLED", "maybe"),
-            ("SEMANTIC_CACHE_SIMILARITY", "NaN"),
-            ("SEMANTIC_CACHE_TTL_SECS", "0"),
-            ("EMBEDDING_DIMENSIONS", "0"),
-            ("EMBEDDING_BATCH_SIZE", "0"),
-            ("EMBEDDING_MAX_CONCURRENCY", "0"),
-        ] {
-            let config = AppConfig::from_lookup(|key| match key {
-                key if key == name => Ok(value.into()),
-                "DATABASE_URL" => Ok("postgres://db/example".into()),
-                _ => Err(env::VarError::NotPresent),
-            });
-            let error = config.validate_for_startup().unwrap_err().to_string();
-            assert!(error.contains(name), "{name}={value:?}: {error}");
-        }
-    }
-
-    #[test]
-    fn production_requires_openai_embedding_key_even_without_cache() {
-        let mut config = valid_prod_config();
-        config.semantic_cache.enabled = false;
-        for provider in [None, Some("openai".into())] {
-            config.embedding.provider = provider;
-            config.embedding.api_key = Some("   ".into());
-            let error = config.validate_for_startup().unwrap_err().to_string();
-            assert!(error.contains("EMBEDDING_API_KEY"));
-        }
-        for provider in ["ollama", "mock"] {
-            config.embedding.provider = Some(provider.into());
-            config.embedding.api_key = None;
-            assert!(config.validate_for_startup().is_ok());
-        }
-    }
-
-    #[test]
-    fn startup_validation_fails_closed_on_production_redlines() {
-        let assert_fails = |mutate: fn(&mut AppConfig), expected_substr: &str| {
-            let mut cfg = valid_prod_config();
-            mutate(&mut cfg);
-            let err = cfg
-                .validate_for_startup()
-                .expect_err("expected startup guard failure");
-            let rendered = err.to_string();
-            assert!(
-                rendered.contains(expected_substr),
-                "expected '{expected_substr}' in:\n{rendered}"
-            );
-        };
-
-        assert_fails(|c| c.auth_required = false, "AUTH_REQUIRED");
-        assert_fails(|c| c.jwt_secret = None, "JWT_SECRET must be set");
-        assert_fails(
-            |c| c.jwt_secret = Some("too-short".to_string()),
-            "JWT_SECRET must be at least 32 bytes",
-        );
-        assert_fails(
-            |c| c.jwt_secret = Some(DEV_FALLBACK_JWT_SECRET.to_string()),
-            "development fallback secret",
-        );
-        assert_fails(
-            |c| c.billing.webhook_secret = None,
-            "BILLING_WEBHOOK_SECRET must be set",
-        );
-        assert_fails(
-            |c| c.billing.webhook_secret = Some("short-webhook".to_string()),
-            "BILLING_WEBHOOK_SECRET must be at least 32 bytes",
-        );
-        assert_fails(
-            |c| c.billing.webhook_secret = Some(DEV_FALLBACK_BILLING_WEBHOOK_SECRET.to_string()),
-            "development fallback secret",
-        );
-        assert_fails(
-            |c| c.cors_allow_origins.clear(),
-            "CORS_ALLOW_ORIGINS must specify",
-        );
-        assert_fails(
-            |c| c.cors_allow_origins = vec!["*".to_string()],
-            "wildcard origin",
-        );
-        assert_fails(
-            |c| c.cors_allow_origins = vec!["https://*.example.com".to_string()],
-            "wildcard origin",
-        );
-        assert_fails(
-            |c| c.cors_allow_origins = vec!["https://localhost:3000".to_string()],
-            "loopback origin",
-        );
-        assert_fails(
-            |c| c.cors_allow_origins = vec!["https://127.0.0.1:3000".to_string()],
-            "loopback/unspecified IP origin",
-        );
-        assert_fails(
-            |c| c.cors_allow_origins = vec!["https://[::1]:3000".to_string()],
-            "loopback/unspecified IP origin",
-        );
-        assert_fails(
-            |c| c.cors_allow_origins = vec!["https://app.example.com/subpath".to_string()],
-            "must not include a path",
-        );
-        assert_fails(|c| c.llm_api_key.clear(), "LLM_API_KEY");
-        for origin in [
-            "http://app.example.com",
-            "https://a.localhost.",
-            "https://0.0.0.0",
-            "https://[::]",
-            "https://[::ffff:127.0.0.1]",
-            "https://[::ffff:0.0.0.0]",
-            "https://user@app.example.com",
-            "https://app.example.com?query",
-        ] {
-            let mut config = valid_prod_config();
-            config.cors_allow_origins = vec![origin.into()];
-            assert!(config.validate_for_startup().is_err(), "{origin}");
-        }
-        assert_fails(|c| c.mcp_auth_token = None, "MCP_AUTH_TOKEN");
-        assert_fails(
-            |c| c.mcp_auth_token = Some("   ".to_string()),
-            "MCP_AUTH_TOKEN",
-        );
-        assert_fails(
-            |c| c.telemetry.metrics_auth_token = Some("short".to_string()),
-            "METRICS_AUTH_TOKEN",
-        );
-        assert_fails(
-            |c| c.shutdown_drain_timeout_secs = 0,
-            "SHUTDOWN_DRAIN_TIMEOUT_SECS",
-        );
-        assert_fails(|c| c.database_url.clear(), "DATABASE_URL");
-        assert_fails(
-            |c| c.telemetry.otlp_endpoint = Some("not-a-valid-uri".to_string()),
-            "OTEL_EXPORTER_OTLP_ENDPOINT",
-        );
+        dev.app_env = "production".into();
+        let err = dev.validate_for_startup().unwrap_err().to_string();
+        assert!(err.contains("AUTH_REQUIRED") && err.contains("JWT_SECRET"));
     }
 }

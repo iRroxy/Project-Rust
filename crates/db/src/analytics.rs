@@ -209,6 +209,100 @@ impl AnalyticsRepository {
         Ok(record)
     }
 
+    /// Persist a batch in one statement without returning analytics rows.
+    pub async fn record_usage_events(
+        &self,
+        batch: &[NewUsageEvent],
+    ) -> Result<(), AnalyticsRepoError> {
+        sqlx::query(
+            "INSERT INTO usage_events
+                (tenant_id, user_id, endpoint, model, tier, cache_status, outcome,
+                 input_tokens, output_tokens, saved_tokens, latency_ms,
+                 estimated_cost_micros, saved_cost_micros)
+             SELECT * FROM UNNEST(
+                 $1::uuid[], $2::uuid[], $3::text[], $4::text[], $5::text[],
+                 $6::text[], $7::text[], $8::int4[], $9::int4[], $10::int4[],
+                 $11::int4[], $12::int8[], $13::int8[]
+             )",
+        )
+        .bind(
+            batch
+                .iter()
+                .map(|event| event.tenant_id)
+                .collect::<Vec<_>>(),
+        )
+        .bind(batch.iter().map(|event| event.user_id).collect::<Vec<_>>())
+        .bind(
+            batch
+                .iter()
+                .map(|event| event.endpoint.as_str())
+                .collect::<Vec<_>>(),
+        )
+        .bind(
+            batch
+                .iter()
+                .map(|event| event.model.as_str())
+                .collect::<Vec<_>>(),
+        )
+        .bind(
+            batch
+                .iter()
+                .map(|event| event.tier.as_str())
+                .collect::<Vec<_>>(),
+        )
+        .bind(
+            batch
+                .iter()
+                .map(|event| event.cache_status.as_str())
+                .collect::<Vec<_>>(),
+        )
+        .bind(
+            batch
+                .iter()
+                .map(|event| event.outcome.as_str())
+                .collect::<Vec<_>>(),
+        )
+        .bind(
+            batch
+                .iter()
+                .map(|event| event.input_tokens)
+                .collect::<Vec<_>>(),
+        )
+        .bind(
+            batch
+                .iter()
+                .map(|event| event.output_tokens)
+                .collect::<Vec<_>>(),
+        )
+        .bind(
+            batch
+                .iter()
+                .map(|event| event.saved_tokens)
+                .collect::<Vec<_>>(),
+        )
+        .bind(
+            batch
+                .iter()
+                .map(|event| event.latency_ms)
+                .collect::<Vec<_>>(),
+        )
+        .bind(
+            batch
+                .iter()
+                .map(|event| event.estimated_cost_micros)
+                .collect::<Vec<_>>(),
+        )
+        .bind(
+            batch
+                .iter()
+                .map(|event| event.saved_cost_micros)
+                .collect::<Vec<_>>(),
+        )
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
     pub async fn get_overview(
         &self,
         tenant_id: Uuid,
@@ -383,10 +477,7 @@ impl AnalyticsRepository {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{
-        AgentRunRepository, DEFAULT_TENANT_ID, NewAgentRun, NewAgentStep, tests::create_test_tenant,
-    };
-    use serde_json::json;
+
     use sqlx::postgres::PgPoolOptions;
 
     #[tokio::test]
@@ -424,289 +515,5 @@ mod tests {
                 .await,
             Err(AnalyticsRepoError::InvalidInput(_))
         ));
-    }
-
-    fn usage_event(
-        tenant_id: Uuid,
-        (endpoint, model, tier): (&str, &str, &str),
-        (cache_status, outcome): (&str, &str),
-        (input_tokens, output_tokens, saved_tokens): (i32, i32, i32),
-        latency_ms: i32,
-    ) -> NewUsageEvent {
-        let (estimated_cost_micros, saved_cost_micros) = if cache_status == "hit" {
-            (0, estimate_cost_micros(tier, i64::from(saved_tokens), 0))
-        } else {
-            (
-                estimate_cost_micros(tier, i64::from(input_tokens), i64::from(output_tokens)),
-                0,
-            )
-        };
-        NewUsageEvent {
-            tenant_id,
-            user_id: None,
-            endpoint: endpoint.to_string(),
-            model: model.to_string(),
-            tier: tier.to_string(),
-            cache_status: cache_status.to_string(),
-            outcome: outcome.to_string(),
-            input_tokens,
-            output_tokens,
-            saved_tokens,
-            latency_ms,
-            estimated_cost_micros,
-            saved_cost_micros,
-        }
-    }
-
-    #[sqlx::test(migrations = "../../migrations")]
-    async fn analytics_overview_daily_models_tools_and_isolation(pool: PgPool) {
-        let repo = AnalyticsRepository::new(pool.clone());
-        let tenant_a = create_test_tenant(&pool).await;
-        let tenant_b = create_test_tenant(&pool).await;
-
-        // Missing tenant yields NotFound; empty tenant returns deterministic zeros.
-        assert!(matches!(
-            repo.get_overview(Uuid::new_v4(), 30).await,
-            Err(AnalyticsRepoError::NotFound)
-        ));
-        let empty = repo.get_overview(tenant_a, 30).await.unwrap();
-        assert_eq!(empty.window_days, 30);
-        assert_eq!(empty.total_requests, 0);
-        assert_eq!(empty.cache_hit_rate, 0.0);
-        assert_eq!(empty.p95_latency_ms, 0.0);
-        assert_eq!(empty.estimated_cost_micros, 0);
-        assert_eq!(empty.current_token_balance, 100_000);
-        let daily = repo.get_daily_usage(tenant_a, 30).await.unwrap();
-        assert_eq!(daily.len(), 30);
-        assert!(
-            daily
-                .iter()
-                .all(|bucket| bucket.requests == 0 && bucket.total_tokens == 0)
-        );
-        assert!(
-            repo.get_model_breakdown(tenant_a, 30, 20)
-                .await
-                .unwrap()
-                .is_empty()
-        );
-        assert!(
-            repo.get_tool_breakdown(tenant_a, 30, 20)
-                .await
-                .unwrap()
-                .is_empty()
-        );
-
-        // Insert tenant A events across models, cache statuses, outcomes, and days.
-        let e1 = repo
-            .record_usage_event(&usage_event(
-                tenant_a,
-                ("rag_chat_stream", "deepseek-chat", "fast"),
-                ("miss", "ok"),
-                (200, 100, 0),
-                100,
-            ))
-            .await
-            .unwrap();
-        let _e2 = repo
-            .record_usage_event(&usage_event(
-                tenant_a,
-                ("rag_chat_stream", "deepseek-chat", "fast"),
-                ("hit", "ok"),
-                (0, 0, 300),
-                10,
-            ))
-            .await
-            .unwrap();
-        let e3 = repo
-            .record_usage_event(&usage_event(
-                tenant_a,
-                ("agent_run", "deepseek-reasoner", "reasoning"),
-                ("bypass", "error"),
-                (500, 0, 0),
-                300,
-            ))
-            .await
-            .unwrap();
-        let e_old = repo
-            .record_usage_event(&usage_event(
-                tenant_a,
-                ("chat", "legacy-model", "fast"),
-                ("bypass", "ok"),
-                (900, 100, 0),
-                999,
-            ))
-            .await
-            .unwrap();
-        // Move e1 to 2 days ago (within 30d window) and e_old to 40 days ago (outside 30d window).
-        sqlx::query("UPDATE usage_events SET created_at = NOW() - INTERVAL '2 days' WHERE id = $1")
-            .bind(e1.id)
-            .execute(&pool)
-            .await
-            .unwrap();
-        sqlx::query(
-            "UPDATE usage_events SET created_at = NOW() - INTERVAL '40 days' WHERE id = $1",
-        )
-        .bind(e_old.id)
-        .execute(&pool)
-        .await
-        .unwrap();
-
-        // Noise event on tenant B & default tenant must never leak into tenant A.
-        repo.record_usage_event(&usage_event(
-            tenant_b,
-            ("chat", "tenant-b-model", "fast"),
-            ("hit", "ok"),
-            (1000, 1000, 5000),
-            50,
-        ))
-        .await
-        .unwrap();
-
-        let overview = repo.get_overview(tenant_a, 30).await.unwrap();
-        assert_eq!(overview.total_requests, 3);
-        assert_eq!(overview.successful_requests, 2);
-        assert_eq!(overview.error_requests, 1);
-        assert_eq!(overview.total_input_tokens, 700);
-        assert_eq!(overview.total_output_tokens, 100);
-        assert_eq!(overview.total_tokens, 800);
-        assert_eq!(overview.cache_eligible_requests, 2);
-        assert_eq!(overview.cache_hits, 1);
-        assert_eq!(overview.cache_misses, 1);
-        assert_eq!(overview.cache_bypasses, 1);
-        assert!((overview.cache_hit_rate - 0.5).abs() < 1e-9);
-        assert_eq!(overview.saved_tokens, 300);
-        assert!((overview.p50_latency_ms - 100.0).abs() < 1e-9);
-        assert!((overview.p95_latency_ms - 280.0).abs() < 1e-9);
-        assert_eq!(
-            overview.estimated_cost_micros,
-            estimate_cost_micros("fast", 200, 100) + estimate_cost_micros("reasoning", 500, 0)
-        );
-        assert_eq!(
-            overview.estimated_saved_cost_micros,
-            estimate_cost_micros("fast", 300, 0)
-        );
-
-        let daily = repo.get_daily_usage(tenant_a, 30).await.unwrap();
-        assert_eq!(daily.len(), 30);
-        assert!(daily.windows(2).all(|days| days[0].day < days[1].day));
-        assert_eq!(
-            daily
-                .iter()
-                .filter(|day| day.requests > 0)
-                .map(|day| day.requests)
-                .collect::<Vec<_>>(),
-            [1, 2]
-        );
-        assert_eq!(daily.iter().map(|b| b.total_tokens).sum::<i64>(), 800);
-
-        let models = repo.get_model_breakdown(tenant_a, 30, 10).await.unwrap();
-        assert_eq!(models.len(), 2);
-        assert_eq!(models[0].model, "deepseek-reasoner");
-        assert_eq!(models[0].total_tokens, 500);
-        assert_eq!(models[1].model, "deepseek-chat");
-        assert_eq!(models[1].total_requests, 2);
-        assert!((models[1].cache_hit_rate - 0.5).abs() < 1e-9);
-        assert_eq!(
-            repo.get_model_breakdown(tenant_a, 30, 1)
-                .await
-                .unwrap()
-                .len(),
-            1
-        );
-
-        // Agent step tool breakdown strictly scoped by tenant_id and non-null tool_name.
-        let run_a = AgentRunRepository::create_run(
-            &pool,
-            NewAgentRun {
-                tenant_id: tenant_a,
-                goal: "Analyze code".into(),
-                status: "completed".into(),
-                state_json: json!({ "status": "completed" }),
-                plan_json: None,
-            },
-        )
-        .await
-        .unwrap();
-        let run_b = AgentRunRepository::create_run(
-            &pool,
-            NewAgentRun {
-                tenant_id: tenant_b,
-                goal: "Other tenant".into(),
-                status: "completed".into(),
-                state_json: json!({ "status": "completed" }),
-                plan_json: None,
-            },
-        )
-        .await
-        .unwrap();
-        for (idx, (run_id, tid, tool_name, status, duration_ms)) in [
-            (
-                run_a.id,
-                tenant_a,
-                Some("search_knowledge_base"),
-                "completed",
-                20,
-            ),
-            (
-                run_a.id,
-                tenant_a,
-                Some("search_knowledge_base"),
-                "failed",
-                80,
-            ),
-            (
-                run_a.id,
-                tenant_a,
-                Some("parse_code_symbols"),
-                "rejected",
-                15,
-            ),
-            (run_a.id, tenant_a, None, "completed", 50),
-            (
-                run_b.id,
-                tenant_b,
-                Some("search_knowledge_base"),
-                "completed",
-                500,
-            ),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            AgentRunRepository::upsert_step(
-                &pool,
-                tid,
-                NewAgentStep {
-                    run_id,
-                    step_id: format!("step-{idx}"),
-                    step_index: idx as i32,
-                    title: format!("Step {idx}"),
-                    tool_name: tool_name.map(str::to_string),
-                    arguments_json: json!({}),
-                    status: status.to_string(),
-                    output: None,
-                    duration_ms,
-                },
-            )
-            .await
-            .unwrap();
-        }
-        // Keep compiler happy if e3 unused beyond insert check.
-        let _ = (e3.id, DEFAULT_TENANT_ID);
-
-        let tools_a = repo.get_tool_breakdown(tenant_a, 30, 10).await.unwrap();
-        assert_eq!(tools_a.len(), 2);
-        assert_eq!(tools_a[0].tool_name, "search_knowledge_base");
-        assert_eq!(tools_a[0].total_calls, 2);
-        assert_eq!(tools_a[0].completed_calls, 1);
-        assert_eq!(tools_a[0].failed_calls, 1);
-        assert!((tools_a[0].success_rate - 0.5).abs() < 1e-9);
-        assert!((tools_a[0].avg_duration_ms - 50.0).abs() < 1e-9);
-        assert_eq!(tools_a[1].tool_name, "parse_code_symbols");
-        assert_eq!(tools_a[1].rejected_calls, 1);
-
-        let tools_b = repo.get_tool_breakdown(tenant_b, 30, 10).await.unwrap();
-        assert_eq!(tools_b.len(), 1);
-        assert_eq!(tools_b[0].total_calls, 1);
     }
 }

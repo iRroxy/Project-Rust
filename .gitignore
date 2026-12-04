@@ -2,6 +2,9 @@
 **/*.rs.bk
 *.pdb
 
+# 本地压测产物
+/artifacts/benchmarks/
+
 # 环境变量与密钥
 .env
 .env.*

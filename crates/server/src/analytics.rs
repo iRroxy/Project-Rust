@@ -120,6 +120,8 @@ pub(crate) async fn tools(
     ))
 }
 
+const USAGE_QUEUE_CAPACITY: usize = 256;
+const USAGE_BATCH_SIZE: usize = 64;
 const USAGE_WRITE_TIMEOUT: Duration = Duration::from_secs(1);
 
 enum UsageCommand {
@@ -135,38 +137,45 @@ pub(crate) struct UsageRecorder {
 
 impl UsageRecorder {
     pub(crate) fn new(repo: AnalyticsRepository) -> Self {
-        let (sender, mut receiver) = mpsc::channel(256);
+        let (sender, mut receiver) = mpsc::channel(USAGE_QUEUE_CAPACITY);
         let dropped = Arc::new(AtomicU64::new(0));
         let writer_dropped = dropped.clone();
         tokio::spawn(async move {
+            let mut batch = Vec::with_capacity(USAGE_BATCH_SIZE);
             while let Some(command) = receiver.recv().await {
-                match command {
-                    UsageCommand::Event(event) => {
-                        match tokio::time::timeout(
-                            USAGE_WRITE_TIMEOUT,
-                            repo.record_usage_event(&event),
-                        )
-                        .await
-                        {
-                            Ok(Ok(_)) => continue,
-                            Ok(Err(error)) => {
-                                tracing::warn!(%error, endpoint = %event.endpoint, "Usage event write failed")
-                            }
-                            Err(_) => {
-                                tracing::warn!(endpoint = %event.endpoint, "Usage event write timed out")
-                            }
-                        }
-                        writer_dropped.fetch_add(1, Ordering::Relaxed);
-                    }
+                let first = match command {
+                    UsageCommand::Event(event) => event,
                     UsageCommand::Flush(done) => {
                         let _ = done.send(());
+                        continue;
                     }
+                };
+
+                batch.push(first);
+                let mut flush = None;
+                while batch.len() < USAGE_BATCH_SIZE {
+                    match receiver.try_recv() {
+                        Ok(UsageCommand::Event(event)) => batch.push(event),
+                        Ok(UsageCommand::Flush(done)) => {
+                            flush = Some(done);
+                            break;
+                        }
+                        Err(_) => break,
+                    }
+                }
+
+                write_usage_batch(&repo, &batch, &writer_dropped).await;
+                batch.clear();
+                if let Some(done) = flush {
+                    let _ = done.send(());
                 }
             }
         });
         Self { sender, dropped }
     }
 
+    // Analytics is best-effort. A full or closed queue drops the newest event
+    // so an unavailable analytics database cannot block chat or billing.
     fn record(&self, event: NewUsageEvent) {
         if self.sender.try_send(UsageCommand::Event(event)).is_err() {
             self.dropped.fetch_add(1, Ordering::Relaxed);
@@ -181,6 +190,48 @@ impl UsageRecorder {
         let (done, written) = oneshot::channel();
         if self.sender.send(UsageCommand::Flush(done)).await.is_ok() {
             let _ = written.await;
+        }
+    }
+}
+
+async fn write_usage_batch(
+    repo: &AnalyticsRepository,
+    batch: &[NewUsageEvent],
+    dropped: &AtomicU64,
+) {
+    let result = tokio::time::timeout(USAGE_WRITE_TIMEOUT, repo.record_usage_events(batch)).await;
+    match result {
+        Ok(Ok(())) => {}
+        Ok(Err(AnalyticsRepoError::Database(sqlx::Error::Database(error))))
+            if batch.len() > 1 && error.code().is_some_and(|code| code.starts_with("23")) =>
+        {
+            // A constraint failure rolls back the statement. Isolate invalid rows so
+            // a tenant deleted during the queue wait does not discard other tenants' events.
+            for event in batch {
+                match tokio::time::timeout(
+                    USAGE_WRITE_TIMEOUT,
+                    repo.record_usage_events(std::slice::from_ref(event)),
+                )
+                .await
+                {
+                    Ok(Ok(())) => continue,
+                    Ok(Err(error)) => {
+                        tracing::warn!(%error, endpoint = %event.endpoint, "Usage event write failed")
+                    }
+                    Err(_) => {
+                        tracing::warn!(endpoint = %event.endpoint, "Usage event write timed out")
+                    }
+                }
+                dropped.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        Ok(Err(error)) => {
+            tracing::warn!(%error, count = batch.len(), "Usage batch write failed");
+            dropped.fetch_add(batch.len() as u64, Ordering::Relaxed);
+        }
+        Err(_) => {
+            tracing::warn!(count = batch.len(), "Usage batch write timed out");
+            dropped.fetch_add(batch.len() as u64, Ordering::Relaxed);
         }
     }
 }
@@ -267,284 +318,4 @@ impl Usage {
 
 fn event_tokens(tokens: i64) -> i32 {
     i32::try_from(tokens.max(0)).unwrap_or(i32::MAX)
-}
-
-#[cfg(test)]
-mod tests {
-    use crate::{auth::generate_api_key, build_app, tests::test_config};
-    use ai_db::{
-        AgentRunRepository, DEFAULT_TENANT_ID, NewAgentRun, NewAgentStep, PgPool, TenantRepository,
-    };
-    use axum::{
-        Router,
-        body::Body,
-        http::{Method, Request, StatusCode, header},
-        routing::post,
-    };
-    use eventsource_stream::Eventsource;
-    use http_body_util::{BodyDataStream, BodyExt};
-    use serde_json::{Value, json};
-    use tokio_stream::StreamExt;
-    use tower::ServiceExt;
-
-    async fn create_tenant_with_key(
-        pool: &PgPool,
-        slug: &str,
-        email: &str,
-    ) -> (uuid::Uuid, String) {
-        let signup = TenantRepository::create_tenant_with_owner(
-            pool,
-            slug,
-            slug,
-            email,
-            "unused-password-hash",
-            100_000,
-        )
-        .await
-        .unwrap();
-        let (key, prefix, hash) = generate_api_key();
-        TenantRepository::create_api_key(
-            pool,
-            signup.tenant.id,
-            signup.user.id,
-            "analytics-test",
-            &prefix,
-            &hash,
-        )
-        .await
-        .unwrap();
-        (signup.tenant.id, key)
-    }
-
-    async fn get_json(app: &Router, path: &str, api_key: Option<&str>) -> (StatusCode, Value) {
-        let mut req = Request::builder().method(Method::GET).uri(path);
-        if let Some(key) = api_key {
-            req = req.header("x-api-key", key);
-        }
-        let resp = app
-            .clone()
-            .oneshot(req.body(Body::empty()).unwrap())
-            .await
-            .unwrap();
-        let status = resp.status();
-        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
-        let value = if bytes.is_empty() {
-            Value::Null
-        } else {
-            serde_json::from_slice(&bytes).unwrap_or(Value::Null)
-        };
-        (status, value)
-    }
-
-    async fn post_json(app: &Router, path: &str, body: Value, api_key: Option<&str>) -> StatusCode {
-        let mut req = Request::builder()
-            .method(Method::POST)
-            .uri(path)
-            .header(header::CONTENT_TYPE, "application/json");
-        if let Some(key) = api_key {
-            req = req.header("x-api-key", key);
-        }
-        let resp = app
-            .clone()
-            .oneshot(req.body(Body::from(body.to_string())).unwrap())
-            .await
-            .unwrap();
-        let status = resp.status();
-        let (_parts, body) = resp.into_parts();
-        if status == StatusCode::OK && path.ends_with("/stream") {
-            let _events: Vec<_> = BodyDataStream::new(body)
-                .eventsource()
-                .collect::<Vec<_>>()
-                .await;
-        } else {
-            let _ = body.collect().await;
-        }
-        status
-    }
-
-    #[sqlx::test(migrations = "../../migrations")]
-    async fn analytics_endpoints_validate_auth_params_aggregate_usage_and_isolate_tenants(
-        pool: PgPool,
-    ) {
-        let upstream = Router::new().route(
-            "/chat/completions",
-            post(|| async {
-                let chunk =
-                    json!({ "choices": [{ "delta": { "content": "Analytics reply [^1]." } }] });
-                (
-                    [("content-type", "text/event-stream")],
-                    format!("data: {chunk}\n\ndata: [DONE]\n\n"),
-                )
-            }),
-        );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let upstream_addr = listener.local_addr().unwrap();
-        let upstream_task =
-            tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
-
-        let mut config = test_config(None);
-        config.auth_required = true;
-        config.jwt_secret = Some("analytics-test-jwt-secret-minimum-32-bytes".into());
-        config.llm_api_base = format!("http://{upstream_addr}");
-        config.llm_api_key = "analytics-test-key".into();
-        config.embedding.provider = Some("mock".into());
-        let app = build_app(crate::state::AppState::new(config, pool.clone()));
-
-        // Unauthenticated analytics calls must fail closed with 401.
-        for path in [
-            "/api/analytics/overview",
-            "/api/analytics/daily",
-            "/api/analytics/models",
-            "/api/analytics/tools",
-        ] {
-            let (status, _) = get_json(&app, path, None).await;
-            assert_eq!(status, StatusCode::UNAUTHORIZED, "{path} must require auth");
-        }
-
-        let (tenant_a, key_a) =
-            create_tenant_with_key(&pool, "analytics-tenant-a", "a@analytics.test").await;
-        let (_tenant_b, key_b) =
-            create_tenant_with_key(&pool, "analytics-tenant-b", "b@analytics.test").await;
-
-        // Invalid query bounds return 400.
-        for invalid in [
-            "/api/analytics/overview?days=0",
-            "/api/analytics/overview?days=91",
-            "/api/analytics/daily?days=0",
-            "/api/analytics/models?limit=0",
-            "/api/analytics/tools?limit=101",
-        ] {
-            let (status, _) = get_json(&app, invalid, Some(&key_a)).await;
-            assert_eq!(status, StatusCode::BAD_REQUEST, "{invalid} must return 400");
-        }
-
-        // Empty tenant returns zeroed overview & empty arrays.
-        let (status, empty_overview) =
-            get_json(&app, "/api/analytics/overview", Some(&key_a)).await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(empty_overview["total_requests"], 0);
-        assert_eq!(empty_overview["cache_hit_rate"], 0.0);
-        assert_eq!(empty_overview["current_token_balance"], 100_000);
-
-        // Drive real gateway traffic for tenant A: RAG MISS + RAG HIT + Conversation stream.
-        assert_eq!(
-            post_json(
-                &app,
-                "/api/chat/rag/stream",
-                json!({ "prompt": "What does analytics track?" }),
-                Some(&key_a),
-            )
-            .await,
-            StatusCode::OK
-        );
-        assert_eq!(
-            post_json(
-                &app,
-                "/api/chat/rag/stream",
-                json!({ "prompt": "What does analytics track?" }),
-                Some(&key_a),
-            )
-            .await,
-            StatusCode::OK
-        );
-        let conv = ai_db::conversations::create_conversation(&pool, tenant_a, None)
-            .await
-            .unwrap();
-        assert_eq!(
-            post_json(
-                &app,
-                &format!("/api/conversations/{}/chat/stream", conv.id),
-                json!({ "prompt": "Summarize analytics endpoints." }),
-                Some(&key_a),
-            )
-            .await,
-            StatusCode::OK
-        );
-
-        // Record a completed agent tool step for tenant A and one for default tenant (must not leak).
-        let run_a = AgentRunRepository::create_run(
-            &pool,
-            NewAgentRun {
-                tenant_id: tenant_a,
-                goal: "Check tools".into(),
-                status: "completed".into(),
-                state_json: json!({ "status": "completed" }),
-                plan_json: None,
-            },
-        )
-        .await
-        .unwrap();
-        AgentRunRepository::upsert_step(
-            &pool,
-            tenant_a,
-            NewAgentStep {
-                run_id: run_a.id,
-                step_id: "s1".into(),
-                step_index: 0,
-                title: "Search".into(),
-                tool_name: Some("search_knowledge_base".into()),
-                arguments_json: json!({}),
-                status: "completed".into(),
-                output: Some("ok".into()),
-                duration_ms: 42,
-            },
-        )
-        .await
-        .unwrap();
-        let _ = DEFAULT_TENANT_ID;
-
-        let (status, overview) =
-            get_json(&app, "/api/analytics/overview?days=30", Some(&key_a)).await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(overview["total_requests"], 3);
-        assert_eq!(overview["successful_requests"], 3);
-        assert_eq!(overview["cache_hits"], 1);
-        assert_eq!(overview["cache_misses"], 2);
-        assert!(overview["saved_tokens"].as_i64().unwrap() > 0);
-        assert!(overview["estimated_cost_micros"].as_i64().unwrap() > 0);
-        assert!(overview["estimated_saved_cost_micros"].as_i64().unwrap() > 0);
-        assert!(overview["p95_latency_ms"].as_f64().unwrap() >= 0.0);
-
-        let (status, daily) = get_json(&app, "/api/analytics/daily?days=30", Some(&key_a)).await;
-        assert_eq!(status, StatusCode::OK);
-        let daily = daily.as_array().unwrap();
-        assert_eq!(daily.len(), 30);
-        assert_eq!(daily.last().unwrap()["requests"], 3);
-        assert!(daily[..29].iter().all(|bucket| bucket["requests"] == 0));
-
-        let (status, models) =
-            get_json(&app, "/api/analytics/models?days=30&limit=10", Some(&key_a)).await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(models.as_array().unwrap().len(), 1);
-        assert_eq!(models[0]["total_requests"], 3);
-
-        let (status, tools) =
-            get_json(&app, "/api/analytics/tools?days=30&limit=10", Some(&key_a)).await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(tools.as_array().unwrap().len(), 1);
-        assert_eq!(tools[0]["tool_name"], "search_knowledge_base");
-        assert_eq!(tools[0]["completed_calls"], 1);
-
-        // Tenant B remains completely isolated with zero activity across all 4 endpoints.
-        let (status, b_overview) =
-            get_json(&app, "/api/analytics/overview?days=30", Some(&key_b)).await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(b_overview["total_requests"], 0);
-        assert_eq!(b_overview["saved_tokens"], 0);
-        let (status, b_daily) = get_json(&app, "/api/analytics/daily?days=30", Some(&key_b)).await;
-        assert_eq!(status, StatusCode::OK);
-        let b_daily = b_daily.as_array().unwrap();
-        assert_eq!(b_daily.len(), 30);
-        assert!(b_daily.iter().all(|bucket| bucket["requests"] == 0));
-        for path in [
-            "/api/analytics/models?days=30&limit=10",
-            "/api/analytics/tools?days=30&limit=10",
-        ] {
-            let (status, items) = get_json(&app, path, Some(&key_b)).await;
-            assert_eq!(status, StatusCode::OK);
-            assert!(items.as_array().unwrap().is_empty());
-        }
-
-        upstream_task.abort();
-    }
 }

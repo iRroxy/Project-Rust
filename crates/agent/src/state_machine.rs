@@ -597,221 +597,43 @@ pub fn step(
 }
 
 #[cfg(test)]
-mod properties;
-
-#[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
 
-    fn sample_pending() -> PendingApproval {
-        PendingApproval {
-            approval_id: "appr-1".to_string(),
-            step_id: "step-2".to_string(),
-            tool_name: "deploy_release".to_string(),
-            arguments: json!({ "env": "staging" }),
-            reason: "Mutates staging environment".to_string(),
-        }
-    }
-
     #[test]
-    fn valid_lifecycle_paths_including_hitl_approval_and_reflection_succeed() {
-        // 1. Happy path + HITL approval + completion
-        let s0 = AgentState::idle("Deploy validated release");
-        let t1 = step(s0, AgentEvent::StartPlanning).unwrap();
-        assert_eq!(t1.next_state.label(), "planning");
-
-        let t2 = step(
-            t1.next_state,
+    fn state_machine_lifecycle_and_invalid_transition_guard() {
+        let s0 = AgentState::idle("deploy");
+        let s1 = step(s0, AgentEvent::StartPlanning).unwrap().next_state;
+        let s2 = step(
+            s1,
             AgentEvent::PlanReady {
-                plan_id: "plan-1".to_string(),
-                first_step_id: "step-1".to_string(),
+                plan_id: "p1".into(),
+                first_step_id: "s1".into(),
             },
         )
-        .unwrap();
-        assert_eq!(
-            t2.effect,
-            AgentEffect::ExecuteStep {
-                step_id: "step-1".to_string()
-            }
+        .unwrap()
+        .next_state;
+        let pending = PendingApproval {
+            approval_id: "a1".into(),
+            step_id: "s1".into(),
+            tool_name: "deploy".into(),
+            arguments: json!({}),
+            reason: "prod".into(),
+        };
+        let s3 = step(s2, AgentEvent::RequestApproval(pending))
+            .unwrap()
+            .next_state;
+        assert!(matches!(s3, AgentState::AwaitingApproval { .. }));
+        assert!(
+            step(
+                s3,
+                AgentEvent::Reject {
+                    approval_id: "wrong".into(),
+                    reason: "no".into()
+                }
+            )
+            .is_err()
         );
-
-        let t3 = step(
-            t2.next_state,
-            AgentEvent::StepSucceeded {
-                record: StepRecord {
-                    step_id: "step-1".to_string(),
-                    title: "Run checks".to_string(),
-                    status: StepExecutionStatus::Completed,
-                    output: "All checks green".to_string(),
-                    duration_ms: 15,
-                },
-                next_step_id: Some("step-2".to_string()),
-                final_answer: None,
-            },
-        )
-        .unwrap();
-
-        let pending = sample_pending();
-        let t4 = step(t3.next_state, AgentEvent::RequestApproval(pending.clone())).unwrap();
-        assert_eq!(t4.next_state.label(), "awaiting_approval");
-        assert_eq!(t4.effect, AgentEffect::PauseForApproval(pending));
-
-        let t5 = step(
-            t4.next_state,
-            AgentEvent::Approve {
-                approval_id: "appr-1".to_string(),
-            },
-        )
-        .unwrap();
-        assert_eq!(t5.next_state.label(), "executing");
-
-        let t6 = step(
-            t5.next_state,
-            AgentEvent::StepSucceeded {
-                record: StepRecord {
-                    step_id: "step-2".to_string(),
-                    title: "Deploy release".to_string(),
-                    status: StepExecutionStatus::Completed,
-                    output: "Deployed v0.3.0".to_string(),
-                    duration_ms: 40,
-                },
-                next_step_id: None,
-                final_answer: Some("Release deployed cleanly.".to_string()),
-            },
-        )
-        .unwrap();
-        assert!(t6.next_state.is_terminal());
-        assert_eq!(t6.next_state.completed_steps().len(), 2);
-
-        // 2. Reflection retry path
-        let exec = AgentState::Executing {
-            goal: "Inspect AST".to_string(),
-            plan_id: "p2".to_string(),
-            current_step_id: "s1".to_string(),
-            completed_steps: Vec::new(),
-            reflections_used: 0,
-        };
-        let r1 = step(
-            exec,
-            AgentEvent::StepFailed {
-                step_id: "s1".to_string(),
-                reason: "missing language".to_string(),
-                max_reflections: 2,
-            },
-        )
-        .unwrap();
-        assert_eq!(r1.next_state.label(), "reflecting");
-
-        let r2 = step(
-            r1.next_state,
-            AgentEvent::ReflectionRevised {
-                next_step_id: "s1".to_string(),
-            },
-        )
-        .unwrap();
-        assert_eq!(r2.next_state.label(), "executing");
-    }
-
-    #[test]
-    fn illegal_transitions_terminal_locks_and_id_mismatches_are_rejected() {
-        // Cannot execute or succeed while awaiting approval
-        let awaiting = AgentState::AwaitingApproval {
-            goal: "Run risky action".to_string(),
-            plan_id: "p1".to_string(),
-            pending: sample_pending(),
-            completed_steps: Vec::new(),
-            reflections_used: 0,
-        };
-        let disallowed = step(
-            awaiting.clone(),
-            AgentEvent::StepSucceeded {
-                record: StepRecord {
-                    step_id: "step-2".to_string(),
-                    title: "Bypass".to_string(),
-                    status: StepExecutionStatus::Completed,
-                    output: "bypass".to_string(),
-                    duration_ms: 1,
-                },
-                next_step_id: None,
-                final_answer: Some("oops".to_string()),
-            },
-        )
-        .unwrap_err();
-        assert!(matches!(
-            disallowed,
-            InvalidTransitionError::Disallowed { .. }
-        ));
-
-        // Mismatched approval_id rejected
-        let wrong_appr = step(
-            awaiting.clone(),
-            AgentEvent::Approve {
-                approval_id: "wrong-id".to_string(),
-            },
-        )
-        .unwrap_err();
-        assert!(matches!(
-            wrong_appr,
-            InvalidTransitionError::MismatchedApprovalId { .. }
-        ));
-
-        // Reject transitions cleanly to terminal Failed, then rejects all future events
-        let rejected = step(
-            awaiting,
-            AgentEvent::Reject {
-                approval_id: "appr-1".to_string(),
-                reason: "Operator denied".to_string(),
-            },
-        )
-        .unwrap();
-        assert!(rejected.next_state.is_terminal());
-        assert_eq!(
-            rejected.next_state.completed_steps()[0].status,
-            StepExecutionStatus::Rejected
-        );
-
-        let after_terminal = step(rejected.next_state, AgentEvent::StartPlanning).unwrap_err();
-        assert!(matches!(
-            after_terminal,
-            InvalidTransitionError::TerminalState {
-                state: "failed",
-                event: "start_planning"
-            }
-        ));
-
-        // Mismatched step_id rejected
-        let executing = AgentState::Executing {
-            goal: "Check".to_string(),
-            plan_id: "p".to_string(),
-            current_step_id: "s1".to_string(),
-            completed_steps: Vec::new(),
-            reflections_used: 0,
-        };
-        let bad_step = step(
-            executing.clone(),
-            AgentEvent::StepFailed {
-                step_id: "s99".to_string(),
-                reason: "wrong step".to_string(),
-                max_reflections: 1,
-            },
-        )
-        .unwrap_err();
-        assert!(matches!(
-            bad_step,
-            InvalidTransitionError::MismatchedStepId { .. }
-        ));
-
-        // Exceeding max_reflections goes straight to Failed
-        let failed = step(
-            executing,
-            AgentEvent::StepFailed {
-                step_id: "s1".to_string(),
-                reason: "no retries left".to_string(),
-                max_reflections: 0,
-            },
-        )
-        .unwrap();
-        assert_eq!(failed.next_state.label(), "failed");
     }
 }

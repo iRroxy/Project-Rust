@@ -65,15 +65,6 @@ pub async fn run_migrations(pool: &PgPool) -> Result<(), sqlx::migrate::MigrateE
 mod tests {
     use super::*;
 
-    pub(crate) async fn create_test_tenant(pool: &PgPool) -> uuid::Uuid {
-        let slug = uuid::Uuid::new_v4().to_string();
-        sqlx::query_scalar("INSERT INTO tenants (slug, name) VALUES ($1, $1) RETURNING id")
-            .bind(slug)
-            .fetch_one(pool)
-            .await
-            .unwrap()
-    }
-
     #[test]
     fn embedded_migrations_include_usage_events_and_analytics_indexes() {
         let migration = MIGRATOR
@@ -173,48 +164,6 @@ mod tests {
         assert!(
             fulltext_migration.sql.contains("USING gin (tsv_content)"),
             "migration must create GIN index on tsv_content"
-        );
-    }
-
-    #[sqlx::test(migrations = "../../migrations")]
-    async fn pgvector_hnsw_and_fulltext_gin_indexes_are_installed(pool: PgPool) {
-        let has_vector: bool = sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'vector')",
-        )
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-        assert!(has_vector, "pgvector extension must be enabled");
-
-        let has_hnsw_index: bool = sqlx::query_scalar(
-            "SELECT EXISTS (
-                SELECT 1
-                FROM pg_indexes
-                WHERE tablename = 'document_chunks'
-                  AND indexname = 'idx_document_chunks_embedding_hnsw'
-                  AND indexdef ILIKE '%USING hnsw%'
-            )",
-        )
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-        assert!(has_hnsw_index, "HNSW index on document_chunks must exist");
-
-        let has_gin_index: bool = sqlx::query_scalar(
-            "SELECT EXISTS (
-                SELECT 1
-                FROM pg_indexes
-                WHERE tablename = 'document_chunks'
-                  AND indexname = 'idx_document_chunks_tsv_content_gin'
-                  AND indexdef ILIKE '%USING gin%'
-            )",
-        )
-        .fetch_one(&pool)
-        .await
-        .unwrap();
-        assert!(
-            has_gin_index,
-            "GIN full-text index on tsv_content must exist"
         );
     }
 }

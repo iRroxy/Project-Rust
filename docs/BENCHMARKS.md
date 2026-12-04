@@ -31,6 +31,31 @@ SQLX_OFFLINE=true DATABASE_URL=postgres://ai_saas:ai_saas_dev@127.0.0.1:5432/ai_
 
 CI 的 `cargo test --verbose` 默认包含快速并发冒烟测试 `saas_gateway_concurrent_smoke`。该测试覆盖 4 租户 × 每租户 8 并发，负载须在 `< 5s` 内完成，由代码中的 5 秒超时约束。CI 未设置 `REDIS_URL`，因此冒烟测试使用内存限流后端。
 
+### 优化前后对比（推荐）
+
+仓库提供跨平台运行器 [benchmark-e2e.mjs](../scripts/benchmark-e2e.mjs)，支持预热、多轮测量、原始日志留存、JSON/Markdown 汇总和 before/after 对比。运行前需启动 PostgreSQL 17 + `pgvector` 与 Redis 7，并设置 `DATABASE_URL`、`REDIS_URL`。脚本只记录连接是否配置，不输出连接串。
+
+```sh
+# 在当前优化后的工作区运行
+node scripts/benchmark-e2e.mjs run --label after --runs 3 --warmup 1
+
+# 可选：在独立基线 worktree 中运行同一脚本
+git worktree add ../Project-Rust-baseline 8c71ca8
+node scripts/benchmark-e2e.mjs run \
+  --repo ../Project-Rust-baseline \
+  --label before \
+  --runs 3 \
+  --warmup 1
+
+# 对比两个输出目录，生成 Markdown 报告
+node scripts/benchmark-e2e.mjs compare \
+  artifacts/benchmarks/<before-dir> \
+  artifacts/benchmarks/<after-dir> \
+  --out artifacts/benchmarks/comparison.md
+```
+
+每轮输出包含 `warmup-*.log`、`run-*.log`、`summary.json` 和 `report.md`。默认结果位于 `artifacts/benchmarks/`，已加入 `.gitignore`。对比表使用每轮中位数；QPS 正向变化为提升，延迟和内存负向变化为改善。为了获得稳定结论，before/after 应使用相同测试环境、数据库版本、Redis 配置、运行时线程数和负载参数，并尽量在空闲机器上交替运行。
+
 ## 实测性能基线
 
 | Stage | Concurrency | Requests | QPS | P50 ms | P95 ms | P99 ms | HTTP 429 | Errors |
@@ -46,7 +71,7 @@ CI 的 `cargo test --verbose` 默认包含快速并发冒烟测试 `saas_gateway
 
 ## 关键工程解读
 
-- **JWT 与 Scoped API Key 鉴权**。JWT 的无状态 HS256 验签路径达到 `1124.45 QPS`，P50 为 `26.645 ms`。API Key 先计算 BLAKE3 摘要，再通过 PostgreSQL 匹配有效 Key，并在每次成功匹配时更新 `last_used_at`。高并发共享同一 Key 时，写入同一行会形成行级写锁竞争。该路径测得 `574.94 QPS`，P50 为 `53.256 ms`，吞吐约为 JWT 的一半。用户密码哈希和校验仍使用 Argon2。
+- **JWT 与 Scoped API Key 鉴权**。JWT 的无状态 HS256 验签路径达到 `1124.45 QPS`，P50 为 `26.645 ms`。API Key 先计算 BLAKE3 摘要，再通过 PostgreSQL 匹配有效 Key。基线版本每次成功匹配都会更新 `last_used_at`，高并发共享同一 Key 时会形成行级写锁竞争，因此该路径测得 `574.94 QPS`，P50 为 `53.256 ms`。当前实现已将 `last_used_at` 刷新节流为每个 Key 最多每分钟一次；用户密码哈希和校验仍使用 Argon2。
 - **Hybrid RAG 冷缓存未命中与语义缓存命中**。冷路径和热路径的 P50 分别为 `358.596 ms` 和 `224.725 ms`，P50 加速比为 `1.60x`。预热请求全部命中（`128/128`），跨租户串音为 `0`。本次负载使用 `80 ms` 模拟上游 LLM、本地 Docker PostgreSQL 17 的 `pgvector` 检索，热路径仍包含并发命中时的 `hit_count` 行更新。在生产中，若外部 LLM 的首字或全量响应耗时达到 1–5 秒甚至更长，缓存命中跳过上游调用带来的延迟收益有望显著放大。
 - **限流高并发突刺**。允许突发达到 `2413.61 QPS`，P50 为 `13.356 ms`。收紧 RPM 阈值后，64 个并发请求中精确拦截 40 个并返回 `HTTP 429`，服务端错误为 `0`。
 
@@ -66,7 +91,7 @@ Windows 下从压测进程采样 `WorkingSet64` 和 `PeakWorkingSet64`。输出�
 ## 热点路径锁竞争与内存驻留审计结论
 
 - **`rate_limit.rs`**。本次审计发现的 Redis 冷启动竞态已在当前代码中修复。此前，高并发首次访问 `RedisRateLimiter::connection()` 时，多个任务可能分别发起连接。当前通过 `RwLock<Arc<RedisConnectAttempt>>` 保存共享尝试，`RedisConnectAttempt` 是 `OnceCell<Result<ConnectionManager, RateLimitError>>`。同一批调用共享一次初始化及其结果。失败后会重置该尝试，后续请求可以重新连接。内存降级后端通过同步 `Mutex` 保护各租户共享的计数状态和定期清理。Redis Lua 脚本在放行请求时调用 `PEXPIRE` 刷新键的窗口 TTL，使闲置键自动过期。
-- **`auth.rs`**。JWT 使用 HS256，API Key 使用 BLAKE3 摘要，Argon2 用于用户密码。每次成功匹配有效 API Key 都会更新 PostgreSQL 的 `last_used_at`，同一个 Key 的高频并发写入存在行级锁竞争。
+- **`auth.rs`**。JWT 使用 HS256，API Key 使用 BLAKE3 摘要，Argon2 用于用户密码。基线版本每次成功匹配有效 API Key 都会更新 PostgreSQL 的 `last_used_at`，同一个 Key 的高频并发写入存在行级锁竞争；当前实现已节流刷新频率。
 - **`semantic_cache.rs`**。缓存查询和写入各有 2 秒超时，查询准备数据和响应缓冲限于请求作用域。缓存命中时 PostgreSQL 更新 `hit_count`，同一条目并发命中存在行级写锁竞争。查询通过 `expires_at > NOW()` 过滤过期条目，仓库已提供 `purge_expired` 清理方法，当前尚未配置生产后台定时清理。
 - **`analytics.rs`**。`UsageRecorder` 使用容量为 256 的有界队列，通过 `try_send` 非阻塞入队。队列满或关闭时会丢弃事件并递增 `dropped_events`。后台写入设有 1 秒超时，写入失败或超时也计入 `dropped_events`。队列容量限制了内存占用，入队操作不会阻塞请求主链路。
 

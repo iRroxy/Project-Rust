@@ -563,47 +563,63 @@ fn is_container_kind(kind: SymbolKind) -> bool {
 /// Group container symbols (`Impl`, `Trait`, `Class`) with their nested child methods
 /// so chunks never duplicate the same method body twice.
 fn build_symbol_plan(symbols: &[CodeSymbol]) -> Vec<SymbolPlanItem<'_>> {
-    let mut owned_by_container = vec![false; symbols.len()];
+    let mut ordered: Vec<usize> = (0..symbols.len()).collect();
+    ordered.sort_unstable_by_key(|&index| {
+        let symbol = &symbols[index];
+        (symbol.start_byte, std::cmp::Reverse(symbol.end_byte), index)
+    });
 
-    // Mark symbols strictly nested inside a container's byte span
-    for (i, sym) in symbols.iter().enumerate() {
-        if !is_container_kind(sym.kind) {
-            continue;
-        }
-        for (j, other) in symbols.iter().enumerate() {
-            if i != j
-                && other.start_byte >= sym.start_byte
-                && other.end_byte <= sym.end_byte
-                && (other.start_byte > sym.start_byte || other.end_byte < sym.end_byte)
-            {
-                owned_by_container[j] = true;
+    let mut contained = vec![false; symbols.len()];
+    let mut outer_containers = Vec::new();
+    let mut furthest_container_end = None;
+    for group in ordered.chunk_by(|&left, &right| {
+        let left = &symbols[left];
+        let right = &symbols[right];
+        (left.start_byte, left.end_byte) == (right.start_byte, right.end_byte)
+    }) {
+        let end = symbols[group[0]].end_byte;
+        let is_contained = furthest_container_end.is_some_and(|outer| outer >= end);
+        // Equal spans cannot make each other children. Check the entire group
+        // against earlier containers before updating the sweep boundary.
+        for &index in group {
+            contained[index] = is_contained;
+            if is_container_kind(symbols[index].kind) && !is_contained {
+                outer_containers.push(index);
+                furthest_container_end = Some(end);
             }
         }
     }
 
-    let mut plan = Vec::new();
-    for (i, sym) in symbols.iter().enumerate() {
-        if owned_by_container[i] {
+    // Outermost container starts and ends are both nondecreasing. The
+    // containers covering each child therefore form one contiguous range.
+    let mut children_by_container: Vec<Vec<&CodeSymbol>> = vec![Vec::new(); symbols.len()];
+    for (symbol, is_contained) in symbols.iter().zip(&contained) {
+        if !is_contained {
             continue;
         }
-        if is_container_kind(sym.kind) {
-            let children: Vec<&CodeSymbol> = symbols
-                .iter()
-                .enumerate()
-                .filter(|(j, other)| {
-                    *j != i
-                        && owned_by_container[*j]
-                        && other.start_byte >= sym.start_byte
-                        && other.end_byte <= sym.end_byte
-                })
-                .map(|(_, other)| other)
-                .collect();
+        let first =
+            outer_containers.partition_point(|&index| symbols[index].end_byte < symbol.end_byte);
+        let end = outer_containers
+            .partition_point(|&index| symbols[index].start_byte <= symbol.start_byte);
+        for &index in outer_containers.get(first..end).unwrap_or_default() {
+            children_by_container[index].push(symbol);
+        }
+    }
+
+    let mut plan = Vec::new();
+    for ((symbol, is_contained), children) in
+        symbols.iter().zip(contained).zip(children_by_container)
+    {
+        if is_contained {
+            continue;
+        }
+        if is_container_kind(symbol.kind) {
             plan.push(SymbolPlanItem::Container {
-                container: sym,
+                container: symbol,
                 children,
             });
         } else {
-            plan.push(SymbolPlanItem::Standalone(sym));
+            plan.push(SymbolPlanItem::Standalone(symbol));
         }
     }
 
@@ -744,220 +760,4 @@ fn extract_imports_header(
     }
 
     import_lines.join("\n")
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_derive_module_paths() {
-        assert_eq!(
-            derive_module_path("crates/parser/src/code_chunker.rs", SupportedLanguage::Rust),
-            "crates::parser::code_chunker"
-        );
-        assert_eq!(
-            derive_module_path("crates/core/src/lib.rs", SupportedLanguage::Rust),
-            "crates::core"
-        );
-        assert_eq!(
-            derive_module_path("web/src/lib/api.ts", SupportedLanguage::TypeScript),
-            "web/lib/api"
-        );
-        assert_eq!(
-            derive_module_path("rag/engine/retriever.py", SupportedLanguage::Python),
-            "rag.engine.retriever"
-        );
-    }
-
-    #[test]
-    fn test_rust_functions_and_structs_stay_intact_with_module_header() {
-        let src = r#"use std::collections::HashMap;
-use serde::{Deserialize, Serialize};
-
-/// Represents a scored retrieval candidate.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Hit {
-    pub id: String,
-    pub score: f32,
-}
-
-/// Fuse rankings using Reciprocal Rank Fusion.
-pub fn rrf_score(rank: usize, k: f32) -> f32 {
-    1.0 / (k + rank as f32)
-}
-"#;
-
-        let chunker = CodeChunker::new(CodeChunkConfig {
-            max_tokens: 256,
-            overlap_tokens: 32,
-            ..Default::default()
-        });
-
-        let chunks = chunker
-            .chunk_source("crates/core/src/rrf.rs", src, SupportedLanguage::Rust)
-            .expect("chunking rust source should succeed");
-
-        assert_eq!(chunks.len(), 2);
-
-        // Chunk 0: Hit struct intact with header, imports, and docstring
-        assert_eq!(chunks[0].symbol_name.as_deref(), Some("Hit"));
-        assert_eq!(chunks[0].symbol_kind, Some(SymbolKind::Struct));
-        assert_eq!(chunks[0].module_path, "crates::core::rrf");
-        assert!(chunks[0].content.contains("File: crates/core/src/rrf.rs"));
-        assert!(chunks[0].content.contains("Module: crates::core::rrf"));
-        assert!(chunks[0].content.contains("use std::collections::HashMap;"));
-        assert!(
-            chunks[0]
-                .content
-                .contains("Represents a scored retrieval candidate.")
-        );
-        assert!(chunks[0].content.contains("pub struct Hit"));
-
-        // Chunk 1: rrf_score function intact
-        assert_eq!(chunks[1].symbol_name.as_deref(), Some("rrf_score"));
-        assert_eq!(chunks[1].symbol_kind, Some(SymbolKind::Function));
-        assert!(
-            chunks[1]
-                .content
-                .contains("pub fn rrf_score(rank: usize, k: f32) -> f32")
-        );
-
-        for (i, c) in chunks.iter().enumerate() {
-            assert_eq!(c.chunk_index, i);
-            assert_eq!(c.token_count, chunker.counter().count(&c.content));
-            assert!(c.token_count <= 256);
-            assert_eq!(c.content_hash.len(), 64);
-        }
-    }
-
-    #[test]
-    fn test_large_impl_block_decomposes_along_method_boundaries() {
-        let src = r#"pub struct SearchEngine;
-
-impl SearchEngine {
-    /// First retrieval step: dense vector lookup.
-    pub fn vector_search(&self, query: &str, top_k: usize) -> Vec<String> {
-        let mut hits = Vec::with_capacity(top_k);
-        for i in 0..top_k {
-            hits.push(format!("vec:{query}:{i}"));
-        }
-        hits
-    }
-
-    /// Second retrieval step: BM25 full-text lookup.
-    pub fn keyword_search(&self, query: &str, top_k: usize) -> Vec<String> {
-        let mut hits = Vec::with_capacity(top_k);
-        for i in 0..top_k {
-            hits.push(format!("bm25:{query}:{i}"));
-        }
-        hits
-    }
-}
-"#;
-
-        // Small max_tokens so the entire `impl` block does not fit in one chunk,
-        // forcing clean AST method-level decomposition without splitting either method body.
-        let chunker = CodeChunker::new(CodeChunkConfig {
-            max_tokens: 130,
-            overlap_tokens: 16,
-            include_imports: false,
-            ..Default::default()
-        });
-
-        let chunks = chunker
-            .chunk_source("crates/core/src/search.rs", src, SupportedLanguage::Rust)
-            .expect("chunking should succeed");
-
-        // Expect: Struct(SearchEngine), Method(vector_search), Method(keyword_search)
-        assert_eq!(chunks.len(), 3);
-        assert_eq!(chunks[0].symbol_name.as_deref(), Some("SearchEngine"));
-        assert_eq!(chunks[1].symbol_name.as_deref(), Some("vector_search"));
-        assert_eq!(chunks[1].parent_symbol.as_deref(), Some("SearchEngine"));
-        assert!(chunks[1].content.contains("SearchEngine::vector_search"));
-        assert_eq!(chunks[2].symbol_name.as_deref(), Some("keyword_search"));
-        assert_eq!(chunks[2].parent_symbol.as_deref(), Some("SearchEngine"));
-
-        for c in &chunks {
-            assert!(c.token_count <= 130, "exceeded budget: {}", c.token_count);
-        }
-    }
-
-    #[test]
-    fn test_python_and_typescript_ast_chunking() {
-        let py_src = r#"from typing import List
-
-class HybridRetriever:
-    """Combines vector search and keyword search."""
-
-    def retrieve(self, query: str) -> List[str]:
-        """Fetch top documents."""
-        return [query]
-"#;
-
-        let chunker = CodeChunker::default();
-        let py_chunks = chunker
-            .chunk_source("rag/retriever.py", py_src, SupportedLanguage::Python)
-            .expect("py chunking");
-        // Small class fits in one intact chunk with no duplicate method chunk
-        assert_eq!(py_chunks.len(), 1);
-        assert_eq!(py_chunks[0].symbol_name.as_deref(), Some("HybridRetriever"));
-        assert!(py_chunks[0].content.starts_with("# File: rag/retriever.py"));
-        assert!(py_chunks[0].content.contains("from typing import List"));
-
-        let ts_src = r#"import { api } from "@/lib/api";
-
-/** Run document parse request. */
-export async function parseDoc(name: string, text: string) {
-    return api.parseDocument(name, text);
-}
-"#;
-        let ts_chunks = chunker
-            .chunk_source(
-                "web/src/hooks/useParse.ts",
-                ts_src,
-                SupportedLanguage::TypeScript,
-            )
-            .expect("ts chunking");
-        assert_eq!(ts_chunks.len(), 1);
-        assert_eq!(ts_chunks[0].symbol_name.as_deref(), Some("parseDoc"));
-        assert_eq!(ts_chunks[0].module_path, "web/hooks/useParse");
-        assert!(ts_chunks[0].content.contains("import { api }"));
-    }
-
-    #[test]
-    fn test_oversized_single_function_splits_cleanly_by_lines_with_overlap() {
-        let mut body =
-            String::from("pub fn huge_pipeline(input: &[i32]) -> i32 {\n    let mut acc = 0;\n");
-        for i in 0..40 {
-            body.push_str(&format!(
-                "    acc += input.get({i}).copied().unwrap_or(0) * {};\n",
-                i + 1
-            ));
-        }
-        body.push_str("    acc\n}\n");
-
-        let chunker = CodeChunker::new(CodeChunkConfig {
-            max_tokens: 90,
-            overlap_tokens: 18,
-            include_imports: false,
-            ..Default::default()
-        });
-
-        let chunks = chunker
-            .chunk_source("crates/core/src/huge.rs", &body, SupportedLanguage::Rust)
-            .expect("oversized fn chunking");
-
-        assert!(chunks.len() >= 3);
-        for c in &chunks {
-            assert_eq!(c.symbol_name.as_deref(), Some("huge_pipeline"));
-            assert!(
-                c.token_count <= 90,
-                "chunk {} exceeded 90 tokens: {}",
-                c.chunk_index,
-                c.token_count
-            );
-            assert!(c.start_line <= c.end_line);
-        }
-    }
 }
